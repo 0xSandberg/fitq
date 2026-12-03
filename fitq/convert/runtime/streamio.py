@@ -1,0 +1,498 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Host I/O of the conversion's large transient data, kept off the GPUs' critical path via overlapped reads,
+pinned host buffers, and asynchronous copy streams.
+
+Hidden-state streams (convert.Stream: [N, S, D] files, two parities): a capture pass reads its input parity's rows in
+order and writes the other parity's rows in order.
+- punch(path): before a pass rewrites a whole parity file, its blocks are released (Linux fallocate PUNCH_HOLE |
+  KEEP_SIZE; elsewhere a no-op). The old pages are neither read back nor kept in the page cache.
+- RowReader: a thread reads the next batches with several concurrent preads into host buffers (pinned for a card);
+  each batch is copied to the card on a copy stream one batch ahead, and the compute stream waits on its event. The
+  pages read are dropped from the page cache (the parity is rewritten by the next layer).
+- RowWriter: output rows go card -> pinned host buffer on a copy stream; a writer thread pwrites them; close() waits
+  for every write and raises a writer error. A file too large to stay cached (CACHE_SHARE) is written behind: its
+  pages are pushed to the disk and dropped, so the cache keeps the recorded calls and the layer weights.
+Recorded expert calls (capture.SpilledCalls or a list): calls_on(calls, dev) loads the next calls in a thread, pins
+them and copies them to the card one call ahead.
+Same values as the memory-mapped path: only the I/O and copies change; the compute and its order are unchanged.
+"""
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
+
+import torch
+
+PIECE = 4 << 20       # bytes per pread / pwrite call
+READ_THREADS = 8      # concurrent preads of one reader (queue depth on the disk)
+DEPTH = 3             # host buffers of a reader / writer (two held by the consumer, one in flight)
+CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
+CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
+_PUNCH = 0x01 | 0x02  # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+_END = object()
+
+
+def _mem_available() -> int:
+    """MemAvailable in bytes (Linux); elsewhere a size that keeps every file cached"""
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemAvailable:"):
+                    return int(ln.split()[1]) * 1024
+    except OSError:
+        pass
+    return 1 << 62
+
+
+def punch(path, off: int = 0, n: int | None = None) -> bool:
+    """Releases every block of the file, or of bytes [off, off + n) (its size kept, reads give zeros). False where the
+    system or file system has no hole punching (the caller's full rewrite is correct either way)."""
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).fallocate
+    except (OSError, AttributeError):
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+    fd = os.open(path, os.O_RDWR)
+    try:
+        n = os.fstat(fd).st_size - off if n is None else n
+        if n > 0 and fn(fd, _PUNCH, off, n) != 0:
+            e = ctypes.get_errno()
+            if e in (errno.EOPNOTSUPP, errno.ENOSYS):
+                return False
+            raise OSError(e, f"fallocate(PUNCH_HOLE) {path}: {os.strerror(e)}")
+        return True
+    finally:
+        os.close(fd)
+
+
+def _advise(fd: int, off: int, n: int, what: str) -> None:
+    adv = getattr(os, f"POSIX_FADV_{what}", None)
+    if adv is not None:
+        os.posix_fadvise(fd, off, n, adv)
+
+
+def _pieces(n: int):
+    return [(a, min(n, a + PIECE)) for a in range(0, n, PIECE)]
+
+
+def _pread_full(fd: int, mv: memoryview, off: int) -> None:
+    got = 0
+    while got < len(mv):
+        k = os.preadv(fd, [mv[got:]], off + got)
+        if k == 0:
+            raise EOFError(f"stream file ends at byte {off + got}, {len(mv) - got} bytes short")
+        got += k
+
+
+def _pwrite_full(fd: int, mv: memoryview, off: int) -> None:
+    put = 0
+    while put < len(mv):
+        put += os.pwritev(fd, [mv[put:]], off + put)
+
+
+_POOL: list = []
+_POOL_LOCK = threading.Lock()
+
+
+def _pool() -> ThreadPoolExecutor:
+    """the process's pool of reader threads for whole files (read_file)"""
+    with _POOL_LOCK:
+        if not _POOL:
+            _POOL.append(ThreadPoolExecutor(READ_THREADS, thread_name_prefix="fileread"))
+        return _POOL[0]
+
+
+def read_file(path, scratch: list) -> memoryview:
+    """The whole file read with READ_THREADS concurrent preads into scratch[0] (a bytearray, replaced by a larger one
+    when the file does not fit; reuse it across files: no fresh pages per file); returns a view of the file's bytes."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        n = os.fstat(fd).st_size
+        if not scratch or len(scratch[0]) < n:
+            scratch[:] = [bytearray(n)]
+        mv = memoryview(scratch[0])[:n]
+        for f in [_pool().submit(_pread_full, fd, mv[a:b], a) for a, b in _pieces(n)]:
+            f.result()
+        return mv
+    finally:
+        os.close(fd)
+
+
+def _cuda(dev) -> bool:
+    return torch.device(dev).type == "cuda"
+
+
+def _copy_stream(dev) -> torch.cuda.Stream:
+    """one copy stream per card per process (reused by every reader / writer)"""
+    d = torch.device(dev)
+    i = d.index if d.index is not None else torch.cuda.current_device()
+    s = _STREAMS.get(i)
+    if s is None:
+        s = _STREAMS[i] = torch.cuda.Stream(torch.device("cuda", i))
+    return s
+
+
+_STREAMS: dict = {}
+
+
+def _host(nbytes: int, pin: bool) -> torch.Tensor:
+    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin)
+
+
+def _get(q: queue.Queue, stop: threading.Event):
+    """q.get that gives up (None) once stop is set"""
+    while True:
+        try:
+            return q.get(timeout=0.5)
+        except queue.Empty:
+            if stop.is_set():
+                return None
+
+
+class _ReaderState(str, Enum):
+    READY = "ready"
+    ITERATING = "iterating"
+    CLOSED = "closed"
+
+
+class RowReader:
+    """Rows of a stream file (shape [N, S, D], dtype) in batches of bs rows, in order: iterating yields (i0, i1, x, h),
+    x = rows i0:i1 on dev (a card: copied ahead on the copy stream, the current stream waits for it; the CPU: a copy of
+    h), h = the host rows (valid until the next step; a second copy to the card gives the same bytes). drop: the pages
+    read are dropped from the page cache. rows (r0, r1): only those rows, batches from r0 (a capture slice,
+    fitq.convert.runtime.capshard); None = all."""
+
+    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None):
+        N, S, D = (int(s) for s in shape)
+        r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
+        if not 0 <= r0 <= r1 <= N:
+            raise ValueError(f"RowReader: rows {rows} outside 0..{N}")
+        self.shape, self.dtype, self.dev, self.drop = (S, D), dtype, torch.device(dev), drop
+        self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
+        self.batches = [(i, min(r1, i + bs)) for i in range(r0, r1, bs)]
+        self.cuda = _cuda(dev)
+        self.fd = os.open(path, os.O_RDONLY)
+        _advise(self.fd, 0, 0, "SEQUENTIAL")
+        self.free, self.ready, self.stop = queue.Queue(), queue.Queue(), threading.Event()
+        for _ in range(min(DEPTH, len(self.batches))):
+            self.free.put(_host(bs * self.rowb, self.cuda))
+        self.pool = ThreadPoolExecutor(READ_THREADS, thread_name_prefix="rowread")
+        self._state = _ReaderState.READY
+        self.th = threading.Thread(target=self._produce, name="rowreader", daemon=True)
+        self.th.start()
+
+    def _produce(self):
+        try:
+            for i0, i1 in self.batches:
+                buf = _get(self.free, self.stop)
+                if buf is None:
+                    return
+                n, off = (i1 - i0) * self.rowb, i0 * self.rowb
+                mv = memoryview(buf.numpy())[:n]
+                for f in [self.pool.submit(_pread_full, self.fd, mv[a:b], off + a) for a, b in _pieces(n)]:
+                    f.result()
+                self.ready.put((i0, i1, buf))
+        except BaseException as e:   # noqa: BLE001 - handed to the consumer
+            self.ready.put(e)
+
+    def _next(self):
+        """the next batch read, its copy to the card issued: (i0, i1, buf, h, x, event) or None after the last"""
+        if self._left == 0:
+            return None
+        self._left -= 1
+        got = self.ready.get()
+        if isinstance(got, BaseException):
+            raise got
+        i0, i1, buf = got
+        h = buf[:(i1 - i0) * self.rowb].view(self.dtype).view(i1 - i0, *self.shape)
+        if not self.cuda:
+            return i0, i1, buf, h, h.clone(), None
+        cur = torch.cuda.current_stream(self.dev)
+        cs = _copy_stream(self.dev)
+        x = torch.empty(h.shape, dtype=self.dtype, device=self.dev)   # allocated on the compute stream
+        cs.wait_stream(cur)                                           # its memory's earlier users are done
+        with torch.cuda.stream(cs):
+            x.copy_(h, non_blocking=True)
+        x.record_stream(cs)
+        ev = torch.cuda.Event()
+        ev.record(cs)
+        return i0, i1, buf, h, x, ev
+
+    def __iter__(self):
+        if self._state != _ReaderState.READY:
+            raise RuntimeError(f"RowReader.__iter__() in state {self._state.value!r} (single-pass reader)")
+        self._state = _ReaderState.ITERATING
+        self._left = len(self.batches)
+        cur = self._next()
+        while cur is not None:
+            nxt = self._next()        # the next batch's copy runs while this one is computed
+            i0, i1, buf, h, x, ev = cur
+            if ev is not None:
+                torch.cuda.current_stream(self.dev).wait_event(ev)
+            yield i0, i1, x, h
+            if ev is not None:
+                ev.synchronize()      # its copy is done before the buffer is refilled
+            if self.drop and self.fd >= 0:
+                _advise(self.fd, i0 * self.rowb, (i1 - i0) * self.rowb, "DONTNEED")
+            del x, h
+            self.free.put(buf)
+            cur = nxt
+
+    def close(self):
+        if self._state == _ReaderState.CLOSED:
+            return
+        self._state = _ReaderState.CLOSED
+        self.stop.set()
+        self.th.join()
+        self.pool.shutdown(wait=True)
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _WriterState(str, Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    ABORTED = "aborted"
+
+
+class RowWriter:
+    """Writes the rows of a stream file (shape [N, S, D], dtype), the whole file in one pass: the file's blocks are
+    released first (punch). put(i0, y): rows i0:i0+len(y); y on a card is copied on the copy stream into a pinned
+    buffer (the copy waits for the current stream; y stays allocated until it is done), a CPU y is copied at once;
+    a writer thread pwrites the buffer. y of another dtype is converted on the host (y.cpu() then copy_, as the
+    assignment into the memory-mapped stream did). close(): every row written (or the writer's error raised).
+    A file larger than CACHE_SHARE of the host's available memory (it cannot stay cached until the next layer reads
+    it): the rows written are pushed to the disk and dropped from the page cache behind the writer, so the cache keeps
+    what is read again (the recorded calls the card workers read, the layer weights).
+    rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
+    rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
+
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None):
+        N, S, D = (int(s) for s in shape)
+        r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
+        if not 0 <= r0 <= r1 <= N:
+            raise ValueError(f"RowWriter: rows {rows} outside 0..{N}")
+        self.shape, self.dtype, self.dev = (S, D), dtype, torch.device(dev)
+        self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
+        self.cuda = _cuda(dev)
+        self.span = (0, 0) if rows is None else (r0 * self.rowb, (r1 - r0) * self.rowb)   # (0, 0): the whole file
+        self.punched = punch(path) if rows is None else punch(path, *self.span)
+        self.drop = N * self.rowb > CACHE_SHARE * _mem_available()   # the whole file's bytes are written either way
+        self.behind: list = []   # (offset, bytes) of the last batches written (drop)
+        self.fd = os.open(path, os.O_WRONLY)
+        self._state = _WriterState.OPEN
+        self.free, self.work, self.stop = queue.Queue(), queue.Queue(), threading.Event()
+        self.err: BaseException | None = None
+        for _ in range(min(DEPTH, -(-(r1 - r0) // bs))):
+            self.free.put(_host(bs * self.rowb, self.cuda))
+        self.th = threading.Thread(target=self._write, name="rowwriter", daemon=True)
+        self.th.start()
+
+    def _write(self):
+        try:
+            while True:
+                it = _get(self.work, self.stop)
+                if it is None or it is _END:
+                    return
+                off, n, buf, ev = it
+                if ev is not None:
+                    ev.synchronize()
+                mv = memoryview(buf.numpy())[:n]
+                for a, b in _pieces(n):
+                    _pwrite_full(self.fd, mv[a:b], off + a)
+                self.free.put(buf)
+                if self.drop:   # start the writeback of the batch before; drop the one written DEPTH batches ago
+                    self.behind.append((off, n))
+                    if len(self.behind) > 1:
+                        _advise(self.fd, *self.behind[-2], "DONTNEED")
+                    if len(self.behind) > DEPTH:
+                        _advise(self.fd, *self.behind.pop(0), "DONTNEED")
+        except BaseException as e:   # noqa: BLE001 - raised by the next put / close
+            self.err = e
+            self.stop.set()
+
+    def put(self, i0: int, y: torch.Tensor) -> None:
+        if self._state != _WriterState.OPEN:
+            raise RuntimeError(f"RowWriter.put() in state {self._state.value!r} (expected 'open')")
+        if tuple(y.shape[1:]) != self.shape:
+            raise ValueError(f"RowWriter: rows of shape {tuple(y.shape[1:])}, the stream's are {self.shape}")
+        n = y.shape[0] * self.rowb
+        buf = _get(self.free, self.stop)
+        if buf is None or self.err is not None:
+            raise RuntimeError("RowWriter: the writer thread failed") from self.err
+        h = buf[:n].view(self.dtype).view(y.shape)
+        ev = None
+        if y.is_cuda and y.dtype == self.dtype:
+            cs = _copy_stream(y.device)
+            cs.wait_stream(torch.cuda.current_stream(y.device))
+            with torch.cuda.stream(cs):
+                h.copy_(y, non_blocking=True)
+            y.record_stream(cs)
+            ev = torch.cuda.Event()
+            ev.record(cs)
+        else:
+            h.copy_(y.cpu())
+        self.work.put((i0 * self.rowb, n, buf, ev))
+
+    def close(self):
+        if self._state != _WriterState.OPEN:
+            return
+        self._state = _WriterState.CLOSED
+        if self.th.is_alive():
+            self.work.put(_END)
+            self.th.join()
+        if self.drop and self.err is None and self.fd >= 0:
+            _advise(self.fd, *self.span, "DONTNEED")   # the rest's writeback started, clean pages dropped
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1
+            os.close(fd)
+        if self.err is not None:
+            raise RuntimeError("RowWriter: the writer thread failed") from self.err
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        if et is not None:    # an error in the pass: stop without waiting for the queued writes (the layer reruns)
+            if self._state == _WriterState.OPEN:
+                self._state = _WriterState.ABORTED
+                self.stop.set()
+                self.th.join()
+                if self.fd >= 0:
+                    fd, self.fd = self.fd, -1
+                    os.close(fd)
+            return
+        self.close()
+
+
+def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True) -> RowReader:
+    """RowReader over parity par of a convert.Stream (rows: RowReader's; drop: evict pages from page cache)"""
+    t = st.h[par]
+    return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows)
+
+
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None) -> RowWriter:
+    """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
+    t = st.h[par]
+    return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows)
+
+
+def _pin(t, pool_slot: dict | None = None, idx: int = 0):
+    """a host tensor in pinned memory (same values and layout), reusing ``pool_slot[idx]`` when shape/dtype match."""
+    if t is None or not t.is_contiguous():
+        return t
+    if pool_slot is not None:
+        p = pool_slot.get(idx)
+        if p is not None and p.shape == t.shape and p.dtype == t.dtype:
+            p.copy_(t)
+            return p
+    p = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    p.copy_(t)
+    if pool_slot is not None:
+        pool_slot[idx] = p
+    return p
+
+
+def calls_on(calls, dev):
+    """The recorded calls (a list or capture.SpilledCalls) in order, every element on dev with t.to(dev)'s values,
+    dtype and layout. A card: a thread loads (and verifies) the next calls into a recycled pinned ring buffer, and
+    each call's copies run on the copy stream one call ahead of its use (the current stream waits for them)."""
+    cuda = _cuda(dev)
+    dev = torch.device(dev)
+    q: queue.Queue = queue.Queue(maxsize=CALLS_AHEAD)
+    n_slots = CALLS_AHEAD + 2
+    free_slots: queue.Queue = queue.Queue()
+    for si in range(n_slots):
+        free_slots.put((si, {}))
+    stop = threading.Event()
+
+    def load():
+        try:
+            for c in calls:
+                if cuda:
+                    slot = None
+                    while not stop.is_set():
+                        try:
+                            slot = free_slots.get(timeout=0.5)
+                            break
+                        except queue.Empty:
+                            pass
+                    if stop.is_set():
+                        return
+                    _si, sbuf = slot
+                    pinned = tuple(_pin(t, sbuf, ti) for ti, t in enumerate(c))
+                    item = (pinned, slot)
+                else:
+                    item = (c, None)
+                while not stop.is_set():
+                    try:
+                        q.put(item, timeout=0.5)
+                        break
+                    except queue.Full:
+                        pass
+                if stop.is_set():
+                    return
+            q.put(_END)
+        except BaseException as e:   # noqa: BLE001 - handed to the consumer
+            q.put(e)
+
+    def h2d():
+        item = q.get()
+        if item is _END:
+            return None
+        if isinstance(item, BaseException):
+            raise item
+        c, slot = item
+        if not cuda:
+            return c, None, None
+        cur, cs = torch.cuda.current_stream(dev), _copy_stream(dev)
+        out = [None if t is None else torch.empty_like(t, device=dev) for t in c]   # t.to(dev)'s layout
+        cs.wait_stream(cur)
+        with torch.cuda.stream(cs):
+            for o, t in zip(out, c):
+                if o is not None:
+                    o.copy_(t, non_blocking=True)
+                    o.record_stream(cs)
+        ev = torch.cuda.Event()
+        ev.record(cs)
+        return tuple(out), ev, slot
+
+    th = threading.Thread(target=load, name="callsloader", daemon=True)
+    th.start()
+    try:
+        cur = h2d()
+        while cur is not None:
+            nxt = h2d()
+            c, ev, slot = cur
+            if ev is not None:
+                torch.cuda.current_stream(dev).wait_event(ev)
+                if slot is not None:
+                    ev.synchronize()
+                    free_slots.put(slot)
+            yield c
+            cur = nxt
+    finally:
+        stop.set()
+        while th.is_alive():   # unblock a loader waiting on a full queue
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                free_slots.put_nowait((0, {}))
+            except Exception:
+                pass
+            th.join(timeout=0.1)

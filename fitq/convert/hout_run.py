@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Output statistics in their own process (called by fitq.convert.driver).
+
+fitq.convert.hout.build needs deterministic GPU algorithms (torch.use_deterministic_algorithms and the cuBLAS workspace
+setting CUBLAS_WORKSPACE_CONFIG=:4096:8, which must be set before CUDA starts; HoutBuild measured the SDPA backward to
+be run-to-run nondeterministic otherwise). The conversion itself must keep the default cuBLAS settings (the reference
+stores were made with them: A1). So convert runs the statistics here, in a child process with that environment.
+
+    python -m fitq.convert.hout_run --model DIR --ids FILE.pt --text-json FILE.json --out DIR --work DIR --seed S
+                              [--hout-labels K] [--budget-min M]
+exit 3 = budget reached (resumable), 0 = done.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", required=True)
+    p.add_argument("--model-settings", default=None, help="the model's settings file (default: matched by model_type)")
+    p.add_argument("--ids", required=True)
+    p.add_argument("--text-json", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--work", required=True)
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--hout-labels", type=int, default=1, help="label draws per position (fitq.convert.hout.build labels)")
+    p.add_argument("--budget-min", type=float, default=None)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
+    p.add_argument("--sums", default="ieee", choices=["ieee", "bf16", "split"], help="fitq.convert.hout --sums")
+    a = p.parse_args()
+    if a.experts == "on":
+        a.experts = "loop"
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":
+        sys.exit("hout_run: CUBLAS_WORKSPACE_CONFIG must be :4096:8 (set by fitq.convert.driver)")
+    import torch
+
+    from fitq.convert import hout
+    from fitq.convert.arch import load_arch
+    from fitq.convert.driver import fp32_ieee
+    torch.set_num_threads(6)
+    precision = fp32_ieee()
+    arch = load_arch(a.model, a.device, settings=a.model_settings)
+    ids = torch.load(a.ids, map_location="cpu")
+    text = json.loads(Path(a.text_json).read_text())
+    try:
+        hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
+                   log=lambda m: print(m, flush=True), labels=a.hout_labels, experts=a.experts, sums=a.sums)
+    except hout.Budget:
+        sys.exit(3)
+    if fp32_ieee(set_=False) != precision:
+        sys.exit("hout_run: fp32 precision settings changed during the statistics build")
+
+
+if __name__ == "__main__":
+    main()

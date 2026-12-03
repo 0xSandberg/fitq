@@ -1,0 +1,217 @@
+{
+ "format": "fitq-model/1",
+ "name": "muse_glimmer",
+ "describes": "Muse-Glimmer-30B (Meta, Aug 2026; transformers 5.22.2 models/muse_glimmer): dense decoder, 52 layers (3 sliding-window 2048 : 1 full, full layers without positions), gated attention (self_attn.gate_proj), sandwich norms, normed embedding, logits x output_multiplier then soft cap 20, untied head; vision tower kept exact",
+ "match": {
+  "model_type": [
+   "muse_glimmer"
+  ]
+ },
+ "prefix": "model.language_model.",
+ "roles": [
+  {
+   "role": "attn",
+   "match": "{layer}self_attn\\.(q|k|v|o|gate)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "mlp",
+   "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "norms",
+   "match": "{layer}(input_layernorm|post_attention_layernorm|pre_feedforward_layernorm|post_feedforward_layernorm)\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{prefix}norm\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "embedding",
+   "match": "{prefix}embed_tokens\\.weight$",
+   "kind": "int8row"
+  },
+  {
+   "role": "head",
+   "match": "^lm_head\\.weight$",
+   "kind": "plain8"
+  },
+  {
+   "role": "vision",
+   "match": "^model\\.(vision_tower|vision_adapter|vision_projection)\\.",
+   "kind": "exact"
+  }
+ ],
+ "linear_roles": {
+  "self_attn.q_proj": "attn",
+  "self_attn.k_proj": "attn",
+  "self_attn.v_proj": "attn",
+  "self_attn.gate_proj": "attn",
+  "self_attn.o_proj": "attn",
+  "mlp.gate_proj": "mlp",
+  "mlp.up_proj": "mlp",
+  "mlp.down_proj": "mlp"
+ },
+ "rounding": {
+  "onesided": [
+   "self_attn.v_proj"
+  ],
+  "shared_expert_inputs": []
+ },
+ "engine_groups": [
+  [
+   "self_attn.q_proj",
+   "self_attn.k_proj",
+   "self_attn.v_proj",
+   "self_attn.gate_proj"
+  ],
+  [
+   "mlp.gate_proj",
+   "mlp.up_proj"
+  ]
+ ],
+ "budget": {
+  "groups": {
+   "self_attn.q_proj": "attn_in",
+   "self_attn.k_proj": "attn_in",
+   "self_attn.v_proj": "attn_in",
+   "self_attn.gate_proj": "attn_in",
+   "self_attn.o_proj": "attn_out",
+   "mlp.gate_proj": "mlp_in",
+   "mlp.up_proj": "mlp_in",
+   "mlp.down_proj": "mlp_out"
+  },
+  "group_patterns": []
+ },
+ "architecture": {
+  "code_path": "glimmer",
+  "transformers_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
+  "classes": {
+   "layer": "MuseGlimmerTextDecoderLayer",
+   "norm": "MuseGlimmerRMSNorm",
+   "rotary": "MuseGlimmerTextRotaryEmbedding",
+   "inmemory_model": null
+  },
+  "text_config": "text_config",
+  "layer_types": {
+   "sliding_attention": "create_sliding_window_causal_mask",
+   "full_attention": "create_causal_mask"
+  },
+  "default_layer_type": "full_attention",
+  "moe": false,
+  "experts": {
+   "module": "mlp.experts",
+   "router": "mlp.gate",
+   "layout": null
+  },
+  "routers": {},
+  "embedding": "embed_tokens.weight",
+  "final_norm": "norm.weight",
+  "head": "lm_head.weight",
+  "drafting": null,
+  "no_grad_linears": [],
+  "inmemory": false
+ },
+ "config_keys": {
+  "layers": [
+   "num_hidden_layers"
+  ],
+  "hidden_size": [
+   "hidden_size"
+  ],
+  "num_experts": [
+   "num_experts"
+  ],
+  "experts_per_token": [
+   "num_experts_per_tok"
+  ],
+  "expert_width": [
+   "moe_intermediate_size"
+  ],
+  "drafting_layers": [
+   "mtp_num_hidden_layers"
+  ]
+ },
+ "chat_template": {
+  "file": "chat_template.jinja",
+  "turn_start": "<|start|>",
+  "turn_end": "<|eot|>",
+  "message_start": "<|message|>",
+  "message_end": "<|eom|>",
+  "roles": {
+   "system": "system",
+   "user": "user",
+   "assistant": "assistant",
+   "tool": "tool"
+  },
+  "think_start": "<|start|>assistant to=self<|message|>",
+  "think_end": "<|eom|>",
+  "tool_call": {
+   "syntax": "atem_xml",
+   "start": "<atem:function_calls>",
+   "end": "</atem:function_calls>",
+   "tools_start": "In this environment you have access to a set of tools",
+   "tools_end": "# Valid recipients:"
+  },
+  "stop": [
+   "<|eot|>",
+   "<|end_of_text|>"
+  ],
+  "thinking_switch": null,
+  "effort_switch": {
+   "name": "reasoning_strength",
+   "values": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+   ],
+   "default": "high"
+  },
+  "template_kwargs_fixed": {
+   "current_date": "2026-11-17"
+  },
+  "note": "Harmony-like channels: reasoning = an assistant message to=self ended by <|eom|>; a tool call = an assistant message to=<tool name> holding an <atem:function_calls> block; the answer = to=user ended by <|eot|>. No thinking on/off switch: the system turn always carries 'Reasoning strength: <low|medium|high|xhigh>.' (default high). The default system turn writes 'Current date: <strftime_now>' unless current_date is passed: fixed here so renders do not change with the day."
+ },
+ "sampling": {
+  "thinking": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 64
+  },
+  "template_kwargs": {
+   "reasoning_strength": "high",
+   "current_date": "2026-11-17"
+  },
+  "source": "model card README.md 'Best Practices' (temperature 1.0, top_p 0.95, top_k 64; reasoning strength high or xhigh for coding and agentic tasks) and generation_config.json (same three values), revision cec94fcf, read 17 Nov 2026",
+  "think_max_new": 16384,
+  "think_max_len": 32768
+ },
+ "memory": {
+  "kv_bytes_per_token": "count('full_attention') * 2 * num_key_value_heads * head_dim * 2",
+  "kv_bytes_per_token_check": null,
+  "kv_fixed_note": "plus the sliding layers' capped cache, not per token: count('sliding_attention') x sliding_window x 2 x num_key_value_heads x head_dim x 2 = 39 x 2048 x 1024 B = 81.8 MB (calc)",
+  "host_side": {
+   "contains": [],
+   "prefixes": [
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection."
+   ]
+  },
+  "embedding_on_card": "int8row",
+  "cards": 1,
+  "card_gib": 64,
+  "card_after_load_gib": 62.6,
+  "reserve_gib": 2.0,
+  "load_overhead_gib": 1.0,
+  "scoring_cap_gib": 50.0,
+  "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
+  "kv_replicated": false,
+  "state_gib_per_seq": 0.0
+ },
+ "verified": false
+}

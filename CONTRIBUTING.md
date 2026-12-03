@@ -1,0 +1,98 @@
+# Contributing to FITQ
+
+Thank you for contributing to **FITQ**! This repository contains the open FITQ container specification (`FORMAT.md`), normative C99 decoder & test vectors, independent Python reader (`reader2/`), and the open-source `fitq` converter (`fitq/`).
+
+---
+
+## Repository Architecture
+
+| Directory / File | Responsibility |
+|---|---|
+| [`FORMAT.md`](FORMAT.md) | Normative binary container spec, C99 reference decoder, and 19 conformance vectors |
+| [`check_spec.py`](check_spec.py) | Compiles & tests the C99 reference decoder (`--plant-fault` must exit non-zero) |
+| [`reader2/`](reader2/) | Independent Python + NumPy reader written strictly from `FORMAT.md` |
+| [`fitq/format/`](fitq/format/) | Container I/O (`header.py`, `writer.py`, `reader.py`, facade `container.py`), Hadamard rotations, trellis code specs (`t2`–`t6`), source-format decoders (`blockfp.py`), and model profiles (`models/*.json`) |
+| [`fitq/convert/families/`](fitq/convert/families/) | **Model-family plugins** (`@register_family`, `@register_router`) — auto-discovered with zero core edits |
+| [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch CUDA trellis Viterbi search kernels (`pmfast32.cu`, `pmsplit.cu`, `pm_viterbi.cu`) |
+| [`fitq/convert/`](fitq/convert/) | Streaming layer-by-layer driver (`driver.py`), CLI/recipe parsing (`cli_args.py`), container assembly (`assembly.py`), worker/stream runtime (`runtime/workers.py`), backward output-sensitivity statistics (`hout.py`, `H_out`), block error-feedback LDLQ rounding (`rounding.py`, `layer.py`), and checkpoint loader (`ckpt.py`) |
+| [`fitq/budget/`](fitq/budget/) | Unified mixed-width allocator (`automap.py`, `solve.py`, `rules.py`, `memory.py`, `auto_sensitivity.py`, `tools/perexpert.py`) |
+| [`fitq/eval.py`](fitq/eval.py) | Streaming held-out evaluation (forward KL, top-1/top-5 agreement, high-confidence token flips, perplexity) |
+| [`fitq/verify.py`](fitq/verify.py) | Independent `.fitq` integrity, SHA-256, scale finiteness, and multi-GPU tensor-parallel alignment verifier |
+
+---
+
+## Adding Support for a New Model Architecture (1–2 Files)
+
+Standard Hugging Face dense and MoE architectures (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `mixtral`, `gemma2`, `gemma3`, `deepseek_v3`, etc.) are auto-detected without any code changes.
+
+When a newly released model introduces custom tensor names, a new MoE routing formula, non-standard norms/residuals, or cross-layer state, you can add first-class support in **1 or 2 files without editing `driver.py`, `hout.py`, `automap.py`, `auto_sensitivity.py`, or `eval.py`**:
+
+### Case A — Standard `transformers` layers with custom names (1 file)
+1. Copy the closest profile in `fitq/format/models/*.json` to `fitq/format/models/<family>.json`.
+2. Update `match.model_type`, `prefix`, `roles`, `linear_roles`, `budget.groups`, `architecture`, and `memory`.
+3. Test with `fitq plan --model <MODEL>` to confirm every checkpoint tensor classifies cleanly (`0` unknown tensors).
+
+### Case B — Novel layer math, router, or cross-layer state (2 files)
+1. Add `fitq/format/models/<family>.json` with `"code_path": "<family>"`.
+2. Add `fitq/convert/families/<family>.py` using `@register_family` and (if needed) `@register_router`:
+
+```python
+from fitq.convert.families import DecoderArch, register_family, register_router, topk_lowest
+
+@register_router("my_router")
+def _route_my_model(self, hidden_states):
+    ...  # pinned tie-break using topk_lowest(...)
+
+@register_family("my_family")
+class MyFamilyArch(DecoderArch):
+    CODE_PATH = "my_family"
+    ...
+```
+
+FITQ discovers `@register_family(...)` modules in `fitq/convert/families/*.py` automatically (via AST scan for CPU-only `fitq plan` and dynamic import on GPU). External packages can also expose adapters via the `fitq.families` Python entry-point group.
+
+**Reference examples in this repo:**
+- Minimal subclass (`~30` lines): [`fitq/convert/families/glimmer.py`](fitq/convert/families/glimmer.py)
+- Standalone layer math + ungated ReLU² MoE + MXFP4/BF16: [`fitq/convert/families/ergo.py`](fitq/convert/families/ergo.py)
+- Multi-stream Sinkhorn hyper-connections + cross-layer shared KV/indexer packed into carry width `W` + host-RAM n-gram lookup tables (`ple_cache`): [`fitq/convert/families/deepseek_v41.py`](fitq/convert/families/deepseek_v41.py)
+- Looped layer schedules (`schedule` + multi-slot carry width `W`): [`fitq/convert/families/inkling2.py`](fitq/convert/families/inkling2.py)
+
+---
+
+## Adding a New Source Checkpoint Format
+
+FITQ reads BF16, FP16, FP32, NVFP4, MXFP8, MXFP4 (`U8`/`I8` + `E8M0`), 2D `E8M0` FP8 (`[32, 32]`), and standard HF FP8 (`F32`/`F16`/`BF16` scales) checkpoints via [`fitq/format/blockfp.py`](fitq/format/blockfp.py).
+
+To register a new compressed source format without modifying `ckpt.py`, call `fitq.format.blockfp.register_source_format(name, decoder=..., passthrough=False, elem_bits=...)` and add discovery matching in `discover_sources()`.
+
+---
+
+## Running Tests & Verification
+
+### 1. Spec & Conformance Checks (CPU only)
+```bash
+python3 check_spec.py FORMAT.md
+python3 check_spec.py --plant-fault FORMAT.md   # must exit non-zero
+python3 reader2/fitq_golden.py --vectors FORMAT.md
+python3 reader2/fitq_golden.py --check vectors/EXPECTED.json
+```
+
+### 2. Python Unit Suite (CPU)
+```bash
+CUDA_VISIBLE_DEVICES="" pytest -v
+```
+All tests in `tests/` run cleanly from the repository root on CPU (GPU-only kernel proofs skip automatically when CUDA is unavailable).
+
+### 3. CUDA Kernel Bit-Exactness Proofs (NVIDIA `sm_80+` GPU)
+```bash
+pytest tests/test_pmfast32_fast.py tests/test_pmsplit_fast.py -v
+```
+
+---
+
+## Pull Request Checklist
+
+- **No silent fallbacks:** Unrecognized tensors, unknown MoE router classes, NaN/Inf values, and mismatched options must fail loudly with actionable errors.
+- **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
+- **Honest verification labels:** Clearly state whether a new model plugin was tested on real safetensors headers + synthetic checkpoints or on a full-scale checkpoint run.
+- **Format stability:** Do not change the binary layout or decoder math in `FORMAT.md` without matching updates to the C99 reference decoder, `reader2/`, and `vectors/`.

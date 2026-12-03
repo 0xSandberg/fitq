@@ -1,0 +1,382 @@
+{
+ "format": "fitq-model/1",
+ "name": "inkling2_loop",
+ "describes": "Inkling-2-Mini (inkling2_loop; text model inkling2_loop_text under text_config): 24 physical layers (layers 6-17 looped 3x for 48 layer applications), 128 routed experts top-8, sliding + global attention, 23-layer vision encoder.",
+ "match": {
+  "model_type": [
+   "inkling2_loop"
+  ]
+ },
+ "prefix": "model.llm.",
+ "roles": [
+  {
+   "role": "attn",
+   "match": "{layer}attn\\.(wq_du|wk_dv|wv_dv|wo_ud|gate_attn|wr_du)\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "linear_gate",
+   "match": "{layer}attn\\.(attn_sink_proj\\.weight|k_sconv\\.weight_proj|v_sconv\\.weight_proj)$",
+   "kind": "exact"
+  },
+  {
+   "role": "linear_gate",
+   "match": "{layer}controllers\\.(attn|k|v|mlp)\\.(down|forget|gain)_weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "exact_misc",
+   "match": "{layer}(attn\\.(k_sconv|v_sconv)\\.(weight|static_w)|attn_sconv\\.weight|mlp_sconv\\.weight|attn\\.(q_l2_clip|rel_l2_clip)\\.scale|attn\\.rel_logits_proj\\.proj)$",
+   "kind": "exact"
+  },
+  {
+   "role": "exact_misc",
+   "match": "{prefix}(attn_res\\.(attn_queries|mlp_queries)\\.\\d+|attn_res\\.output_query|middle_cycle_cross_pass_(kv_)?queries)$",
+   "kind": "exact"
+  },
+  {
+   "role": "experts",
+   "match": "{layer}mlp\\.experts\\.w(13|2)_weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "router",
+   "match": "{layer}mlp\\.gate\\.(weight|bias)$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{layer}(attn_norm|mlp_norm|q_input_norm|k_input_norm|v_input_norm)\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{prefix}(norm|embed_norm)\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "embedding",
+   "match": "{prefix}embed\\.weight$",
+   "kind": "int8row"
+  },
+  {
+   "role": "head",
+   "match": "{prefix}unembed\\.weight$",
+   "kind": "plain8"
+  },
+  {
+   "role": "vision",
+   "match": "^model\\.visual\\.",
+   "kind": "exact"
+  }
+ ],
+ "linear_roles": {
+  "self_attn.q_proj.linear": "attn",
+  "self_attn.k_proj.linear": "attn",
+  "self_attn.v_proj.linear": "attn",
+  "self_attn.o_proj.linear": "attn",
+  "self_attn.o_proj.gate_proj": "attn",
+  "self_attn.relative_position_bias.linear": "attn",
+  "self_attn.sink_proj": "linear_gate",
+  "self_attn.k_proj.sconv.weight_proj": "linear_gate",
+  "self_attn.v_proj.sconv.weight_proj": "linear_gate",
+  "q_message_gate.down_proj": "linear_gate",
+  "q_message_gate.forget_gate_proj": "linear_gate",
+  "q_message_gate.message_gate_proj": "linear_gate",
+  "k_message_gate.down_proj": "linear_gate",
+  "k_message_gate.forget_gate_proj": "linear_gate",
+  "k_message_gate.message_gate_proj": "linear_gate",
+  "v_message_gate.down_proj": "linear_gate",
+  "v_message_gate.forget_gate_proj": "linear_gate",
+  "v_message_gate.message_gate_proj": "linear_gate",
+  "mlp_message_gate.down_proj": "linear_gate",
+  "mlp_message_gate.forget_gate_proj": "linear_gate",
+  "mlp_message_gate.message_gate_proj": "linear_gate"
+ },
+ "rounding": {
+  "onesided": [],
+  "shared_expert_inputs": []
+ },
+ "engine_groups": [],
+ "engine_groups_note": "no FITQ engine lane for this family yet (upstream TensorFold: open PR #4387); the groups are set when one exists",
+ "budget": {
+  "groups": {
+   "self_attn.q_proj.linear": "attn_in",
+   "self_attn.k_proj.linear": "attn_in",
+   "self_attn.v_proj.linear": "attn_in",
+   "self_attn.o_proj.gate_proj": "attn_in",
+   "self_attn.relative_position_bias.linear": "attn_in",
+   "self_attn.o_proj.linear": "attn_out"
+  },
+  "group_patterns": []
+ },
+ "architecture": {
+  "code_path": "inkling2_loop",
+  "code_path_note": "fitq.convert.families.inkling2.Inkling2LoopArch: the loop schedule (layer, pass), the carried state (hidden + block states + pre-loop + previous pass), transformers' own names and converters, fp32-kept parameters (tests/test_inkling2_arch.py)",
+  "transformers_module": "transformers.models.inkling2_loop.modeling_inkling2_loop",
+  "transformers_min": "5.24.0",
+  "classes": {
+   "norm": "Inkling2LoopRMSNorm",
+   "rotary": null,
+   "inmemory_model": null,
+   "layers": {
+    "sliding_plain": "Inkling2LoopSlidingDecoderLayer",
+    "sliding_loop": "Inkling2LoopSlidingLoopDecoderLayer",
+    "full_plain": "Inkling2LoopFullDecoderLayer",
+    "full_loop": "Inkling2LoopFullLoopDecoderLayer"
+   }
+  },
+  "text_config": "text_config",
+  "layer_types": {
+   "hybrid_sliding": "create_sliding_window_causal_mask",
+   "hybrid": "create_causal_mask"
+  },
+  "sliding_type": "hybrid_sliding",
+  "conv_mask": "create_recurrent_attention_mask",
+  "default_layer_type": null,
+  "moe": true,
+  "experts": {
+   "module": "mlp.experts",
+   "router": "mlp.gate",
+   "fused": {
+    "gate_up": "w13_weight",
+    "down": "w2_weight"
+   },
+   "fused_note": "the checkpoint's fused expert tensors under the experts module (gate/up rows interleaved in w13; the read-back check's coverage maps them to the per-expert records)",
+   "gate_grad": "module",
+   "gate_grad_note": "softcapped SwiGLU (Inkling2LoopSoftcappedSwiGLU, mlp_gate_softcap 4, mlp_up_softcap 25): the expert output statistics take its partial derivatives by autograd (fitq.convert.hout._ExpertStats), not the silu formulas"
+  },
+  "routers": {
+   "Inkling2LoopTopKRouter": "sigmoid_score_bias_topk_scaled"
+  },
+  "conversion_mapping": "inkling2_loop_text",
+  "module_layer_prefix": "model.layers.",
+  "model_names": {
+   "embedding": "model.embed_tokens.weight",
+   "embed_norm": "model.embed_tokens.embed_norm.weight",
+   "final_norm": "model.norm.weight",
+   "final_input": "model.final_input.query",
+   "message_input": "model.message_input.query"
+  },
+  "checkpoint_local": {
+   "self_attn.q_proj.linear": "attn.wq_du",
+   "self_attn.k_proj.linear": "attn.wk_dv",
+   "self_attn.v_proj.linear": "attn.wv_dv",
+   "self_attn.o_proj.linear": "attn.wo_ud",
+   "self_attn.o_proj.gate_proj": "attn.gate_attn",
+   "self_attn.relative_position_bias.linear": "attn.wr_du"
+  },
+  "checkpoint_local_note": "decoder-layer module name -> checkpoint name (under the layer prefix) of every packed linear: records keep the checkpoint's names; tests/test_inkling2_arch.py checks it against transformers' conversion mapping",
+  "embedding": "embed.weight",
+  "final_norm": "norm.weight",
+  "head": "model.llm.unembed.weight",
+  "drafting": null,
+  "drafting_note": "the drafter (mtp.safetensors: 3-layer block drafter + markov head, 0.32B, BF16) is not in the text checkpoint index; kept as shipped until a drafting layout exists",
+  "no_grad_linears": [],
+  "inmemory": false
+ },
+ "config_keys": {
+  "layers": [
+   "num_hidden_layers"
+  ],
+  "hidden_size": [
+   "hidden_size"
+  ],
+  "num_experts": [
+   "n_routed_experts"
+  ],
+  "experts_per_token": [
+   "num_experts_per_tok"
+  ],
+  "expert_width": [
+   "intermediate_size"
+  ],
+  "drafting_layers": []
+ },
+ "chat_template": {
+  "file": "chat_template.jinja",
+  "prefix": null,
+  "turn_start": null,
+  "turn_end": "<|end_message|>",
+  "roles": {
+   "system": "<|message_system|>",
+   "user": "<|message_user|>",
+   "assistant": "<|message_model|>",
+   "tool": "<|message_tool|>"
+  },
+  "roles_note": "a message part is <role token> <content kind token> text <|end_message|>; content kinds <|content_text|>, <|content_thinking|>, <|content_image|>, <|content_invoke_tool_json|>, <|content_xml|> (tool declarations); an assistant turn ends <|content_model_end_sampling|>",
+  "think_start": "<|content_thinking|>",
+  "think_end": "<|end_message|>",
+  "tool_call": {
+   "syntax": "inkling_json",
+   "start": "<|content_invoke_tool_json|>",
+   "end": "<|end_message|>",
+   "tools_start": "tool_declare<|content_xml|>",
+   "tools_end": "<|end_message|>"
+  },
+  "stop": [
+   "<|content_model_end_sampling|>"
+  ],
+  "thinking_switch": null,
+  "effort_switch": {
+   "name": "reasoning_effort",
+   "values": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": 0.9
+  },
+  "effort_note": "the template renders '<|message_system|><|content_text|>Thinking effort level: X<|end_message|>' before the first non-system message; default 0.9 (= 'high'); a number in [0, 0.99] is accepted too",
+  "unverified_note": "markers read from the template, not yet checked by the text tools (sampletext guards): gap below"
+ },
+ "sampling": {
+  "thinking": {
+   "temperature": 1.0
+  },
+  "template_kwargs": {},
+  "source": "generation_config.json of thinkingmachines/Inkling-2-Mini (do_sample, temperature 1.0; no top_p / top_k given); template reasoning_effort default 0.9",
+  "think_max_new": 16384,
+  "think_max_len": 32768
+ },
+ "memory": {
+  "kv_bytes_per_token": "8 * 2 * num_key_value_heads * head_dim * 2",
+  "kv_bytes_per_token_check": null,
+  "kv_note": "Global attention KV caches (8 global layer visits per token; sliding layers have fixed window rings).",
+  "host_side": {
+   "contains": [],
+   "prefixes": [
+    "model.visual."
+   ]
+  },
+  "embedding_on_card": "int8row",
+  "cards": 1,
+  "card_gib": 64,
+  "card_after_load_gib": 62.6,
+  "reserve_gib": 2.0,
+  "load_overhead_gib": 1.79,
+  "scoring_cap_gib": 50.0,
+  "source": "[measured 08b36e9f10] TensorFold CUDA on inkling2_opt2_15p9gb: par=1 ctx=4096 16,166 MiB (prompt_rows=512) / 17,172 MiB (prompt_rows=2048); par=1 ctx=131072 20,142 MiB (512); par=8 ctx=8192 20,146 MiB (512); par=16 ctx=2048 21,298 MiB (512). SWA ring = window + prompt_rows - 1 (~240 MiB/user @512, ~480 MiB/user @2048) + ~50 MiB/user conv/rewind state.",
+  "kv_replicated": false,
+  "state_gib_per_seq": 0.0488,
+  "applications": [
+   {
+    "layers": [
+     6,
+     17
+    ],
+    "count": 3
+   }
+  ],
+  "kv_caches": [
+   {
+    "name": "global",
+    "layers": [
+     5,
+     11,
+     17,
+     23
+    ],
+    "values_per_token": 2048,
+    "window": null,
+    "caches": 8,
+    "source": "2 * num_key_value_heads * head_dim; 8 applications (L5, L23 once + L11, L17 x3)"
+   },
+   {
+    "name": "local",
+    "layers": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     6,
+     7,
+     8,
+     9,
+     10,
+     12,
+     13,
+     14,
+     15,
+     16,
+     18,
+     19,
+     20,
+     21,
+     22
+    ],
+    "values_per_token": 2048,
+    "window": 1024,
+    "caches": 40,
+    "source": "2 * swa_num_key_value_heads * swa_head_dim; sliding_window=1024 across 40 applications; engine ring = window + prompt_rows - 1 (240 MiB/user at prompt_rows=512, 480 MiB/user at prompt_rows=2048)"
+   }
+  ],
+  "kv_value_bytes": {
+   "bf16": 2.0,
+   "q8": 1.0625,
+   "int8": 1.0625
+  },
+  "measured_vram_mib": {
+   "build": "08b36e9f10",
+   "status": "measured",
+   "model_file": "inkling2_opt2_15p9gb (15.90 GB disk / ~14.23 GiB text GPU weights)",
+   "points": [
+    {
+     "parallel": 1,
+     "context": 4096,
+     "prompt_rows": 512,
+     "vram_mib": 16166
+    },
+    {
+     "parallel": 1,
+     "context": 4096,
+     "prompt_rows": 2048,
+     "vram_mib": 17172
+    },
+    {
+     "parallel": 1,
+     "context": 131072,
+     "prompt_rows": 512,
+     "vram_mib": 20142
+    },
+    {
+     "parallel": 8,
+     "context": 8192,
+     "prompt_rows": 512,
+     "vram_mib": 20146
+    },
+    {
+     "parallel": 16,
+     "context": 2048,
+     "prompt_rows": 512,
+     "vram_mib": 21298
+    }
+   ]
+  }
+ },
+ "gaps": [
+  {
+   "part": "converter switches for looped layers",
+   "needs": "built for the serial streamed lead only: --expert-workers / --worker / --pipeline / --mode inmemory / --record-to / --round-from / --capture-spill / --upstream-* / --layers / --router-term / the quality line are refused (convert.py); output statistics: one label draw, --segment 1, no --row-chunk (hout.py). The real model's expert calls stay in host memory (~5 GB per application of a layer at 1.1M tokens)",
+   "kind": "code",
+   "source": "Inkling-2-Mini onboarding"
+  },
+  {
+   "part": "protect constants, recipe, chat markers checked by the text tools, bench spec",
+   "needs": "measured per family (protect off until then)",
+   "kind": "measure",
+   "source": "Generality 5.3-10"
+  }
+ ],
+ "protect": {
+  "share_min": 0.99,
+  "floor_bits": 4,
+  "source": "FITQ 1.0 MoE default (every-token attention >= 4-bit floor; width-map wins over floor)"
+ },
+ "verified": true
+}

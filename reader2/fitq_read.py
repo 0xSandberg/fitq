@@ -240,10 +240,16 @@ class FitqFile:
             refuse(f, f"keys missing {sorted(want - set(rec))}")
         if set(rec) != want:
             raise Unknown(sorted(set(rec) - want)[0], f"key not defined for kind {kind}")
-        if "code" in rec and (type(rec["code"]) is not str or rec["code"] not in CODE_TYPES):
-            raise Unknown("code", f"unknown code type {rec['code']!r} (known: {', '.join(sorted(CODE_TYPES))})")
-        if kind == "exact" and (type(rec["dtype"]) is not str or rec["dtype"] not in DTYPES):
-            raise Unknown("dtype", f"unknown dtype {rec['dtype']!r}")
+        if "code" in rec:
+            if type(rec["code"]) is not str:
+                refuse(f + ".code", f"not a string: {rec['code']!r}")
+            if rec["code"] not in CODE_TYPES:
+                raise Unknown("code", f"unknown code type {rec['code']!r} (known: {', '.join(sorted(CODE_TYPES))})")
+        if kind == "exact":
+            if type(rec["dtype"]) is not str:
+                refuse(f + ".dtype", f"not a string: {rec['dtype']!r}")
+            if rec["dtype"] not in DTYPES:
+                raise Unknown("dtype", f"unknown dtype {rec['dtype']!r}")
         if kind in MATRIX_KINDS:
             if len(shape) != 2 or min(shape) < 16 or shape[0] % 16 or shape[1] % 16:
                 refuse(f + ".shape", f"{shape} is not [N, K] with N, K positive multiples of 16")

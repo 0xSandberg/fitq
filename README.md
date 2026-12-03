@@ -15,11 +15,9 @@
 
 **FITQ** is an open, engine-agnostic, hardware-portable weight format for large dense and Mixture-of-Experts (MoE) language models. One `.fitq` file is designed to run natively across modern GPUs and unified-memory accelerators — built from first principles so any inference engine and any vendor's 8-bit integer matrix units can push both single-user decode and long-context prefill right up to silicon rooflines.
 
-This repository contains the complete, standalone **FITQ** format specification, a normative C99 reference decoder and test-vector checker, an independent Python + NumPy reference reader, and binary conformance vectors.
+This repository contains the complete **FITQ** format specification, normative C99 reference decoder and test-vector checker, independent Python + NumPy reader, binary conformance vectors, **and the open-source FITQ converter (`fitq` Python package + multi-arch CUDA trellis encoders)** for quantizing dense and MoE Hugging Face models into `.fitq` checkpoints.
 
-> **Quantizer / converter:** The standalone open-source **FITQ converter** (for quantizing your own models into `.fitq` checkpoints) is currently being cleaned up and will be released as open source shortly.
->
-> **Early-format note:** FITQ is brand new. Our first-generation reference kernels (launching first in TensorFold) have only been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** are early/experimental and not yet hardware-tuned, and **AMD, Intel, Vulkan, and fast CPU** backends do not exist yet. See [Current Implementation Status](#current-implementation-status) below.
+> **Early-format note:** FITQ is brand new. Our first-generation inference kernels (launching first in TensorFold) have only been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** are early/experimental and not yet hardware-tuned, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The CUDA **converter** requires NVIDIA Ampere or newer (`sm_80+`). See [Current Implementation Status](#current-implementation-status) below.
 
 ---
 
@@ -75,7 +73,7 @@ Evaluated head-to-head against published baselines by forward KL divergence agai
 - **`Inkling-2-Mini` (`15.90 GB` vs `TFQ3` at `16.76 GB` — `5.1%` smaller):**
   `-26.9%` lower overall forward KL across `6 / 6` open domains and `-14.7%` across `6 / 6` external domains (`217 / 240` wins, `98.40%` top-1 agreement), ranking #1 on both `MBPP+` (`75.75%`) and `BFCL v3` (`78.05`).
 
-Full benchmark receipts, model cards, and Day-1 serving recipes (launching first on TensorFold) are rolling out over the next 24 hours — follow [@Morrowmake](https://x.com/Morrowmake) for each drop.
+Full benchmark receipts, model cards, and serving recipes (launching first on TensorFold) are published alongside this release — follow [@Morrowmake](https://x.com/Morrowmake) for updates and new model drops.
 
 ---
 
@@ -85,6 +83,7 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Target / Component | Status | Notes |
 |---|---|---|
+| **FITQ Converter (`fitq plan \| quantize \| eval \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package + multi-arch CUDA trellis encoders (`sm_80+`: Ampere, Ada, Hopper, Blackwell), streamed layer-by-layer conversion, multi-GPU sharding, sensitivity-aware per-expert bit allocation (`--quality max`), held-out KL/top-1/PPL evaluation (`fitq eval`), and automatic generic Hugging Face dense & MoE model support. |
 | **Normative C99 decoder (`FORMAT.md`) & Python reader (`reader2/`)** | **Tested** | `19 / 19` spec vectors and `3 / 3` golden `.fitq` files pass (`check_spec.py --plant-fault` fails loudly). Correctness references only, not fast inference kernels. |
 | **NVIDIA CUDA — Ampere (`sm_80` / `sm_86`, e.g. `CMP 170HX`, `RTX 3090`, `A100`)** | **Hardware-tested & tuned (early)** | First-generation kernels in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks, with substantial optimization headroom still ahead. |
 | **NVIDIA CUDA — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Compiled only (untested on hardware)** | Release binaries emit SASS via the Ampere `mma.sync` path and should run, but have not been hardware-tested or tuned for Ada, Hopper (`WGMMA`/TMA), or Blackwell yet. |
@@ -112,16 +111,96 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Path | Description |
 |---|---|
+| [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq plan`, `fitq quantize`, `fitq eval`, `fitq drafter`, `fitq verify`), CUDA trellis encoders (`t2`–`t6`), two-sided input/output sensitivity statistics (`H_in`/`H_out`), sensitivity-based bit allocator, and model profiles |
+| [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: quality tiers, calibration text, held-out `fitq eval`, hardware requirements, and adding new model architectures |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Repository map, 2-file model plugin guide (`@register_family`, `@register_router`), source-format registry, and test checklist |
+| [`pyproject.toml`](pyproject.toml) | Python package metadata (`pip install -e ".[cuda]"`) |
 | [`FORMAT.md`](FORMAT.md) | Complete FITQ binary container specification, storage kinds, seven trellis code types (`t2`–`t6`), normative C99 reference decoder, and 19 test vectors |
 | [`check_spec.py`](check_spec.py) | Extracts and compiles the C99 decoder from `FORMAT.md` (`-std=c99 -O2 -Wall -Wextra -Werror`) and verifies all 19 test vectors, invariants, and fault controls |
 | [`reader2/`](reader2/) | Independent Python 3 + NumPy reader written directly from `FORMAT.md` |
 | [`vectors/`](vectors/) | Binary `.fitq` conformance files (`rows.fitq`, `ends.fitq`, `drafter.fitq`) and `EXPECTED.json` |
+| [`tests/`](tests/) | Spec, format, allocator, and CUDA kernel bit-exactness test suite |
 | [`LICENSE`](LICENSE) | Apache-2.0 licence for code and scripts (`Copyright 2026 Morrowmake`) |
 | [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0) | CC BY 4.0 licence for `FORMAT.md` and test vectors |
 
 ---
 
-## Quick Start & Conformance Checks (CPU Only)
+## Quantizing Your Own Models (`fitq` Converter)
+
+Requirements for GPU conversion: Linux with Python 3.10+, CUDA toolkit (`nvcc`), and an NVIDIA Ampere or newer GPU (`sm_80+`: RTX 30/40/50 series, CMP 170HX, A100, H100, B200). CUDA encoder kernels JIT-compile automatically on first run into `~/.cache/fitq/torch_ext`.
+
+### Install
+
+```bash
+git clone https://github.com/Morrowmake/fitq.git
+cd fitq
+pip install -e ".[cuda]"
+```
+
+*(For CPU-only planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
+
+### 1. Plan size, VRAM, KV cache, and bit breakdown (no GPU needed)
+
+```bash
+# Preview a 4.0 bpw mixed-precision plan (local dir or Hugging Face repo ID)
+fitq plan --model Qwen/Qwen3-8B --bpw 4.0
+
+# Or target your exact GPU VRAM + context window (shows a context menu if --context is omitted)
+fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 32k
+```
+
+### 2. Quantize a model end-to-end
+
+```bash
+# Quick start: 4.0 bpw using the bundled offline 6-domain calibration corpus (zero flags needed)
+fitq quantize --model Qwen/Qwen3-8B --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
+
+# Fit a specific VRAM budget + context length with custom calibration data
+fitq quantize \
+  --model /path/to/My-MoE-Model \
+  --text ./calib.jsonl \
+  --vram 24G --cards 1 --context 64k \
+  --out ./My-MoE-FITQ
+
+# Maximum quality on MoE or dense models: sensitivity-guided per-expert bit allocation across multiple GPUs
+fitq quantize \
+  --model /path/to/My-MoE-Model \
+  --text code=./code.jsonl --text chat=./chat.jsonl \
+  --bpw 3.9 \
+  --quality max \
+  --gpus auto \
+  --out ./My-MoE-FITQ-3.9bpw
+```
+
+Key options:
+- **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
+- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]`. If omitted, uses the **bundled offline 6-domain calibration corpus** (~5.8M permissive-license tokens across `code`, `tools`, `math`, `multilingual`, `chat`, and `structured` with automatic MoE coverage sizing); supply your own `--text` (or own-model replies) for specialized workloads or heavy reasoning models.
+- **Resumable:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts).
+- **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
+
+### 3. Verify integrity, measure held-out quality & convert a drafter
+
+```bash
+# Verify header signature, per-tensor SHA-256 digests, finite scales, and multi-GPU tensor-parallel alignment
+fitq verify ./Qwen3-8B-FITQ-4.0bpw
+
+# Measure forward KL divergence, top-1/top-5 agreement, and perplexity
+# (omitting --text uses the bundled strictly disjoint 6-domain held-out eval set with a By Domain table;
+#  pass --text ./heldout.jsonl for your own benchmark)
+fitq eval \
+  --orig Qwen/Qwen3-8B \
+  --quant ./Qwen3-8B-FITQ-4.0bpw \
+  --out ./eval_report.json
+
+# Convert a standalone speculative drafter (pairs generically across all quant tiers of the same base model)
+fitq drafter --model /path/to/DFlash2 --target ./Qwen3-8B-FITQ-4.0bpw --out ./DFlash2-FITQ
+```
+
+For full guidance on quality tiers, calibration corpora, hardware requirements, and converting unfamiliar or newly released architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).
+
+---
+
+## Format Spec & Conformance Checks (CPU Only)
 
 Requirements: Python 3.10+, a C99 compiler (`cc`), and `numpy` (for `reader2`).
 
@@ -160,14 +239,14 @@ Everything an inference engine needs to load, verify, and decode FITQ files is s
 2. Implement the two small integer decoder families (`t2`–`t3` and `t3p5`–`t6`, `FORMAT.md` §6) against the 19 normative C99 vectors via `check_spec.py`.
 3. Validate end-to-end tensor reconstruction (including Hadamard unrotation, `plain8`, `int8row`, `packedrow`, and generic drafter pairing) against `vectors/EXPECTED.json`.
 
-FITQ is completely engine-agnostic — nothing in the container format, header schema, or trellis decoders depends on any specific runtime. Our Day-1 serving recipes (targeting TensorFold, with early CUDA and Apple Silicon Metal kernels) are rolling out over the next 24 hours, and additional engine integrations (`llama.cpp`, `vLLM`, `SGLang`, `MLX`, and others) are welcome. The standalone open-source FITQ quantizer/converter is currently being cleaned up and will be released shortly.
+FITQ is completely engine-agnostic — nothing in the container format, header schema, or trellis decoders depends on any specific runtime. Our Day-1 serving recipes (targeting TensorFold, with early CUDA and Apple Silicon Metal kernels) are live alongside this repository, and additional engine integrations (`llama.cpp`, `vLLM`, `SGLang`, `MLX`, and others) are welcome.
 
 ---
 
 ## Licences
 
 - **Specification (`FORMAT.md`) and test vectors (`vectors/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
-- **Reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
+- **Converter package (`fitq/`), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
 
 ---
 

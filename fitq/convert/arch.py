@@ -1,0 +1,770 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Model source of the converter: one decoder layer at a time from the safetensors (layer-by-layer = 'streamed'), or
+a chunk of consecutive layers built once and kept (= 'in-memory'; both give identical bits).
+
+Families: known architectures load their explicit profile from ``fitq/format/models/*.json``, while standard
+Hugging Face dense and MoE CausalLM architectures without a dedicated JSON profile are auto-detected via
+``fitq.convert.settings.generic_hf_settings`` (``code_path = 'decoder'``). Custom architectures can also pass
+``--model-settings FILE``.
+
+Per-layer kwargs are created by transformers' own mask functions (create_causal_mask / create_recurrent_attention_mask).
+MoE routers are pinned (deterministic tie-breaking to the lowest expert index), and an unknown router class or one
+whose pinned forward differs from its own is a hard error.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import math
+import os
+import types
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fitq.convert.ckpt import Checkpoint
+from fitq.convert.settings import CODE_PATHS, ModelSettings, discover_family_code_paths, for_model, register_code_path
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# router (pinned tie-breaking): softmax top-k family
+# ----------------------------------------------------------------------------------------------------------------------
+def topk_lowest(v: torch.Tensor, k: int):
+    """(values, indices) of the k largest entries, largest first; ties to the lowest index (stable sort)."""
+    s = torch.sort(v, dim=-1, descending=True, stable=True)
+    return s.values[..., :k], s.indices[..., :k]
+
+
+def _route_softmax(self, hidden_states):
+    """Qwen3MoeTopKRouter.forward with the pinned tie-break: softmax over all experts in fp32, top-k of the bf16
+    logits (ties to the lowest index), renormalised (Qwen3.5-MoE always renormalises)."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits, dtype=torch.float, dim=-1)
+    idx = topk_lowest(logits, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val.to(logits.dtype), idx
+
+
+def _route_softmax_flag(self, hidden_states):
+    """OlmoeTopKRouter.forward (transformers 5.22; softmax over all experts in fp32, top-k, renormalised only when the
+    config's norm_topk_prob, OLMoE: False) with the pinned tie-break: the same arithmetic as _route_softmax, whose
+    renormalisation is unconditional (Qwen3.5-MoE), so that rule is left as it is; this one reads the module's own
+    norm_topk_prob."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits, dtype=torch.float, dim=-1)
+    idx = topk_lowest(logits, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    if self.norm_topk_prob:
+        val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val.to(logits.dtype), idx
+
+
+def _route_sigmoid_bias(self, hidden_states):
+    """Kolibri1TopKRouter.forward (transformers 5.22) with the pinned tie-break: fp32 logits (the class's own two ways
+    of making them: bf16 product with fp32 output on a card without autograd, else an fp32 product), experts chosen by
+    the top-k of logits + the learned bias (ties to the lowest index), weights = sigmoid of the chosen logits,
+    renormalised only when norm_topk_prob."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    if x.is_cuda and x.dtype == self.weight.dtype and not torch.is_grad_enabled():
+        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+    else:
+        logits = F.linear(x.float(), self.weight.float())
+    idx = topk_lowest(logits + self.e_score_correction_bias, self.top_k)[1]
+    val = logits.gather(1, idx).sigmoid()
+    if self.norm_topk_prob:
+        val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val, idx
+
+
+def _route_sigmoid_group(self, hidden_states):
+    """Glm5NextTextTopkRouter.forward (transformers 5.22, DeepSeek-V3 'noaux_tc' routing) with the pinned tie-break:
+    fp32 logits, scores = sigmoid(logits), choice key = scores + e_score_correction_bias; with n_group > 1 the groups
+    are ranked by the sum of their two best choice keys and the topk_group best kept (ties to the lowest group index),
+    experts of the other groups excluded; experts = the top-k of the choice key (ties to the lowest index); weights =
+    the chosen scores, divided by (their sum + 1e-20) when norm_topk_prob, times routed_scaling_factor."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x.float(), self.weight.float())
+    scores = logits.sigmoid()
+    choice = scores + self.e_score_correction_bias
+    n_grp = int(getattr(self, "num_group", getattr(self, "n_group", 1)) or 1)
+    if n_grp > 1:
+        g = choice.view(choice.shape[0], n_grp, -1)
+        keep = topk_lowest(g.topk(2, dim=-1)[0].sum(-1), self.topk_group)[1]
+        gm = torch.zeros(g.shape[:2], dtype=torch.bool, device=g.device).scatter_(1, keep, True)
+        choice = choice.masked_fill(~gm.repeat_interleave(g.shape[2], dim=1), float("-inf"))
+    idx = topk_lowest(choice, self.top_k)[1]
+    val = scores.gather(1, idx)
+    if self.norm_topk_prob:
+        val = val / (val.sum(dim=-1, keepdim=True) + 1e-20)
+    return logits, val * self.routed_scaling_factor, idx
+
+
+def _route_sigmoid_score_bias_scaled(self, hidden_states):
+    """Inkling2LoopTopKRouter.forward (transformers 5.24) with the pinned tie-break: fp32 logits, scores = the class's
+    score function (sigmoid), experts = the top-k of scores + the learned bias (ties to the lowest index; the class's
+    torch.topk is unsorted), weights = the chosen scores renormalised (+1e-20, as the class) times
+    routed_scaling_factor."""
+    x = hidden_states.float().reshape(-1, self.hidden_dim)
+    logits = F.linear(x, self.weight)
+    scores = self.score_fn(logits)
+    idx = topk_lowest(scores + self.e_score_correction_bias, self.top_k)[1]
+    val = scores.gather(1, idx)
+    val = val / (val.sum(dim=-1, keepdim=True) + 1e-20)
+    return logits, val * self.routed_scaling_factor, idx
+
+
+def _route_softmax_f32(self, hidden_states):
+    """MixtralTopKRouter.forward with the pinned tie-break: softmax over all experts in fp32, top-k,
+    renormalised in fp32 (scores returned in fp32, matching MixtralTopKRouter)."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits.float(), dim=-1)
+    idx = topk_lowest(probs, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val, idx
+
+
+# pinned router functions by the name a settings file gives them (architecture.routers: router class -> function name)
+ROUTER_FUNCTIONS: dict = {"softmax_topk_renorm": _route_softmax, "softmax_topk_renorm_f32": _route_softmax_f32,
+                          "softmax_topk": _route_softmax_flag,
+                          "sigmoid_bias_topk": _route_sigmoid_bias,
+                          "sigmoid_bias_group_topk_scaled": _route_sigmoid_group,
+                          "sigmoid_score_bias_topk_scaled": _route_sigmoid_score_bias_scaled}
+_ROUTER_OK: dict = {}
+_FAMILY_CLASSES: dict[str, type] = {}
+_ENTRYPOINTS_LOADED = False
+
+
+def register_router(name: str):
+    """Decorator registering a pinned MoE router function under ``ROUTER_FUNCTIONS[name]``."""
+    def _wrap(fn):
+        ROUTER_FUNCTIONS[str(name)] = fn
+        return fn
+    return _wrap
+
+
+def register_family(code_path: str):
+    """Decorator registering a model-family adapter class for ``architecture.code_path``."""
+    def _wrap(cls):
+        cls.CODE_PATH = str(code_path)
+        _FAMILY_CLASSES[str(code_path)] = cls
+        register_code_path(str(code_path), cls.__module__, cls.__name__)
+        return cls
+    return _wrap
+
+
+def _load_external_family_entrypoints() -> None:
+    """Optionally load third-party ``fitq.families`` entry points (once)."""
+    global _ENTRYPOINTS_LOADED
+    if _ENTRYPOINTS_LOADED:
+        return
+    _ENTRYPOINTS_LOADED = True
+    try:
+        from importlib import metadata as _im
+        eps = _im.entry_points(group="fitq.families")
+    except Exception:
+        return
+    for ep in eps:
+        try:
+            cls = ep.load()
+            if isinstance(cls, type) and hasattr(cls, "CODE_PATH"):
+                _FAMILY_CLASSES[str(cls.CODE_PATH)] = cls
+                register_code_path(str(cls.CODE_PATH), cls.__module__, cls.__name__)
+        except Exception:
+            continue
+
+
+@torch.no_grad()
+def pin_router(mod, routers: dict):
+    """Installs the pinned forward (routers: the settings' router class -> function name) after checking it against
+    the class's own forward on random tokens (equal logits, equal sorted weights, same expert set where no tie sits at
+    the cut). Unknown class or mismatch: hard error."""
+    cls = type(mod)
+    if cls.__name__ not in routers:
+        raise TypeError(f"router class {cls.__name__} is not known to the model settings (no unpinned fallback)")
+    if routers[cls.__name__] not in ROUTER_FUNCTIONS:
+        raise TypeError(f"router class {cls.__name__}: router function {routers[cls.__name__]!r} is not in "
+                        f"fitq.convert.arch.ROUTER_FUNCTIONS (a new router needs code)")
+    route = ROUTER_FUNCTIONS[routers[cls.__name__]]
+    key = (cls, routers[cls.__name__], getattr(mod, "norm_topk_prob", None))   # a rule that reads the flag is checked per flag
+    if key not in _ROUTER_OK:
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(64, mod.weight.shape[1], generator=g).to(mod.weight.device, mod.weight.dtype)
+        ref, own = cls.forward(mod, x), route(mod, x)
+        k = own[2].shape[-1]
+        ok = torch.equal(ref[0], own[0]) and ref[1].dtype == own[1].dtype and torch.allclose(
+            ref[1].float().sort(-1).values, own[1].float().sort(-1).values, rtol=1e-5, atol=1e-7)
+        v = torch.sort(own[0], dim=-1, descending=True).values
+        clear = v[..., k - 1] != v[..., k]
+        same = (ref[2].sort(-1).values == own[2].sort(-1).values).all(-1)
+        ok = ok and bool((same | ~clear).all())
+        if not ok:
+            raise RuntimeError(f"{cls.__name__}: the pinned router forward does not reproduce the class's own forward")
+        _ROUTER_OK[key] = True
+    mod.forward = types.MethodType(route, mod)
+
+
+def set_module_tensor(mod: nn.Module, name: str, val: torch.Tensor) -> None:
+    """Replace a parameter or buffer (including meta-device tensors) directly on ``mod`` with 1x VRAM."""
+    sub = mod
+    parts = name.split(".")
+    for part in parts[:-1]:
+        sub = getattr(sub, part)
+    leaf = parts[-1]
+    if leaf in sub._parameters:
+        sub._parameters[leaf] = nn.Parameter(val, requires_grad=False)
+    elif leaf in sub._buffers:
+        sub._buffers[leaf] = val
+    else:
+        raise KeyError(f"{name}: not a parameter or buffer on {type(mod).__name__}")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# module buffers after to_empty()
+def refuse_empty_buffers(mod: nn.Module, where: str, filled=()) -> None:
+    """A module made on the meta device and moved with to_empty() holds uninitialised memory in every buffer not
+    filled afterwards (for example in-memory RoPE inv_freq). No such buffer may reach a conversion."""
+    bad = [n for n, _ in mod.named_buffers() if n not in filled]
+    if bad:
+        raise KeyError(f"{where}: module buffers not filled from the checkpoint (uninitialised after to_empty): {bad[:8]}")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# grouped experts forward
+def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """transformers' fused-experts forward (per expert: gate_up linear, gating, down linear, times the routing weight,
+    index_add) with tokens grouped by one argsort. Uses ``F.grouped_mm`` on CUDA BF16/FP16 when 16B-aligned."""
+    T, K = top_k_index.shape
+    flat = top_k_index.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    tok = order // K
+    wts = top_k_weights.reshape(-1)[order]
+    use_gmm = (
+        T > 0
+        and top_k_index.numel() > 0
+        and hidden_states.is_cuda
+        and self.gate_up_proj.is_cuda
+        and self.down_proj.is_cuda
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and self.gate_up_proj.dtype == hidden_states.dtype
+        and self.down_proj.dtype == hidden_states.dtype
+        and not torch.is_grad_enabled()
+        and hasattr(F, "grouped_mm")
+        and not hasattr(self, "post_expert_norm")
+        and hidden_states.shape[-1] % 8 == 0
+        and self.gate_up_proj.shape[1] % 8 == 0
+        and self.down_proj.shape[1] % 8 == 0
+        and self.down_proj.shape[2] % 8 == 0
+    )
+    if use_gmm:
+        offs = torch.cumsum(torch.bincount(flat, minlength=self.num_experts)[: self.num_experts], 0).to(torch.int32)
+        x = hidden_states.index_select(0, tok)
+        gu = F.grouped_mm(x, self.gate_up_proj.transpose(-2, -1), offs=offs)
+        if hasattr(self, "_apply_gate"):
+            h = self._apply_gate(gu)
+        else:
+            g, u = gu.chunk(2, dim=-1)
+            h = self.act_fn(g) * u
+        y = F.grouped_mm(h, self.down_proj.transpose(-2, -1), offs=offs) * wts[:, None]
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
+        out.index_add_(0, tok, y.float())
+        return out.to(hidden_states.dtype)
+    counts = torch.bincount(flat, minlength=self.num_experts).tolist()
+    out = torch.zeros_like(hidden_states)
+    a0 = 0
+    for e, c in enumerate(counts[: self.num_experts]):
+        if not c:
+            continue
+        t = tok[a0:a0 + c]
+        gu = F.linear(hidden_states[t], self.gate_up_proj[e])
+        h = self._apply_gate(gu) if hasattr(self, "_apply_gate") else self.act_fn(gu.chunk(2, -1)[0]) * gu.chunk(2, -1)[1]
+        h = F.linear(h, self.down_proj[e]) * wts[a0:a0 + c, None]
+        out.index_add_(0, t, h.to(out.dtype))
+        a0 += c
+    return out
+
+
+def _attr(obj, dotted: str):
+    """obj.a.b.c for 'a.b.c' (None when a step is missing)"""
+    for p in dotted.split("."):
+        obj = getattr(obj, p, None)
+    return obj
+
+
+class Qwen35Arch:
+    """Qwen3.5 dense / MoE text model, one decoder layer at a time (names and classes from the model settings).
+    Hooks a subclass (another code path) may replace: layer_types, layer_kwargs / layer_kwargs_for (what a decoder
+    layer is called with), embed, final, logits (the head on the final hidden states), new_layer, patch_layer."""
+    read_pool = None   # a thread pool (convert --read-threads): build_layer reads a layer in parallel pieces, same bytes
+    CODE_PATH = "qwen35"
+
+    def __init__(self, path, device="cuda", dtype=torch.bfloat16, settings=None):
+        from transformers import AutoConfig
+        self.path = Path(path)
+        self.dev, self.dtype = device, dtype
+        self.st = st = settings or for_model(path)
+        self.ck = Checkpoint(path)
+        trust_rc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
+        cfg = AutoConfig.from_pretrained(path, trust_remote_code=trust_rc)
+        self.model_type = cfg.model_type
+        if self.model_type not in st.model_types or st.arch["code_path"] != self.CODE_PATH:
+            raise ValueError(f"{path}: model_type {self.model_type!r} with settings {st.name} (code path "
+                             f"{st.arch['code_path']}) is not a {type(self).__name__} model")
+        from fitq.convert.settings import SettingsError
+        mod_name = st.arch["transformers_module"]
+        try:
+            self.M = M = importlib.import_module(mod_name)
+        except ImportError as e:
+            raise SettingsError(
+                f"{path}: cannot import transformers module {mod_name!r} for model_type={self.model_type!r} ({e}); "
+                f"upgrade transformers or pass --model-settings FILE"
+            ) from None
+        c = st.arch["classes"]
+
+        def _resolve_cls(role_key: str, suffixes: tuple[str, ...]):
+            cname = c.get(role_key)
+            if isinstance(cname, str) and hasattr(M, cname):
+                return getattr(M, cname)
+            cands = [k for k in dir(M) if isinstance(getattr(M, k, None), type) and k.endswith(suffixes)]
+            if cands:
+                return getattr(M, sorted(cands, key=len)[0])
+            raise SettingsError(
+                f"{path}: class {cname!r} ({role_key}) not found in {mod_name} for model_type={self.model_type!r}; "
+                f"pass --model-settings FILE"
+            )
+
+        self.Layer = _resolve_cls("layer", ("DecoderLayer",))
+        self.Norm = _resolve_cls("norm", ("RMSNorm", "LayerNorm"))
+        self.Rot = _resolve_cls("rotary", ("RotaryEmbedding",))
+        self.tc = getattr(cfg, st.arch["text_config"]) if st.arch["text_config"] else cfg
+        self.tc._attn_implementation = "sdpa"
+        self.tc.use_cache = False
+        self.check_layer_types()
+        self.n_layers = self.tc.num_hidden_layers
+        self.D = self.tc.hidden_size
+        self.moe = st.moe
+        self.W = self.D   # width of the hidden states passed from layer to layer (Qwen3.5: the hidden size)
+        self.tied = bool(getattr(cfg, "tie_word_embeddings", False) or getattr(self.tc, "tie_word_embeddings", False))
+        self.head_name = st.head_name if self.ck.has(st.head_name) else st.embedding_name
+        if not self.ck.has(st.head_name) and not self.tied:
+            raise KeyError(f"{path}: no {st.head_name} and the config does not tie the embeddings")
+        self.embed_w = self.ck.get(st.embedding_name).to(device, dtype)
+        norm_eps = getattr(self.tc, "rms_norm_eps", None)
+        if norm_eps is None:
+            norm_eps = getattr(self.tc, "layer_norm_eps", 1e-5)
+        with torch.device("meta"):
+            norm = self.Norm(self.D, eps=norm_eps)
+        norm = norm.to(dtype)
+        norm_params = dict(norm.named_parameters())
+        norm_filled: set[str] = set()
+        if "weight" in norm_params:
+            set_module_tensor(norm, "weight", self.ck.get(st.final_norm_name).to(device, dtype))
+            norm_filled.add("weight")
+        if "bias" in norm_params and st.final_norm_name.endswith(".weight"):
+            bias_k = st.final_norm_name[: -len(".weight")] + ".bias"
+            if self.ck.has(bias_k):
+                set_module_tensor(norm, "bias", self.ck.get(bias_k).to(device, dtype))
+                norm_filled.add("bias")
+        norm_missing = [n for n in norm_params if n not in norm_filled]
+        if norm_missing:
+            raise KeyError(f"{path}: final norm parameters without a checkpoint tensor: {norm_missing}")
+        refuse_empty_buffers(norm, "final norm", norm_filled)
+        self.norm = norm.eval().requires_grad_(False)
+        self.rotary = self.Rot(self.tc).to(device)
+        self._kw: dict = {}
+
+    @property
+    def layer_types(self) -> list:
+        """the type of every decoder layer: the config's layer_types, else architecture.default_layer_type for all"""
+        lt = getattr(self.tc, "layer_types", None)
+        return list(lt) if lt else [self.st.arch["default_layer_type"]] * self.tc.num_hidden_layers
+
+    def check_layer_types(self) -> None:
+        """every layer type of the config must have an entry in the settings (architecture.layer_types)"""
+        bad = sorted(set(self.layer_types) - set(self.st.arch["layer_types"]))
+        if bad:
+            raise ValueError(f"{self.path}: layer types {bad} are not covered by the model settings {self.st.name} "
+                             f"(architecture.layer_types {sorted(self.st.arch['layer_types'])})")
+
+    def identity(self) -> dict:
+        d = self.ck.identity()
+        d.update(model_type=self.model_type, layers=self.n_layers, hidden=self.D, moe=self.moe, tied=self.tied,
+                 mtp=self.has_mtp, config=self.config_json())
+        return d
+
+    # -- tokenizer ----------------------------------------------------------------------------------------------------
+    @property
+    def tok(self):
+        from transformers import AutoTokenizer
+        trust_rc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
+        return AutoTokenizer.from_pretrained(self.path, trust_remote_code=trust_rc)
+
+    # -- layers ---------------------------------------------------------------------------------------------------------
+    def layer_prefix(self, l: int) -> str:
+        return self.st.layer_prefix(l)
+
+    def layer_names(self, l: int) -> list[str]:
+        """checkpoint names of decoder layer l's tensors (family hook)"""
+        return self.ck.names(self.layer_prefix(l))
+
+    def read_layer(self, l: int, pool=None) -> dict:
+        """layer l's tensors as host copies (Checkpoint.get); pool: a thread pool reading them in parallel pieces
+        (Checkpoint.get_many: the same bytes)"""
+        p, names = self.layer_prefix(l), self.layer_names(l)
+        got = self.ck.get_many(names, pool) if pool is not None else [self.ck.get(k) for k in names]
+        return {k[len(p):]: t for k, t in zip(names, got)}
+
+    def new_layer(self, l: int) -> nn.Module:
+        """Decoder layer l on the meta device (family hook)."""
+        return self.Layer(self.tc, l)
+
+    def patch_layer(self, layer, l: int) -> None:
+        """Forwards replaced after filling (family hook; the experts and router are patched by build_layer)."""
+
+    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+        raw = self.read_layer(l, self.read_pool) if raw is None else raw
+        with torch.device("meta"):
+            layer = self.new_layer(l)
+        layer = layer.to(self.dtype)
+        params = dict(layer.named_parameters()) | dict(layer.named_buffers())
+        filled = set()
+        for name, t in raw.items():
+            if name not in params:
+                raise KeyError(f"layer {l}: checkpoint tensor {name} is not a parameter of {type(layer).__name__}")
+            p = params[name]
+            if tuple(p.shape) != tuple(t.shape):
+                raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
+            dst_dt = self.dtype if p.is_floating_point() else p.dtype
+            set_module_tensor(layer, name, t.to(self.dev, dst_dt))
+            filled.add(name)
+        missing = [n for n, _ in layer.named_parameters() if n not in filled]
+        if missing:
+            raise KeyError(f"layer {l}: parameters without a checkpoint tensor: {missing}")
+        refuse_empty_buffers(layer, f"layer {l}", filled)
+        layer.eval().requires_grad_(False)
+        ex = self.experts(layer)
+        if ex is not None:
+            if not getattr(ex, "_custom_forward", False):
+                ex.forward = grouped_experts_forward.__get__(ex)
+            pin_router(self.router(layer), self.st.arch["routers"])
+            ex.fitq_blocks = self.expert_blocks(l)   # width 'asis': the shipped bytes (fitq.convert.layer.asis_record)
+        self.patch_layer(layer, l)
+        return layer
+
+    def experts(self, layer):
+        ex = _attr(layer, self.st.arch["experts"]["module"])
+        gu = getattr(ex, "gate_up_proj", None)
+        return ex if isinstance(gu, torch.Tensor) and gu.dim() == 3 else None
+
+    def expert_blocks(self, l: int) -> dict:
+        """{kind: (fitq.format.blockfp.BlockSource, row order | None)} of layer l's routed experts shipped block-scaled
+        (NVFP4 / MXFP8, fused gate_up / down checkpoint tensors after architecture.checkpoint_renames; gate_up rows
+        in the module's order by architecture.experts.gate_up_rows); {} when none is"""
+        from fitq.format.blockfp import gate_up_order
+        p, xm = self.layer_prefix(l), self.st.arch["experts"]["module"]
+        out = {}
+        for k in self.layer_names(l):
+            src = self.ck.blockfp(k)
+            if src is None:
+                continue
+            r = k[len(p):]
+            for a, b in (self.st.arch.get("checkpoint_renames") or {}).items():
+                r = r.replace(a, b)
+            if r == xm + ".gate_up_proj" and src.experts:
+                out["gate_up"] = (src, gate_up_order(src.shape[1], self.st.arch["experts"].get("gate_up_rows",
+                                                                                               "stacked")))
+            elif r == xm + ".down_proj" and src.experts:
+                out["down"] = (src, None)
+        return out
+
+    def router(self, layer):
+        return _attr(layer, self.st.arch["experts"]["router"])
+
+    def moe_block(self, layer):
+        """the module holding the routed experts and the router (its output = the MoE block output): the parent of the
+        settings' experts module"""
+        return _attr(layer, self.st.arch["experts"]["module"].rpartition(".")[0])
+
+    @property
+    def no_grad_linears(self) -> tuple:
+        """linears without a gradient (architecture.no_grad_linears): rounded one-sided whatever the recipe"""
+        return tuple(self.st.arch["no_grad_linears"])
+
+    def layer_kwargs(self, B: int, S: int) -> dict:
+        """The kwargs Qwen3_5(Moe)TextModel.forward passes to decoder layer i (plain causal batch, positions 0..S-1),
+        made by transformers' own functions; keyed by layer type."""
+        key = (B, S)
+        if key not in self._kw:
+            x = torch.zeros(B, S, self.D, dtype=self.dtype, device=self.dev)
+            pos = torch.arange(S, device=self.dev).view(1, 1, -1).expand(4, B, -1)
+            text_pos, pos3 = pos[0], pos[1:]
+            mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=text_pos)
+            masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
+            pe = self.rotary(x, pos3)
+            self._kw = {key: {t: dict(position_embeddings=pe, attention_mask=m, position_ids=text_pos,
+                                      past_key_values=None, use_cache=False) for t, m in masks.items()}}
+        return self._kw[key]
+
+    def layer_kwargs_for(self, l: int, B: int, S: int) -> dict:
+        """the kwargs decoder layer l is called with (default: its layer type's entry of layer_kwargs)"""
+        return self.layer_kwargs(B, S)[self.layer_types[l]]
+
+    @contextlib.contextmanager
+    def ple_cache(self, layers, *ids_list, max_bytes: int | None = None):
+        """Preload host-side PLE n-gram rows for `layers` over `ids_list` (no-op for families without PLE)."""
+        yield
+
+    def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
+        """Decoder layer l on hidden states x [B, S, W]; ids [B, S] = the rows' token ids (unused by Qwen3.5; families
+        with token-id inputs inside a layer need them)."""
+        B, S, _ = x.shape
+        y = layer(x, **self.layer_kwargs_for(l, B, S))
+        return y[0] if isinstance(y, (tuple, list)) else y
+
+    # -- ends -------------------------------------------------------------------------------------------------------------
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        return F.embedding(ids.to(self.dev), self.embed_w)
+
+    def final(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(x.to(self.dev))
+
+    def head_weight(self) -> torch.Tensor:
+        return self.ck.get(self.head_name)
+
+    def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+        """the model's logits from the head's input h (final()'s output) and the head weight W (a family with a logit
+        scale or soft cap replaces this)"""
+        return F.linear(h, W)
+
+    # -- drafting block layout (hooks): its decoder layer inside the block and where its records go
+    def mtp_layer(self, m) -> nn.Module:
+        """the drafting block's decoder layer (the one holding its routed experts): Qwen's block keeps it at layers.0"""
+        return m.layers[0]
+
+    @property
+    def mtp_records(self) -> tuple:
+        """(record layer field, module prefix of mtp_layer inside the block) of the drafting block's records: Qwen's
+        'mtp.' names lie outside the layer prefix (layer -1) and its decoder layer is the block's 'layers.0.'"""
+        return -1, "layers.0."
+
+    # -- MTP block (mtp.*): fc(cat(pre_fc_norm_embedding(embed(token t+1)), pre_fc_norm_hidden(h_t))) -> one full
+    # attention decoder layer -> norm -> the model's head (vLLM qwen3_5_mtp.py / qwen3_next_mtp.py; h_t = the trunk's
+    # final-norm output, as vLLM passes the target model's hidden states)
+    @property
+    def has_mtp(self) -> bool:
+        d = self.st.drafting
+        return d is not None and self.ck.has(d["marker"])
+
+    def check_mtp(self) -> str:
+        """the drafting block's checkpoint prefix, after the checks of the settings (marker present, layer count)"""
+        d = self.st.drafting
+        if not self.has_mtp:
+            raise KeyError(f"{self.path}: no MTP block ({d['marker'] if d else 'the settings name none'})")
+        n = getattr(self.tc, d["layers_key"], 1)
+        if n not in d["layers"]:
+            raise ValueError(f"MTP with {n} layers is not supported (settings {self.st.name}: {d['layers']})")
+        return d["prefix"]
+
+    def build_mtp(self) -> nn.Module:
+        import copy
+        import re
+        pre = self.check_mtp()
+        tc_m = copy.deepcopy(self.tc)
+        tc_m.layer_types = list(self.tc.layer_types) + ["full_attention"]
+        tc_m.num_hidden_layers = self.n_layers + 1
+        with torch.device("meta"):
+            m = nn.Module()
+            m.fc = nn.Linear(2 * self.D, self.D, bias=False)
+            mtp_eps = getattr(self.tc, "rms_norm_eps", None)
+            if mtp_eps is None:
+                mtp_eps = getattr(self.tc, "layer_norm_eps", 1e-5)
+            m.pre_fc_norm_embedding = self.Norm(self.D, eps=mtp_eps)
+            m.pre_fc_norm_hidden = self.Norm(self.D, eps=mtp_eps)
+            m.norm = self.Norm(self.D, eps=mtp_eps)
+            m.layers = nn.ModuleList([self.Layer(tc_m, self.n_layers)])
+        m = m.to(self.dtype).to_empty(device=self.dev)
+        params = dict(m.named_parameters())
+        filled = set()
+        exp_re = re.compile(r"^layers\.0\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.weight$")
+        for k in self.ck.names(pre):
+            rel = k[len(pre):]
+            t = self.ck.get(k)
+            mm = exp_re.match(rel)
+            if mm:   # per-expert checkpoint tensors -> fused parameter slices
+                e, p = int(mm.group(1)), mm.group(2)
+                if p == "down":
+                    params["layers.0.mlp.experts.down_proj"].data[e].copy_(t)
+                    filled.add("layers.0.mlp.experts.down_proj")
+                else:
+                    gu = params["layers.0.mlp.experts.gate_up_proj"].data
+                    I = gu.shape[1] // 2
+                    (gu[e, :I] if p == "gate" else gu[e, I:]).copy_(t)
+                    filled.add("layers.0.mlp.experts.gate_up_proj")
+                continue
+            if rel not in params:
+                raise KeyError(f"MTP: checkpoint tensor {k} is not a parameter of the MTP block")
+            if tuple(params[rel].shape) != tuple(t.shape):
+                raise ValueError(f"MTP: {k} shape {tuple(t.shape)} != {tuple(params[rel].shape)}")
+            params[rel].data = t.to(self.dev, params[rel].dtype)
+            filled.add(rel)
+        missing = [n_ for n_ in params if n_ not in filled]
+        if missing:
+            raise KeyError(f"MTP: parameters without a checkpoint tensor: {missing}")
+        refuse_empty_buffers(m, "MTP", filled)
+        m.eval().requires_grad_(False)
+        ex = self.experts(m.layers[0])
+        if ex is not None:
+            ex.forward = grouped_experts_forward.__get__(ex)
+            pin_router(self.router(m.layers[0]), self.st.arch["routers"])
+        return m
+
+    def mtp_input(self, h_last: torch.Tensor) -> torch.Tensor:
+        """What run_mtp takes from the trunk, given the last decoder layer's output: Qwen3.5 = the final-norm output
+        (the head's input, as vLLM passes the target model's hidden states)."""
+        return self.final(h_last)
+
+    def run_mtp(self, m, h_final: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """MTP output (after its norm) at positions 0..S-2: predicts token t+2 from h_t and token t+1."""
+        e = m.pre_fc_norm_embedding(self.embed(ids[:, 1:]))
+        h = m.pre_fc_norm_hidden(h_final[:, :-1].to(self.dev))
+        x = m.fc(torch.cat([e, h], -1))
+        B, S1, _ = x.shape
+        kw = self.layer_kwargs(B, S1)["full_attention"]
+        y = m.layers[0](x, **kw)
+        y = y[0] if isinstance(y, (tuple, list)) else y
+        return m.norm(y)
+
+    def config_json(self) -> dict:
+        return json.loads((self.path / "config.json").read_text())
+
+
+class DecoderArch(Qwen35Arch):
+    """A plain transformers decoder-only text model (code path 'decoder': Llama and the families built like it): the
+    settings name its module, layer / norm / rotary classes, prefix, layer types (config layer_types, else
+    architecture.default_layer_type) and their mask functions. Positions are plain [B, S] ids; every decoder layer is
+    called as the family's own TextModel.forward calls it. A layer's checkpoint tensors are renamed as transformers
+    renames them on load (architecture.checkpoint_renames: substring -> replacement) and, for experts stored one per
+    expert (architecture.experts.layout 'per_expert_checkpoint': <module>.<e>.{gate,up,down}_proj.weight), stacked
+    into the fused parameters (gate_up = [gate; up] per expert, as transformers' load-time conversion); tensors that
+    transformers concatenates on load (architecture.checkpoint_concat: parameter name -> [checkpoint names], names
+    relative to the layer after the renames, joined along dim 0 in that order; e.g. GLM-5.3 Flash's q/k/v_conv1d) are
+    concatenated; a fused gate_up stored with interleaved gate / up rows (architecture.experts.gate_up_rows
+    'interleaved': Inkling-2, transformers' Interleave(dim=1)) is put in the module's order (gate rows, then up rows).
+    Families with more (a normed embedding, layers without positions, a logit scale) subclass this and
+    replace the hooks (embed, layer_kwargs_for, logits)."""
+    CODE_PATH = "decoder"
+
+    def read_layer(self, l: int, pool=None) -> dict:
+        raw = super().read_layer(l, pool)
+        for a, b in (self.st.arch.get("checkpoint_renames") or {}).items():
+            raw = {k.replace(a, b): t for k, t in raw.items()}
+        ex = self.st.arch["experts"]
+        gk = ex["module"] + ".gate_up_proj"
+        if ex.get("gate_up_rows", "stacked") != "stacked" and gk in raw:   # e.g. Inkling-2: interleaved gate / up rows
+            from fitq.format.blockfp import gate_up_order
+            raw[gk] = raw[gk][:, torch.from_numpy(gate_up_order(raw[gk].shape[1], ex["gate_up_rows"]))].contiguous()
+        if ex.get("layout") == "per_expert_checkpoint":
+            import re
+            rx = re.compile("^" + re.escape(ex["module"]) + r"\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$")
+            proj_map = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate", "w3": "up", "w2": "down"}
+            parts: dict = {}
+            for k in [k for k in raw if rx.match(k)]:
+                m = rx.match(k)
+                parts.setdefault(proj_map[m.group(2)], {})[int(m.group(1))] = raw.pop(k)
+            if parts:
+                if "down" not in parts or "gate" not in parts or "up" not in parts:
+                    raise KeyError(f"layer {l}: experts of {ex['module']} missing gate/up/down projections (got {sorted(parts)})")
+                E = len(parts["down"])
+                if any(sorted(p) != list(range(E)) for p in parts.values()):
+                    raise KeyError(f"layer {l}: experts of {ex['module']} are not 0..{E - 1} in every kind")
+                raw[ex["module"] + ".gate_up_proj"] = torch.stack(
+                    [torch.cat([parts["gate"][e], parts["up"][e]], 0) for e in range(E)])
+                raw[ex["module"] + ".down_proj"] = torch.stack([parts["down"][e] for e in range(E)])
+        for dst, srcs in (self.st.arch.get("checkpoint_concat") or {}).items():
+            got = [raw.pop(s) for s in srcs if s in raw]
+            if got and len(got) != len(srcs):
+                raise KeyError(f"layer {l}: {dst} is the concatenation of {srcs}; the checkpoint has {len(got)} of them")
+            if got:
+                raw[dst] = torch.cat(got, 0)
+        return raw
+
+    def layer_kwargs(self, B: int, S: int) -> dict:
+        """The kwargs the family's TextModel.forward passes to a decoder layer of each type (plain causal batch,
+        positions 0..S-1), made by transformers' own functions."""
+        key = (B, S)
+        if key not in self._kw:
+            x = torch.zeros(B, S, self.D, dtype=self.dtype, device=self.dev)
+            pos = torch.arange(S, device=self.dev).view(1, -1).expand(B, -1)
+            mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=pos)
+            needed_types = set(self.layer_types)
+            def _mask_fn(fn_name: str):
+                if hasattr(self.M, fn_name):
+                    return getattr(self.M, fn_name)
+                try:
+                    return getattr(importlib.import_module("transformers.masking_utils"), fn_name)
+                except (ImportError, AttributeError):
+                    raise AttributeError(f"mask function {fn_name!r} not found in {self.M.__name__} or transformers.masking_utils") from None
+            masks = {
+                t: _mask_fn(fn)(**mk)
+                for t, fn in self.st.arch["layer_types"].items()
+                if t in needed_types
+            }
+            import inspect as _inspect
+            rot_fn = getattr(self.rotary, "forward", self.rotary)
+            per_type_rot = "layer_type" in _inspect.signature(rot_fn).parameters
+            pe_shared = None if per_type_rot else self.rotary(x, pos)
+            self._kw = {
+                key: {
+                    t: dict(
+                        position_embeddings=(self.rotary(x, pos, layer_type=t) if per_type_rot else pe_shared),
+                        attention_mask=m,
+                        position_ids=pos,
+                        past_key_values=None,
+                        use_cache=False,
+                    )
+                    for t, m in masks.items()
+                }
+            }
+        return self._kw[key]
+
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        out = super().embed(ids)
+        mt = (getattr(self.tc, "model_type", None) or self.model_type or "").lower()
+        if mt.startswith("gemma"):
+            out = out * math.sqrt(self.D)
+        return out
+
+    def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+        out = super().logits(h, W)
+        softcap = getattr(self.tc, "final_logit_softcapping", None)
+        if softcap:
+            out = softcap * torch.tanh(out / softcap)
+        return out
+
+
+# Clean public alias for contributors authoring custom model-family plugins.
+BaseArch = Qwen35Arch
+
+
+def load_arch(path, device="cuda", dtype=torch.bfloat16, settings=None) -> BaseArch:
+    """Load the model adapter class for ``path`` via its settings' ``architecture.code_path``.
+
+    Resolves built-in adapters in ``fitq/convert/families/*.py`` (via ``@register_family``),
+    runtime-registered families, and optional ``fitq.families`` package entry points.
+    """
+    discover_family_code_paths()
+    _load_external_family_entrypoints()
+    st = settings if isinstance(settings, ModelSettings) else for_model(path, settings)
+    cp = st.arch["code_path"]
+    if cp in _FAMILY_CLASSES:
+        return _FAMILY_CLASSES[cp](path, device, dtype, st)
+    mod, cls = CODE_PATHS[cp]
+    return getattr(importlib.import_module(mod), cls)(path, device, dtype, st)

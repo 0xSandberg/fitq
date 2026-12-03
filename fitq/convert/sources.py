@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Inputs of a conversion that come from outside the checkpoint: the sample text (corpus-builder's text directory, checked
+against the model), the MoE coverage pool, and the output statistics (H_out). Every input is identified in the file
+signature by content hashes; a mismatch is a hard error (no silent substitute).
+
+- text: `--text DIR` = corpus-builder's `texts/<model>/<recipe>/` (tokens.pt int64 [rows, 2048] + manifest.json), checked by
+  corpus-builder's own checker `sampletext.check.check` (model config / tokenizer / chat-template sha256, ids sha256, guards,
+  reserved sets refused). REFERENCE only: `--text-legacy FILE` = a bare token file of an earlier run (its sha256 is
+  recorded; the banner says so).
+- coverage pool (MoE): `--coverage DIR` = corpus-builder's `designed_coverage/` (role coverage_pool, main_text_id must equal
+  the text's id); rows are read in pool order while an expert of the layer is below coverage minimum N, at most
+  (cap - 1) x the base rows. REFERENCE: `--coverage legacy-tail` = the rows of the legacy token file after the base rows.
+- output statistics: `--hout DIR` = fitq.convert.hout output (manifest checked against model, text rows, seed and label
+  draws), or built by `convert` itself into the work directory when not given. TEST-ONLY (A1 regressions,
+  tests/legacy_convert.py, not a converter option): `hout_legacy` = an earlier run's
+  directory without manifest (old layouts: dense {name: H} per layer file, or MoE rounding's expert blocks); the
+  sha256 of every file read is recorded.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+
+class InputError(RuntimeError):
+    pass
+
+
+def ids_sha256(ids: torch.Tensor) -> str:
+    return hashlib.sha256(ids.contiguous().to(torch.int64).numpy().tobytes()).hexdigest()
+
+
+def pathfree(x):
+    """x without machine locations: every 'dir' / 'path' key removed at any depth. Inputs are identified by content
+    hashes; where they lay on a machine goes to the work directory's run.json, never into a file or a signature (a
+    file made on another machine from the same inputs is the same file)."""
+    if isinstance(x, dict):
+        return {k: pathfree(v) for k, v in x.items() if k not in ("dir", "path")}
+    if isinstance(x, list):
+        return [pathfree(v) for v in x]
+    return x
+
+
+def file_sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 24), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _verify_sampletext_dir(d: Path, model_dir: str, *, role: str = "text") -> dict:
+    """Built-in strict verifier for pre-packed ``hx-sampletext/1`` (and ``fitq-calib-ingest/1``) directories.
+
+    Checks manifest structure, role, evaluation-leakage guards (all hits == 0), model config/tokenizer/chat-template
+    SHA-256 bindings when recorded, and ``tokens.pt`` file SHA-256. Never silently skips a mismatch.
+    """
+    mp = d / "manifest.json"
+    if not mp.is_file():
+        raise InputError(f"{d}: missing manifest.json")
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise InputError(f"{d}: unreadable manifest.json ({e})") from None
+    if not isinstance(man, dict):
+        raise InputError(f"{d}: manifest.json must be a JSON object")
+    fmt = man.get("format")
+    if fmt not in ("hx-sampletext/1", "fitq-calib-ingest/1"):
+        raise InputError(f"{d}: unsupported text manifest format {fmt!r}")
+    man_role = man.get("role")
+    if man_role is not None:
+        if str(man_role).lower() in ("eval", "scoring", "heldout", "bench", "sealed"):
+            raise InputError(f"{d}: refused reserved evaluation/scoring role {man_role!r}")
+        if man_role != role:
+            raise InputError(f"{d}: expected text role {role!r}, manifest has {man_role!r}")
+    for g in (man.get("guards") or []):
+        if isinstance(g, dict) and int(g.get("hits") or 0) != 0:
+            raise InputError(f"{d}: guard {g.get('name')!r} reported {g.get('hits')} overlap hit(s); refused")
+    mrec = man.get("model")
+    if isinstance(mrec, dict) and model_dir:
+        mdir = Path(model_dir)
+        for field, fname in (
+            ("config_sha256", "config.json"),
+            ("tokenizer_sha256", "tokenizer.json"),
+            ("chat_template_sha256", "chat_template.jinja"),
+        ):
+            want = mrec.get(field)
+            fp = mdir / fname
+            if want and fp.is_file():
+                got = file_sha256(fp)
+                if got != want:
+                    raise InputError(
+                        f"{d}: manifest model.{field}={want[:16]}... does not match {fp} ({got[:16]}...)"
+                    )
+    tp = d / "tokens.pt"
+    if not tp.is_file():
+        raise InputError(f"{d}: missing tokens.pt")
+    frec = ((man.get("files") or {}).get("tokens.pt")) or {}
+    if not isinstance(frec, dict) or not frec.get("ids_sha256"):
+        raise InputError(f"{d}: manifest missing files['tokens.pt'].ids_sha256")
+    if frec.get("file_sha256"):
+        got_fsha = file_sha256(tp)
+        if got_fsha != frec["file_sha256"]:
+            raise InputError(f"{d}: tokens.pt file_sha256 mismatch")
+    return man
+
+
+def _checker(root: Path | None):
+    if root is not None:
+        from fitq.convert.runtime.version import check_sampletext
+        check_sampletext(root)   # a deployed converter: only the sampletext of its own commit
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        try:
+            from fitq.text.corpus.check import check
+            return check
+        except ImportError:
+            pass
+    return lambda d, model_dir, role="text": _verify_sampletext_dir(Path(d), str(model_dir), role=role)
+
+
+def openings_rule(d: Path, man: dict) -> None:
+    """Thought-opening calibration prefixes are only allowed in texts without model own-answers."""
+    if not man.get("openings"):
+        return
+    own = man.get("own_share")
+    base = (man.get("arm") or {}).get("base")
+    if own is None and base and (d.parent / base / "manifest.json").is_file():
+        own = json.loads((d.parent / base / "manifest.json").read_text()).get("own_share")
+    if own is None:
+        raise InputError(f"{d}: a text with thought openings whose own-answer share cannot be read (its own_share, "
+                         f"or base {base!r} beside it); openings go only with texts without own answers")
+    if float(own) > 0:
+        raise InputError(f"{d}: thought openings on a text with own answers (own share {own}); openings are allowed "
+                         f"only with texts without own answers")
+
+
+def load_text(text_dir: str | None, legacy: str | None, model_dir: str, sampletext_root: Path,
+              row_len: int | None = None) -> tuple[torch.Tensor, dict]:
+    """(ids int64 [rows, S], text record for the signature). row_len (--row-len N, the plan's calibration row length):
+    a text whose rows have another length is REFUSED (a short-row text for a long-row plan, or the reverse)."""
+    ids, rec = _load_text(text_dir, legacy, model_dir, sampletext_root)
+    if row_len is not None and int(ids.shape[1]) != int(row_len):
+        raise InputError(f"{text_dir or legacy}: rows of {int(ids.shape[1])} tokens, but the plan says --row-len "
+                         f"{int(row_len)}: refused (give the text the plan was written for)")
+    return ids, rec
+
+
+def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, sampletext_root: Path) -> tuple[torch.Tensor, dict]:
+    """(ids int64 [rows, S], text record for the signature)."""
+    if (text_dir is None) == (legacy is None):
+        raise InputError("give exactly one of --text DIR (corpus-builder text) or --text-legacy FILE (reference runs)")
+    if legacy is not None:
+        p = Path(legacy)
+        ids = torch.load(p, map_location="cpu")
+        if not (isinstance(ids, torch.Tensor) and ids.dtype == torch.int64 and ids.dim() == 2):
+            raise InputError(f"{p}: expected an int64 [rows, S] token tensor")
+        return ids.contiguous(), {"kind": "legacy", "file_sha256": file_sha256(p), "ids_sha256": ids_sha256(ids),
+                                  "rows": int(ids.shape[0]), "seq_len": int(ids.shape[1])}
+    d = Path(text_dir)
+    mp = d / "manifest.json"
+    if mp.is_file():
+        try:
+            man_peek = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            man_peek = None
+        if isinstance(man_peek, dict) and man_peek.get("format") == "fitq-calib-ingest/1":
+            ids = torch.load(d / "tokens.pt", map_location="cpu", weights_only=True)
+            want_sha = ((man_peek.get("files") or {}).get("tokens.pt") or {}).get("ids_sha256")
+            got_sha = ids_sha256(ids)
+            if not want_sha or got_sha != want_sha:
+                raise InputError(f"{d}: tokens.pt does not match its manifest")
+            return ids.contiguous(), {
+                "kind": "ingest",
+                "text_id": man_peek.get("text_id"),
+                "ids_sha256": got_sha,
+                "rows": int(ids.shape[0]),
+                "base_rows": int(man_peek.get("base_rows") or ids.shape[0]),
+                "seq_len": int(ids.shape[1]),
+                "builder": "fitq.text.ingest",
+            }
+    check = _checker(sampletext_root)
+    man = check(str(d), str(model_dir))
+    openings_rule(d, man)
+    ids = torch.load(d / "tokens.pt", map_location="cpu")
+    if ids_sha256(ids) != man["files"]["tokens.pt"]["ids_sha256"]:
+        raise InputError(f"{d}: tokens.pt does not match its manifest")
+    trec = {"kind": "sampletext", "text_id": man["text_id"], "recipe": man.get("recipe"),
+            "ids_sha256": man["files"]["tokens.pt"]["ids_sha256"], "rows": int(ids.shape[0]),
+            "seq_len": int(ids.shape[1]), "builder": man.get("builder")}
+    if man.get("base_rows") is not None and int(man["base_rows"]) < int(ids.shape[0]):
+        trec["base_rows"] = int(man["base_rows"])
+    return ids.contiguous(), trec
+
+
+def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: int, model_dir: str,
+                  sampletext_root: Path) -> tuple[torch.Tensor, dict]:
+    """(pool ids [P, S], record). 'auto': scan extra rows beyond calib_n from the calibration text (D2)."""
+    if cov is None:
+        raise InputError("MoE model: give --coverage DIR | auto | none")
+    if cov == "none":
+        return ids_all[:0], {"kind": "none"}
+    if cov == "auto":
+        pool = ids_all[calib_n:].contiguous()
+        return pool, {"kind": "auto", "rows": int(pool.shape[0]), "ids_sha256": ids_sha256(pool)}
+    if cov == "legacy-tail":
+        if text["kind"] != "legacy":
+            raise InputError("--coverage legacy-tail requires --text-legacy")
+        pool = ids_all[calib_n:]
+        return pool, {"kind": "legacy-tail", "rows": int(pool.shape[0]), "ids_sha256": ids_sha256(pool)}
+    check = _checker(sampletext_root)
+    d = Path(cov)
+    man = check(str(d), str(model_dir), role="coverage_pool")
+    if man.get("main_text_id") is not None and man.get("main_text_id") != text.get("text_id"):
+        raise InputError(f"{d}: coverage pool belongs to text {man.get('main_text_id')}, not {text.get('text_id')}")
+    pool = torch.load(d / "tokens.pt", map_location="cpu", weights_only=True)
+    if not (isinstance(pool, torch.Tensor) and pool.dtype == torch.int64 and pool.dim() == 2):
+        raise InputError(f"{d}: coverage tokens.pt must be a 2D int64 tensor")
+    if ids_sha256(pool) != man["files"]["tokens.pt"]["ids_sha256"]:
+        raise InputError(f"{d}: tokens.pt does not match its manifest")
+    if pool.shape[0] and pool.shape[1] != ids_all.shape[1]:
+        raise InputError(f"{d}: the coverage pool's rows are {tuple(pool.shape)[1:]} tokens, the base text's rows are "
+                         f"{ids_all.shape[1]}: the pool streams through the same layers as the base rows, so both need "
+                         f"ONE row length (long-row texts: build the pool at the same length)")
+    return pool.contiguous(), {"kind": "sampletext", "text_id": man.get("text_id"),
+                               "ids_sha256": man["files"]["tokens.pt"]["ids_sha256"], "rows": int(pool.shape[0])}
+
+
+class HoutSource:
+    """Per-layer output statistics: {'dense': {linear name: [out, out]}, 'experts': {...} | None}."""
+
+    def __init__(self, root: Path, legacy: bool, expect: dict | None = None, experts_optional: bool = False):
+        self.root, self.legacy = Path(root), legacy
+        self.read: dict[str, str] = {}
+        self.manifest = None
+        if not self.root.is_dir():
+            raise InputError(f"output statistics directory {self.root} does not exist")
+        if not legacy:
+            mp = self.root / "manifest.json"
+            if not mp.exists():
+                raise InputError(f"{self.root}: no manifest.json (not an fitq.convert.hout directory)")
+            self.manifest = json.loads(mp.read_text())
+            if expect is not None:
+                for k, v in expect.items():
+                    if k == "labels_k":
+                        continue
+                    have_v = pathfree(self.manifest.get(k))
+                    want_v = pathfree(v)
+                    if k == "arith" and experts_optional:
+                        ha = dict(have_v) if isinstance(have_v, dict) else {}
+                        wa = dict(want_v) if isinstance(want_v, dict) else {}
+                        hexp = ha.pop("experts", None)
+                        wa.pop("experts", None)
+                        if hexp in (None, "off", "loop", "grouped_seq") and ha == wa:
+                            continue
+                    if have_v != want_v:
+                        raise InputError(f"{self.root}: output statistics were made for {k}={self.manifest.get(k)!r}, "
+                                         f"this conversion needs {v!r}")
+                # label draws per position: a single-draw directory and expectation record none (absent = 1)
+                have, want = self.manifest.get("labels_k", 1), expect.get("labels_k", 1)
+                if have != want:
+                    raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
+                                     f"position, this conversion needs {want} (--hout-labels)")
+
+    def note(self, l: int) -> None:
+        """layer l's statistics file recorded as read (sha256 checked against the manifest) without loading it: a
+        resumed conversion whose layer l was rounded and written by an earlier job that stopped before its state save
+        (fitq.convert.driver quantise_layer skips the layer) records the same files_read as an uninterrupted one"""
+        p = self.root / f"layer{l:03d}.pt"
+        if not p.exists():
+            raise InputError(f"no output statistics for layer {l}: {p} missing")
+        sha = file_sha256(p)
+        if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
+            raise InputError(f"{p}: sha256 differs from the manifest")
+        self.read[p.name] = sha
+
+    def layer(self, l: int) -> dict:
+        p = self.root / f"layer{l:03d}.pt"
+        if not p.exists():
+            raise InputError(f"no output statistics for layer {l}: {p} missing (no one-sided fallback)")
+        sha = file_sha256(p)
+        if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
+            raise InputError(f"{p}: sha256 differs from the manifest")
+        self.read[p.name] = sha
+        d = torch.load(p, map_location="cpu")
+        if not self.legacy:
+            return {"dense": d.get("dense", {}), "experts": d.get("experts")}
+        if "Rg" in d or "Rd" in d:          # MoE rounding hout_moe layout (experts only)
+            return {"dense": {}, "experts": d}
+        return {"dense": d, "experts": None}   # hout.py layout {linear name: H_out}
+
+    def mtp(self) -> dict:
+        """Output statistics of the MTP block (<root>/mtp.pt, same layout as a layer file)."""
+        if self.legacy:
+            raise InputError("legacy output-statistics directories have no MTP statistics")
+        p = self.root / "mtp.pt"
+        if not p.exists():
+            raise InputError(f"no output statistics for the MTP block: {p} missing")
+        sha = file_sha256(p)
+        if self.manifest["files"].get(p.name) != sha:
+            raise InputError(f"{p}: sha256 differs from the manifest")
+        self.read[p.name] = sha
+        d = torch.load(p, map_location="cpu")
+        return {"dense": d.get("dense", {}), "experts": d.get("experts")}
+
+    def describe(self) -> dict:
+        """What the file records about the statistics: the manifest's data identity (no location, no job times)."""
+        man = None if self.manifest is None else {k: v for k, v in pathfree(self.manifest).items()
+                                                  if k not in ("jobs", "seconds")}
+        return {"legacy": self.legacy, "manifest": man, "files_read": dict(self.read)}

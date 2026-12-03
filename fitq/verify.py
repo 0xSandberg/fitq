@@ -1,0 +1,603 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""FITQ model folder / file verifier (``fitq verify DIR``).
+
+Verifies:
+  1. ``model.fitq`` header syntax, signature, ``weights_sha256``, exact file size, and non-overlapping payload offsets.
+  2. Per-tensor payload SHA-256 hashes (every tensor byte checked against ``meta.tensor_sha256``).
+  3. Whole-file SHA-256 sidecar (``model.fitq.sha256``): checked if present, written if ``--write-sha256``.
+  4. Strict FITQ format & code allow-list (6 kinds: ``packed, plain8, int8row, packedrow, exact, signs``;
+     7 codes: ``t2, t2p5, t3, t3p5, t4, t5, t6``; explicit ``meta.names`` required; ``packedrow`` ``d % 32 == 0`` &
+     zero tail pad bits; unified ``int8row`` ``u in [0..255]``; refuses retired kinds and legacy snapshots).
+  5. Zero NaN / Inf values in every FP16 row scale (``s_row`` / ``scale``) across all quantized tensors.
+  6. Native Tensor Parallelism (TP) compatibility computed from stored column-sharded ``(K, rot_in)``.
+  7. Model folder completeness: ``config.json`` + tokenizer files + ``meta.source_files`` byte-exact hashes.
+
+Exits 0 on PASS and 1 on any integrity / conformance failure (never silently skips).
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import mmap
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from fitq.budget import memory as mem
+from fitq.convert.runtime.atomic import atomic_write_text
+from fitq.format import codes as fitq_codes
+from fitq.format import container as hx
+from fitq.format import reader as hx_reader
+from fitq.format.hadamard import (
+    TP_COL_SHARDED_SUFFIXES,
+    TP_ROW_SHARDED_SUFFIXES,
+    native_tp_compatibility,
+)
+
+VALID_FITQ10_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
+VALID_FITQ10_CODES = frozenset(fitq_codes.CODES_10.keys())
+RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
+SHA256_SIDECAR = "model.fitq.sha256"
+TOKENIZER_CANDIDATES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "vocab.json",
+    "spiece.model",
+    "tekken.json",
+    "tiktoken.model",
+)
+
+
+class VerifyError(ValueError):
+    """Hard integrity or conformance failure."""
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_sha256_sidecar(path: Path) -> str:
+    txt = path.read_text(encoding="utf-8").strip()
+    if not txt:
+        raise VerifyError(f"{path}: empty sha256 sidecar")
+    first = txt.splitlines()[0].strip().split()[0].lower()
+    if len(first) != 64 or any(c not in "0123456789abcdef" for c in first):
+        raise VerifyError(f"{path}: malformed SHA-256 digest {first!r}")
+    return first
+
+
+def _is_col_sharded_tensor(name: str) -> bool:
+    stem = name[:-len(".weight")] if name.endswith(".weight") else name
+    return stem.endswith(TP_COL_SHARDED_SUFFIXES)
+
+
+def _is_row_sharded_tensor(name: str) -> bool:
+    stem = name[:-len(".weight")] if name.endswith(".weight") else name
+    return stem.endswith(TP_ROW_SHARDED_SUFFIXES)
+
+
+def verify_target(
+    target: Path | str,
+    *,
+    write_sha256: bool = False,
+    check_payloads: bool = True,
+    require_folder_files: bool | None = None,
+) -> dict:
+    """Verify a FITQ 1.0 model folder (containing ``model.fitq``) or standalone ``.fitq`` file.
+
+    Returns a structured receipt dictionary (``ok: True`` on pass); raises ``VerifyError`` on any failure.
+    """
+    p = Path(target)
+    if p.is_dir():
+        folder = p
+        try:
+            fitq_path = hx.resolve_weights_path(p)
+        except hx.HxFormatError as e:
+            raise VerifyError(str(e)) from None
+        is_folder = True
+    else:
+        fitq_path = p
+        folder = p.parent
+        is_folder = False
+
+    if require_folder_files is None:
+        require_folder_files = is_folder
+
+    if not fitq_path.is_file():
+        raise VerifyError(f"{fitq_path}: FITQ file not found")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    file_size = fitq_path.stat().st_size
+    try:
+        with open(fitq_path, "rb") as f:
+            hdr_len, hdr, raw_text = hx._read_prefix_header_text(f, file_size, str(fitq_path))
+    except (hx.HxFormatError, ValueError, OSError) as e:
+        raise VerifyError(f"{fitq_path}: unreadable FITQ header: {e}") from None
+
+    meta = hdr.get("meta") or {}
+    tensors = hdr.get("tensors") or {}
+    if not isinstance(tensors, dict) or not tensors:
+        raise VerifyError(f"{fitq_path}: header contains no tensors")
+
+    # 1. Strict FITQ 1.0 header, explicit meta.names, forbidden 1.0 keys & signature checks
+    snap = meta.get("snapshot")
+    if fitq_codes.is_legacy(meta) or snap != "1.0":
+        errors.append(f"non-1.0 FITQ snapshot {snap!r} (expected '1.0')")
+    if "sizes" in meta:
+        errors.append("meta.sizes: forbidden in a FITQ 1.0 header (SPEC §4.2.1 / §11.1)")
+    if "stats" in meta:
+        errors.append("meta.stats: forbidden in a FITQ 1.0 header (store in fitq_stats.json; SPEC §4.2.1 / §11.1)")
+
+    try:
+        hx.Names.of_meta(meta)
+    except hx.HxFormatError as e:
+        errors.append(str(e))
+
+    try:
+        exp_size = hx.expected_size(hdr)
+        if file_size != exp_size:
+            errors.append(f"file size mismatch: actual {file_size} B != header expected {exp_size} B")
+    except Exception as e:
+        errors.append(f"expected_size check failed: {e}")
+
+    try:
+        stored_sig, comp_sig = hx.stored_signature10(raw_text)
+        if stored_sig != comp_sig:
+            errors.append(f"header signature mismatch: stored {stored_sig[:16]} != computed {comp_sig[:16]}")
+        comp_wsha = hx.stored_weights_sha256(raw_text)
+        if meta.get("weights_sha256") != comp_wsha:
+            errors.append(
+                f"weights_sha256 mismatch: stored {str(meta.get('weights_sha256'))[:16]} != computed {comp_wsha[:16]}"
+            )
+    except Exception as e:
+        errors.append(f"header signature check failed: {e}")
+        comp_wsha = None
+
+    # 2. Check FITQ 1.0 record invariants, strict sorted 64B-aligned layout + zero gaps, and windowed parallel mmap SHA-256 + scales
+    data_base = hx.PREFIX_BYTES + hdr_len
+    kind_counts: Counter[str] = Counter()
+    code_counts: Counter[str] = Counter()
+    role_bytes: Counter[str] = Counter()
+    col_sharded: list[tuple[int, int]] = []
+    row_sharded: list[tuple[int, int]] = []
+    scales_checked = 0
+    nan_inf_scales: list[str] = []
+    zero_scales: list[str] = []
+    payloads_checked = 0
+
+    tsha_map = meta.get("tensor_sha256")
+    if check_payloads:
+        if not isinstance(tsha_map, dict):
+            errors.append("meta.tensor_sha256: missing or not an object")
+            tsha_map = {}
+        else:
+            extra_sha = sorted(set(tsha_map) - set(tensors))
+            if extra_sha:
+                errors.append(f"meta.tensor_sha256 has {len(extra_sha)} extra key(s) not in tensors: {extra_sha[:5]}")
+    else:
+        tsha_map = tsha_map if isinstance(tsha_map, dict) else {}
+
+    # Pre-validate metadata, entry schemas, and strict SPEC §4.3/§11.1 layout order/alignment
+    tensor_jobs: list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]] = []
+    gap_spans: list[tuple[int, int, str]] = []
+    pos_rel = 0
+    layout_ok = True
+    for name, e in sorted(tensors.items()):
+        kind = e.get("kind")
+        kind_s = str(kind or "")
+        kind_counts[kind_s] += 1
+        if not isinstance(kind, str) or kind in RETIRED_KINDS or kind not in VALID_FITQ10_KINDS:
+            errors.append(f"tensor {name!r}: invalid or retired FITQ 1.0 kind {kind!r}")
+            layout_ok = False
+        else:
+            if kind in ("packed", "packedrow"):
+                code_raw = e.get("code")
+                if not isinstance(code_raw, str) or code_raw not in VALID_FITQ10_CODES:
+                    errors.append(f"tensor {name!r}: invalid or non-string {kind} code {code_raw!r} (SPEC §5.1)")
+                else:
+                    code_counts[code_raw] += 1
+            try:
+                hx_reader._check_entry(name, e, tensors, "0.2", legacy=False)
+            except (hx.HxFormatError, hx.HxUnknownRecord, KeyError, TypeError, ValueError) as exc:
+                errors.append(f"tensor {name!r}: {exc}")
+
+        shape = e.get("shape") or []
+        if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
+            if _is_col_sharded_tensor(name):
+                col_sharded.append((int(shape[-1]), int(e.get("rot_in") or 1)))
+            if _is_row_sharded_tensor(name):
+                row_sharded.append((int(shape[-2]), int(e.get("rot_out") or 1)))
+
+        parts = e.get("parts") or {}
+        role = str(e.get("role") or "other")
+        part_bytes_sum = 0
+        part_list: list[tuple[str, int, int, bool]] = []
+        if isinstance(parts, dict):
+            for pname, pv in sorted(parts.items()):
+                if not isinstance(pv, list) or len(pv) != 2 or not (hx._int(pv[0]) and hx._int(pv[1])):
+                    errors.append(f"tensor {name!r} part {pname!r}: invalid [offset, nbytes] {pv!r}")
+                    layout_ok = False
+                    continue
+                off, nbytes = int(pv[0]), int(pv[1])
+                abs_start = data_base + off
+                abs_end = abs_start + nbytes
+                if off < 0 or nbytes < 0 or abs_end > file_size:
+                    errors.append(f"tensor {name!r} part {pname!r}: out-of-bounds [{abs_start}, {abs_end}) > {file_size}")
+                    layout_ok = False
+                    continue
+                if layout_ok:
+                    if off % hx.ALIGN != 0:
+                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} is not {hx.ALIGN}-byte aligned (SPEC §4.3)")
+                        layout_ok = False
+                    elif off < pos_rel:
+                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} overlaps previous part (ends at {pos_rel})")
+                        layout_ok = False
+                    elif off != hx._align(pos_rel):
+                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} != expected aligned offset {hx._align(pos_rel)} (SPEC §4.3)")
+                        layout_ok = False
+                    else:
+                        if off > pos_rel:
+                            gap_spans.append((data_base + pos_rel, data_base + off, f"{name}.{pname}"))
+                        pos_rel = off + nbytes
+                part_bytes_sum += nbytes
+                is_scale = (
+                    (kind in ("packed", "plain8") and pname == "s_row")
+                    or (kind in ("int8row", "packedrow") and pname == "scale")
+                )
+                part_list.append((pname, abs_start, nbytes, is_scale))
+
+        role_bytes[role] += part_bytes_sum
+        want_tsha = tsha_map.get(name) if check_payloads else None
+        if check_payloads and name not in tsha_map:
+            errors.append(f"tensor {name!r}: missing from meta.tensor_sha256")
+        tensor_jobs.append((name, kind_s, part_list, want_tsha))
+
+    if layout_ok and data_base + pos_rel != file_size:
+        errors.append(f"file size {file_size} B != end of payload {data_base + pos_rel} B")
+
+    # Lockstep windowed mmap verification: hashes the whole file in 128 MiB sequential windows in lockstep with
+    # parallel per-tensor hashing + scale/sign/pad/BOOL checks so files larger than host RAM are read ONCE from disk.
+    n_workers = max(1, min(8, os.cpu_count() or 4))
+
+    def _check_one_tensor(job: tuple[str, str, list[tuple[str, int, int, bool]], str | None], mm_buf):
+        name, _kind, part_list, want_tsha = job
+        t_errors: list[str] = []
+        t_scales = 0
+        has_nan_inf = False
+        has_zero = False
+        thash = hashlib.sha256() if check_payloads else None
+        rec_e = tensors[name]
+        with memoryview(mm_buf) as mv:
+            for pname, abs_start, nbytes, is_scale in part_list:
+                with mv[abs_start : abs_start + nbytes] as buf:
+                    if is_scale:
+                        if len(buf) != nbytes or nbytes % 2 != 0:
+                            t_errors.append(f"tensor {name!r} part {pname!r}: truncated or misaligned fp16 scale ({len(buf)} B)")
+                        else:
+                            arr = np.frombuffer(buf, dtype="<f2")
+                            t_scales += int(arr.size)
+                            if not bool(np.isfinite(arr).all()):
+                                has_nan_inf = True
+                            if bool((arr == 0).any()):
+                                has_zero = True
+                            del arr
+                        if thash is not None:
+                            thash.update(buf)
+                    elif thash is not None:
+                        step = 1 << 24
+                        for p0 in range(0, nbytes, step):
+                            with buf[p0 : min(nbytes, p0 + step)] as sl:
+                                thash.update(sl)
+                    if (_kind == "signs" and pname == "bits") or (_kind in ("packed", "plain8") and pname == "out_signs"):
+                        if _kind == "signs":
+                            raw_n = rec_e.get("n")
+                            nbits = raw_n if (isinstance(raw_n, int) and not isinstance(raw_n, bool)) else 0
+                        else:
+                            sh_s = rec_e.get("shape")
+                            raw_m = sh_s[0] if (isinstance(sh_s, list) and len(sh_s) >= 1) else 0
+                            nbits = raw_m if (isinstance(raw_m, int) and not isinstance(raw_m, bool)) else 0
+                        if nbits > 0 and (nbits % 32) != 0 and nbytes >= 4:
+                            if (int.from_bytes(buf[-4:], "little") >> (nbits % 32)) != 0:
+                                t_errors.append(f"tensor {name!r} part {pname!r}: non-zero unused sign pad bits (SPEC §5.5)")
+                    elif _kind == "exact" and pname == "data" and rec_e.get("dtype") == "BOOL" and nbytes > 0:
+                        arr_b = np.frombuffer(buf, dtype=np.uint8)
+                        if bool((arr_b > 1).any()):
+                            t_errors.append(f"tensor {name!r}: BOOL exact tensor contains byte > 1 (SPEC §5.4)")
+                        del arr_b
+                    elif _kind == "packedrow" and pname == "streams":
+                        sh_e = rec_e.get("shape") or []
+                        cname_e = rec_e.get("code")
+                        v_raw, ks_raw = rec_e.get("V"), rec_e.get("kS")
+                        if (isinstance(sh_e, list) and len(sh_e) == 2
+                                and hx._int(sh_e[0]) and sh_e[0] > 0
+                                and hx._int(sh_e[1]) and sh_e[1] > 0 and sh_e[1] % 32 == 0
+                                and cname_e in VALID_FITQ10_CODES
+                                and hx._int(v_raw) and v_raw > 0 and hx._int(ks_raw) and ks_raw > 0):
+                            R_e, d_e = int(sh_e[0]), int(sh_e[1])
+                            nf_e, r_e = hx.pieces(d_e)
+                            if r_e:
+                                V_e, kS_e = int(v_raw), int(ks_raw)
+                                rw_e = hx.row_words(d_e, V_e, kS_e)
+                                if nbytes == 4 * R_e * rw_e:
+                                    arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
+                                    cc_e = fitq_codes.CodeChoice(cname_e)
+                                    if cc_e.pm.is_split:
+                                        n_st = r_e // V_e
+                                        W_c, _ = hx.split_ring_words(n_st, cc_e.pm.kS_c, cc_e.pm.f_bits)
+                                        W_full = hx.words_per_stream(V_e, kS_e)
+                                        cpad = 32 * W_c - n_st * cc_e.pm.kS_c
+                                        if cpad and int(np.count_nonzero(arr_u4[:, nf_e * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))):
+                                            t_errors.append(f"tensor {name!r}: non-zero coarse pad bits in packedrow tail piece (SPEC §5.6)")
+                                    else:
+                                        pad = -(r_e // V_e * kS_e) % 32
+                                        if pad and int(np.count_nonzero(arr_u4[:, -1] & np.uint32((1 << pad) - 1))):
+                                            t_errors.append(f"tensor {name!r}: non-zero pad bits in packedrow tail piece (SPEC §5.6)")
+                                    del arr_u4
+        checked = False
+        if thash is not None and want_tsha is not None:
+            checked = True
+            got_sha = thash.hexdigest()
+            if got_sha != want_tsha:
+                t_errors.append(
+                    f"tensor {name!r}: payload SHA-256 mismatch "
+                    f"(computed {got_sha[:16]} != header {str(want_tsha)[:16]})"
+                )
+        return name, t_errors, t_scales, has_nan_inf, has_zero, checked
+
+    file_sha: str
+    if file_size > 0:
+        tensor_jobs_io = sorted(tensor_jobs, key=lambda jb: (jb[2][0][1] if jb[2] else 0, jb[0]))
+        gap_spans.sort(key=lambda g: g[0])
+        win_bytes = 128 << 20  # 128 MiB lockstep window
+        page_sz = mmap.PAGESIZE
+        with open(fitq_path, "rb") as f:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if hasattr(mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
+                    try:
+                        mm.madvise(mmap.MADV_SEQUENTIAL)
+                    except OSError:
+                        pass
+                whole_h = hashlib.sha256()
+                results = []
+                # Hash prefix + header before payload windows
+                with memoryview(mm) as mv:
+                    hdr_end = min(file_size, data_base)
+                    for p0 in range(0, hdr_end, 1 << 24):
+                        with mv[p0 : min(hdr_end, p0 + (1 << 24))] as sl:
+                            whole_h.update(sl)
+                    gap_idx = 0
+                    job_idx = 0
+                    n_jobs = len(tensor_jobs_io)
+                    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="fitq-verify") as pool:
+                        win_pos = hdr_end
+                        while win_pos < file_size or job_idx < n_jobs:
+                            batch: list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]] = []
+                            batch_end = min(file_size, win_pos + win_bytes)
+                            while job_idx < n_jobs:
+                                jb = tensor_jobs_io[job_idx]
+                                jb_start = jb[2][0][1] if jb[2] else win_pos
+                                jb_end = max((s + nb for _, s, nb, _ in jb[2]), default=jb_start)
+                                if batch and jb_start >= batch_end:
+                                    break
+                                batch.append(jb)
+                                if jb_end > batch_end:
+                                    batch_end = min(file_size, jb_end)
+                                job_idx += 1
+                            if not batch and win_pos < file_size:
+                                batch_end = min(file_size, win_pos + win_bytes)
+                            # Verify gap bytes inside [win_pos, batch_end) while hot in page cache
+                            while gap_idx < len(gap_spans) and gap_spans[gap_idx][0] < batch_end:
+                                gs, ge, glbl = gap_spans[gap_idx]
+                                if any(mv[gs:ge]):
+                                    errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge}) (SPEC §4.3)")
+                                gap_idx += 1
+                            # Run per-tensor checks in parallel while advancing whole-file SHA-256 across the same window
+                            futs = [pool.submit(_check_one_tensor, jb, mm) for jb in batch]
+                            for p0 in range(win_pos, batch_end, 1 << 24):
+                                with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
+                                    whole_h.update(sl)
+                            for fut in futs:
+                                results.append(fut.result())
+                            # Release finished pages cleanly on Linux to avoid evicting the rest of OS page cache
+                            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED") and file_size > (256 << 20):
+                                adv_start = (win_pos // page_sz) * page_sz
+                                adv_len = ((batch_end - adv_start) // page_sz) * page_sz
+                                if adv_len > 0:
+                                    try:
+                                        mm.madvise(mmap.MADV_DONTNEED, adv_start, adv_len)
+                                    except OSError:
+                                        pass
+                            win_pos = batch_end
+                file_sha = whole_h.hexdigest()
+        results.sort(key=lambda r: r[0])
+        for name, t_errors, t_scales, has_nan_inf, has_zero, checked in results:
+            errors.extend(t_errors)
+            scales_checked += t_scales
+            if has_nan_inf:
+                nan_inf_scales.append(name)
+            if has_zero:
+                zero_scales.append(name)
+            if checked:
+                payloads_checked += 1
+    else:
+        file_sha = _file_sha256(fitq_path)
+
+    if nan_inf_scales:
+        sample = ", ".join(nan_inf_scales[:5])
+        errors.append(f"non-finite (NaN/Inf) row scales in {len(nan_inf_scales)} tensor(s): {sample}")
+    if zero_scales:
+        sample = ", ".join(zero_scales[:5])
+        errors.append(f"zero (0.0) row scales in {len(zero_scales)} tensor(s): {sample}")
+
+    # 3. Drafter target metadata check (SPEC §4.2.4) & model folder completeness (checked BEFORE writing sidecar!)
+    is_drafter = bool(meta.get("drafter"))
+    if is_drafter:
+        dmeta = meta.get("drafter")
+        dtgt = dmeta.get("target") if isinstance(dmeta, dict) else None
+        if not isinstance(dtgt, dict):
+            errors.append("meta.drafter.target: missing or not an object (SPEC §4.2.4)")
+        else:
+            mtype = dtgt.get("model_type")
+            csha = dtgt.get("config_sha256")
+            if not isinstance(mtype, str) or not mtype:
+                errors.append("meta.drafter.target.model_type: missing or empty (required by SPEC §4.2.4)")
+            if not isinstance(csha, str) or not hx._HEX64_RE.match(csha):
+                errors.append(
+                    "meta.drafter.target.config_sha256: missing or not 64 lowercase hex digits (required by SPEC §4.2.4)"
+                )
+            if "weights_sha256" in dtgt:
+                wsha = dtgt["weights_sha256"]
+                if not isinstance(wsha, str) or not hx._HEX64_RE.match(wsha):
+                    errors.append("meta.drafter.target.weights_sha256: not 64 lowercase hex digits (SPEC §4.2.4)")
+    folder_checks: dict[str, str] = {}
+    if require_folder_files and not is_drafter:
+        cfg_file = folder / "config.json"
+        if not cfg_file.is_file():
+            errors.append(f"{folder}: missing config.json")
+            folder_checks["config.json"] = "missing"
+        else:
+            try:
+                json.loads(cfg_file.read_text(encoding="utf-8"))
+                folder_checks["config.json"] = "ok"
+            except Exception as e:
+                errors.append(f"{cfg_file}: invalid JSON ({e})")
+                folder_checks["config.json"] = "invalid"
+
+        tok_present = [f for f in TOKENIZER_CANDIDATES if (folder / f).is_file()]
+        if not tok_present:
+            errors.append(f"{folder}: missing tokenizer files (expected at least one of {', '.join(TOKENIZER_CANDIDATES)})")
+            folder_checks["tokenizer"] = "missing"
+        else:
+            folder_checks["tokenizer"] = f"ok ({', '.join(tok_present)})"
+
+    # Always validate meta.source_files schema (SPEC §4.2.5); verify sibling file hashes in folder mode
+    if "source_files" in meta:
+        check_folder = folder if (require_folder_files and not is_drafter) else None
+        try:
+            hx.check_source_files(meta, str(fitq_path), check_folder)
+            if check_folder is not None and isinstance(meta.get("source_files"), dict) and meta["source_files"]:
+                folder_checks["source_files"] = f"verified ({len(meta['source_files'])} files)"
+        except hx.HxFormatError as e:
+            errors.append(str(e))
+            folder_checks["source_files"] = "mismatch"
+
+    # 4. Whole-file SHA-256 sidecar check / write (file_sha already computed in parallel over mmap; written only if 0 errors!)
+    sidecar_path = fitq_path.with_name(fitq_path.name + ".sha256")
+    sidecar_status = "absent"
+    if sidecar_path.is_file():
+        try:
+            want_sha = _parse_sha256_sidecar(sidecar_path)
+            if want_sha != file_sha:
+                errors.append(
+                    f"{sidecar_path.name} mismatch: file {file_sha[:16]} != sidecar {want_sha[:16]}"
+                )
+                sidecar_status = "mismatch"
+            else:
+                sidecar_status = "verified"
+        except VerifyError as e:
+            errors.append(str(e))
+            sidecar_status = "invalid"
+    elif write_sha256 and not errors:
+        atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
+        sidecar_status = "written"
+
+    native_tp = native_tp_compatibility(col_sharded, row_sharded=row_sharded)
+
+    # Compute on-disk GB vs text-only GPU VRAM GiB summary
+    vision_b = float(role_bytes.get("vision", 0))
+    table_b = float(role_bytes.get("table", 0))
+    mtp_b = float(role_bytes.get("mtp", 0))
+    text_vram_b = max(0.0, float(sum(role_bytes.values())) - vision_b - table_b - mtp_b)
+
+    receipt = {
+        "ok": len(errors) == 0,
+        "path": str(fitq_path),
+        "folder": str(folder),
+        "snapshot": snap,
+        "is_drafter": is_drafter,
+        "file_bytes": file_size,
+        "disk_gb": round(file_size / float(mem.GB), 4),
+        "text_gpu_vram_gib": round(text_vram_b / float(mem.GIB), 4),
+        "file_sha256": file_sha,
+        "weights_sha256": comp_wsha,
+        "sha256_sidecar": sidecar_status,
+        "tensors_total": len(tensors),
+        "payloads_verified": payloads_checked,
+        "scales_verified": scales_checked,
+        "kinds": dict(sorted(kind_counts.items())),
+        "codes": dict(sorted(code_counts.items())),
+        "native_tp": native_tp,
+        "folder_checks": folder_checks,
+        "warnings": warnings,
+        "errors": errors,
+    }
+    if errors:
+        raise VerifyError("FITQ verification failed:\n  - " + "\n  - ".join(errors))
+    return receipt
+
+
+def format_receipt(r: dict) -> str:
+    """Format a human-readable verification receipt."""
+    tp_str = ", ".join(f"TP={n}" for n in r["native_tp"])
+    codes_str = ", ".join(f"{k}:{v}" for k, v in r["codes"].items()) or "none"
+    kinds_str = ", ".join(f"{k}:{v}" for k, v in r["kinds"].items())
+    weights_label = "Drafter GPU weights:" if r["is_drafter"] else "Text GPU weights:"
+    lines = [
+        "FITQ Verification Receipt — PASS",
+        f"  File:              {r['path']}",
+        f"  Format:            FITQ {r['snapshot']}" + (" (drafter)" if r["is_drafter"] else ""),
+        f"  On-disk size:      {r['disk_gb']:.3f} GB ({r['file_bytes']:,} B)",
+        f"  {weights_label:18s} {r['text_gpu_vram_gib']:.3f} GiB",
+        f"  SHA-256:           {r['file_sha256']} ({r['sha256_sidecar']})",
+        f"  Weights SHA-256:   {r['weights_sha256']}",
+        f"  Tensors checked:   {r['tensors_total']:,} ({r['payloads_verified']:,} payload hashes, {r['scales_verified']:,} FP16 scales finite)",
+        f"  Storage kinds:     {kinds_str}",
+        f"  Trellis codes:     {codes_str}",
+        f"  Native TP compat:  {tp_str}",
+    ]
+    if r["folder_checks"]:
+        fc = ", ".join(f"{k}={v}" for k, v in sorted(r["folder_checks"].items()))
+        lines.append(f"  Folder files:      {fc}")
+    return "\n".join(lines)
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="fitq verify", description=__doc__.split("\n")[0])
+    ap.add_argument("target", help="FITQ model folder (containing model.fitq) or standalone .fitq file")
+    ap.add_argument("--write-sha256", action="store_true", help="Write model.fitq.sha256 if absent and verification passes")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Print verification receipt as JSON")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = parser().parse_args(argv)
+    try:
+        rec = verify_target(a.target, write_sha256=a.write_sha256)
+    except (VerifyError, OSError) as e:
+        if a.as_json:
+            print(json.dumps({"ok": False, "error": str(e)}, indent=2))
+        else:
+            print(f"fitq verify: FAIL\n{e}", file=sys.stderr)
+        return 1
+    if a.as_json:
+        print(json.dumps(rec, indent=2))
+    else:
+        print(format_receipt(rec))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

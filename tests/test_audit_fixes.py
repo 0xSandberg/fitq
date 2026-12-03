@@ -1,0 +1,1001 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Regression tests for pre-release correctness and performance audit fixes."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from fitq.convert import drafter as fitq_drafter
+from fitq.convert.quantizers import Plain8Quantizer
+from fitq.format import blockfp, container as hx, header as hx_header
+from fitq.format.hadamard import (
+    RHT,
+    Rotations,
+    is_tp_col_sharded,
+    is_tp_row_sharded,
+    native_tp_compatibility,
+    tp_safe_block,
+)
+from fitq.format.records import ExactTensor
+from fitq.format.tables import SCALE_FLOOR
+from fitq.text import ingest
+from fitq.verify import VerifyError, verify_target
+
+
+def test_c1_zero_row_scale_floors_to_scale_floor_and_overflow_still_fails():
+    q = Plain8Quantizer("lm_head")
+    w = torch.randn(16, 32)
+    w[3].zero_()
+    w[7] = 1e-20  # underflows fp16 after / 127
+    q.fit_group(w, 0)
+    assert float(q.s[3, 0]) == pytest.approx(SCALE_FLOOR)
+    assert float(q.s[7, 0]) == pytest.approx(SCALE_FLOOR)
+    assert torch.isfinite(q.s).all() and (q.s > 0).all()
+
+    # Overflow must still refuse loudly
+    w_big = torch.full((16, 32), 1e30)
+    with pytest.raises(ValueError):
+        q.fit_group(w_big, 0)
+
+
+def test_h2_tp_safe_caps_both_col_and_row_sharded_and_ergo_wo():
+    # tp_safe_block must never exceed pow2_block(n // tp_div)
+    assert tp_safe_block(64, tp_div=8, max_block=128) == 8
+    assert tp_safe_block(384, tp_div=2, max_block=128) == 64
+    assert tp_safe_block(512, tp_div=8, max_block=128) == 64
+
+    assert is_tp_col_sharded("L0.in.attention.wo")
+    assert is_tp_col_sharded("L0.in.feed_forward.shared_down_proj")
+    assert is_tp_row_sharded("L0.out.self_attn.k_proj")
+    assert is_tp_row_sharded("L0.out.mlp.gate_proj")
+
+    rots = Rotations(seed=0, device="cpu", max_block_in=128, max_block_out=128, tp_div=8)
+    assert rots.get("L0.out.self_attn.k_proj", 512).b == 64
+    assert rots.get("L0.in.attention.wo", 512).b == 64
+
+    # native_tp_compatibility checks BOTH col_sharded and row_sharded
+    assert 8 not in native_tp_compatibility([(4096, 128)], row_sharded=[(512, 128)])
+    assert 8 in native_tp_compatibility([(4096, 128)], row_sharded=[(512, 64)])
+
+    # M2: RHT with block size 1 uses all +1 signs
+    r1 = RHT(64, seed=123, max_block=1, device="cpu")
+    assert r1.b == 1
+    assert torch.equal(r1.signs, torch.ones(64))
+
+
+def test_sentencepiece_source_files_meta_accepted(tmp_path: Path):
+    m = tmp_path / "sp_model"
+    m.mkdir()
+    (m / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    (m / "tokenizer.model").write_bytes(b"fake-sentencepiece-model")
+    sf = hx_header.source_files_meta(m)
+    assert "config.json" in sf
+    assert "tokenizer.model" in sf
+
+    # Missing all tokenizer files still fails loudly
+    m2 = tmp_path / "no_tok"
+    m2.mkdir()
+    (m2 / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    with pytest.raises(hx_header.HxFormatError):
+        hx_header.source_files_meta(m2)
+
+
+def test_drafter_folder_output_and_verify(tmp_path: Path):
+    from safetensors.torch import save_file
+
+    names = {"layers": "model.layers.", "experts": "mlp.experts",
+             "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"}
+    tgt = tmp_path / "target.fitq"
+    hx.write(
+        tgt,
+        [ExactTensor(name="lm_head.weight", tensor=torch.ones(16, 16, dtype=torch.bfloat16), role="head")],
+        {"snapshot": "1.0", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "a" * 64}},
+        spool_dir=tmp_path,
+    )
+    dsrc = tmp_path / "dsrc"
+    dsrc.mkdir()
+    save_file(
+        {
+            "layers.0.self_attn.q_proj.weight": torch.randn(32, 32, dtype=torch.bfloat16) * 0.05,
+            "norm.weight": torch.ones(32, dtype=torch.bfloat16),
+        },
+        str(dsrc / "model.safetensors"),
+    )
+    (dsrc / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1}))
+
+    out_folder = tmp_path / "DFlash2-FITQ"
+    rc = fitq_drafter.main([
+        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_folder),
+        "--linear", "plain8", "--device", "cpu",
+    ])
+    assert rc == 0
+    assert (out_folder / "drafter.fitq").is_file()
+    assert (out_folder / "drafter.fitq.sha256").is_file()
+    rec = verify_target(out_folder)
+    assert rec["ok"] is True
+    assert rec["is_drafter"] is True
+    assert rec["sha256_sidecar"] == "verified"
+
+
+def test_h4_explicit_cat_not_overridden_and_multimodal_messages(tmp_path: Path):
+    p = tmp_path / "code.jsonl"
+    rows = [
+        {"text": "def f(): return 1", "category": "python_internal"},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "image_url", "url": "x"}]},
+                      {"role": "assistant", "content": "hi"}], "kind": "chat_internal"},
+    ]
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Explicit domain= override MUST win over per-row category/kind
+    docs_explicit = ingest._read_jsonl_file(p, "code", object(), explicit_cat=True)
+    assert [c for c, _ in docs_explicit] == ["code", "code"]
+    assert "hello" in docs_explicit[1][1]
+    assert "image_url" not in docs_explicit[1][1]
+
+    # Non-explicit still respects per-row category/kind
+    docs_implicit = ingest._read_jsonl_file(p, "general", object(), explicit_cat=False)
+    assert [c for c, _ in docs_implicit] == ["python_internal", "chat_internal"]
+
+
+def test_h5_eval_overlap_detects_fitq10_header_ids_sha256(tmp_path: Path):
+    from fitq.eval import _check_calib_overlap
+
+    ids = torch.arange(64, dtype=torch.int64).reshape(4, 16)
+    ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    meta = {"text": {"ids_sha256": ids_sha, "rows": 4, "seq_len": 16}}
+    assert _check_calib_overlap(tmp_path / "model.fitq", "0" * 64, ids_sha256=ids_sha, hx_meta=meta) is True
+    assert _check_calib_overlap(tmp_path / "model.fitq", "0" * 64, ids_sha256="1" * 64, hx_meta=meta) is False
+
+
+def test_h6_a8_hilo_bf16_matches_fp32_closely():
+    from fitq.eval import _a8_matmul_hilo, quantize_activation_a8
+
+    torch.manual_seed(7)
+    U = RHT(64, seed=42, max_block=64, device="cpu")
+    x = torch.randn(2, 8, 64, dtype=torch.bfloat16)
+    w_fp32 = torch.randn(32, 64, dtype=torch.float32) * 0.2
+    a, scale = quantize_activation_a8(x, U)
+
+    y_fp32 = torch.nn.functional.linear(a, w_fp32) * scale
+    w_hi = w_fp32.to(torch.bfloat16)
+    w_lo = (w_fp32 - w_hi.float()).to(torch.bfloat16)
+    y_hilo = _a8_matmul_hilo(a, w_hi, w_lo, scale)
+    y_single = _a8_matmul_hilo(a, w_hi, None, scale)
+
+    err_hilo = (y_hilo - y_fp32).abs().max().item()
+    err_single = (y_single - y_fp32).abs().max().item()
+    assert err_hilo < err_single * 0.05
+    assert err_hilo < 1e-4
+
+
+def test_m2_blockfp_2d_broadcast_matches_repeat_exact():
+    rng = np.random.default_rng(123)
+    for (N, K, br, bc) in ((64, 128, 16, 32), (50, 70, 16, 32)):
+        fp8 = rng.integers(0, 120, size=(N, K), dtype=np.uint8)
+        sr, sc = (N + br - 1) // br, (K + bc - 1) // bc
+        scale = rng.uniform(0.5, 2.0, size=(sr, sc)).astype(np.float32)
+        got = blockfp.fp8_f32_values(fp8, scale, "E4M3", block_size=(br, bc))
+        v = blockfp.ELEM["E4M3"][fp8].astype(np.float32)
+        want = (v * np.repeat(np.repeat(scale, br, axis=0), bc, axis=1)[:N, :K]).astype(np.float32)
+        np.testing.assert_allclose(got, want, rtol=0, atol=0)
+
+
+def test_m1_twosided_blockdiag_fast_path_matches_dense_bit_exact():
+    from fitq.convert.twosided import _Job, blockdiag
+
+    class _DummyTileQ:
+        block_cols = 16
+        def fit(self, W, H): pass
+        def group_cols(self, n): return n
+        def fit_group(self, Wg, g0):
+            self.s = Wg.abs().amax(1, keepdim=True).clamp_min(1e-4)
+
+    torch.manual_seed(9)
+    m, n, blk = 64, 64, 32
+    nb = m // blk
+    W = torch.randn(m, n)
+    A = torch.randn(n, n)
+    H = (A.T @ A) / n + 0.1 * torch.eye(n)
+    B = torch.randn(nb, blk, blk)
+    Hop_blk = torch.bmm(B.transpose(1, 2), B) / blk + 0.1 * torch.eye(blk).unsqueeze(0)
+    Hop_dense = blockdiag(Hop_blk)
+
+    j_blk = _Job(W.clone(), H.clone(), Hop_blk, _DummyTileQ(), damp=0.01, tr=16, what="blk")
+    j_den = _Job(W.clone(), H.clone(), Hop_dense, _DummyTileQ(), damp=0.01, tr=16, what="den")
+    assert j_blk.blk_size == blk
+    assert j_den.blk_size is None
+
+    for s in range(j_blk.steps):
+        xb, _ = j_blk.prepare(s)
+        xd, _ = j_den.prepare(s)
+        assert torch.allclose(xb, xd, atol=1e-5, rtol=1e-5)
+        qb = torch.round(xb * 4.0) / 4.0
+        qd = torch.round(xd * 4.0) / 4.0
+        st = torch.zeros(xb.shape[0], 1, dtype=torch.int64)
+        j_blk.finish(xb, qb, st)
+        j_den.finish(xd, qd, st)
+    assert torch.allclose(j_blk.Q, j_den.Q, atol=1e-5, rtol=1e-5)
+
+
+# ====================================================================================================
+# Round-2 Correctness Review Regression Tests
+# ====================================================================================================
+
+def test_r2_c1_c2_driver_ends_too_scoping_and_finish_layer_down_proj():
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "fitq" / "convert" / "driver.py"
+    text = src.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+
+    # C1: ends_too must be assigned in main() before its first Load
+    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    first_store, first_load = None, None
+    for node in ast.walk(main_fn):
+        if isinstance(node, ast.Name) and node.id == "ends_too":
+            if isinstance(node.ctx, ast.Store):
+                first_store = node.lineno if first_store is None else min(first_store, node.lineno)
+            elif isinstance(node.ctx, ast.Load):
+                first_load = node.lineno if first_load is None else min(first_load, node.lineno)
+    assert first_store is not None and first_load is not None
+    assert first_store < first_load, f"ends_too loaded at L{first_load} before assigned at L{first_store}"
+
+    # C2: finish_layer SimpleNamespace must provide both gate_up_proj and down_proj
+    assert "down_proj=torch.empty(E, D, I, device=\"meta\")" in text
+
+
+def test_r2_c3_rotate_blocks_subblock_matches_full_v_matrix():
+    from fitq.convert.layer import rotate_blocks
+    from fitq.format.hadamard import hadamard_matrix
+
+    torch.manual_seed(42)
+    nb, b = 3, 128
+    A = torch.randn(nb, b, b, dtype=torch.float64)
+    Hb = torch.bmm(A.transpose(1, 2), A) / b + 0.1 * torch.eye(b, dtype=torch.float64).unsqueeze(0)
+    signs = torch.where(torch.randn(nb * b) >= 0, 1.0, -1.0)
+
+    for vb in (16, 32, 64, 128):
+        got = rotate_blocks(Hb, signs, v_block=vb)
+        assert got.shape == (nb, b, b)
+        h = hadamard_matrix(vb, "cpu", torch.float64)
+        m = b // vb
+        B = torch.block_diag(*([h] * m))
+        for k in range(nb):
+            sk = signs[k * b : (k + 1) * b].double()
+            V_k = B * sk.unsqueeze(0)
+            want_k = V_k @ Hb[k] @ V_k.T
+            assert torch.allclose(got[k], want_k, atol=1e-12, rtol=1e-12), f"mismatch for vb={vb} block {k}"
+
+    with pytest.raises(ValueError, match="must divide"):
+        rotate_blocks(Hb, signs, v_block=48)
+
+
+def test_r2_c4_deepseek_v41_engram_grad_and_thread_local():
+    import threading
+    import types
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Engram, _EngramLayout
+
+    tc = types.SimpleNamespace(hidden_size=16, hc_mult=2, rms_norm_eps=1e-6)
+    layout = _EngramLayout(
+        max_ngram_size=3, layer_ids=(1,), num_embeddings=(32,),
+        primes=(((7, 11), (13, 17)),), n_heads=2, head_dim=4,
+    )
+    engram = DeepSeekV41Engram(tc, layout)
+    # 2 * 2 * 4 = 16 input dims to wkv
+    h = torch.randn(1, 4, 2, 16, requires_grad=True)
+    pre = torch.randn(1, 4, 16)  # leaf without requires_grad, like host lookup
+
+    # Thread isolation check
+    engram.set_precomputed(pre)
+    other_err = []
+    def _other_thread():
+        try:
+            engram(h.detach())
+        except RuntimeError as e:
+            other_err.append(e)
+    t = threading.Thread(target=_other_thread)
+    t.start()
+    t.join()
+    assert len(other_err) == 1 and "was not set" in str(other_err[0])
+
+    # Autograd check (what hout.py backward needs)
+    with torch.enable_grad():
+        y = engram(h)
+        gh, gw = torch.autograd.grad(y.sum(), (h, engram.wkv.weight))
+    assert torch.isfinite(gh).all() and gh.abs().sum() > 0
+    assert torch.isfinite(gw).all() and gw.abs().sum() > 0
+
+
+def test_r2_h5_grouped_experts_non_mult8_and_empty_and_grad():
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from fitq.convert.arch import grouped_experts_forward
+
+    class _DummyExperts(nn.Module):
+        def __init__(self, E=4, D=16, I=12):
+            super().__init__()
+            self.num_experts = E
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D))
+            self.down_proj = nn.Parameter(torch.randn(E, D, I))
+            self.act_fn = F.silu
+
+    ex = _DummyExperts()
+    x = torch.randn(5, 16, requires_grad=True)
+    idx = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3], [0, 3]])
+    w = torch.full((5, 2), 0.5)
+    y = grouped_experts_forward(ex, x, idx, w)
+    assert y.shape == x.shape and torch.isfinite(y).all()
+    (gx,) = torch.autograd.grad(y.sum(), (x,))
+    assert torch.isfinite(gx).all()
+
+    # Empty T=0
+    y0 = grouped_experts_forward(ex, torch.empty(0, 16), torch.empty(0, 2, dtype=torch.long), torch.empty(0, 2))
+    assert y0.shape == (0, 16)
+
+
+def test_r2_h6_settings_peek_reads_headers_only_json(tmp_path):
+    from fitq.convert.settings import _peek_safetensors_names, _peek_safetensors_shapes
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "my_custom_llm",
+        "num_hidden_layers": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+    }), encoding="utf-8")
+    (tmp_path / ".fitq_safetensors_headers.json").write_text(json.dumps({
+        "repo_id": "org/my_custom_llm",
+        "tensors": {
+            "model.embed_tokens.weight": {"shape": [100, 64], "dtype": "BF16"},
+            "model.layers.0.self_attn.q_proj.weight": {"shape": [64, 64], "dtype": "BF16"},
+        },
+    }), encoding="utf-8")
+    names = _peek_safetensors_names(tmp_path)
+    shapes = _peek_safetensors_shapes(tmp_path)
+    assert names == ["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]
+    assert shapes["model.embed_tokens.weight"] == [100, 64]
+    assert shapes["model.layers.0.self_attn.q_proj.weight"] == [64, 64]
+
+
+def test_r2_h7_deepseek_v41_kv_bytes_per_token_and_extract_kv_spec():
+    from fitq.budget.memory import extract_kv_spec
+    from fitq.convert.settings import DIR, load
+
+    st = load(DIR / "deepseek_v41.json")
+    cfg = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "num_hidden_layers": 40,
+            "hidden_size": 4096,
+            "num_attention_heads": 64,
+            "head_dim": 512,
+            "index_head_dim": 128,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "sliding_window": 128,
+            "use_sliding_window": True,
+        },
+    }
+    tc = cfg["text_config"]
+    assert st.kv_bytes_per_token(tc) == 2560
+    spec = extract_kv_spec(cfg, st)
+    assert spec["kv_caches"] is None
+    assert spec["kv_bytes_per_token"]["bf16"] == 2560
+    assert spec["kv_replicated"] is True
+
+
+def test_r2_h8_encode_table_streamed_bit_exact():
+    from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows
+
+    torch.manual_seed(7)
+    E = torch.randn(100, 64, dtype=torch.float32)
+    E[5].zero_()  # exercise SCALE_FLOOR inside chunked encoding too
+
+    for choice, ref_fn in (("int8row", int8_rows), ("int6row", int6_rows)):
+        ref, _ = ref_fn("tbl.weight", E, role="table")
+        got = encode_table_streamed(
+            "tbl.weight", (100, 64),
+            lambda r0, r1: E[r0:r1],
+            choice, role="table", device="cpu", chunk_rows=17,
+        )
+        assert got.kind == ref.kind and got.shape == ref.shape and got.role == "table"
+        assert torch.equal(got.scale, ref.scale)
+        assert torch.equal(got.data, ref.data)
+
+
+def test_r2_h9_verify_32bit_sign_pad_negative_scale_and_source_files(tmp_path):
+    from fitq.format import header as hx
+    from fitq.format.container import DirectWriter
+    from fitq.format.records import SignVector
+    from fitq.format.tables import TableRowsTensor
+    from fitq.verify import VerifyError, verify_target
+
+    # 1. Negative finite FP16 scale must be ACCEPTED per SPEC §5.1-§5.3/§11.1
+    f_neg = tmp_path / "neg_scale.fitq"
+    rec_neg = TableRowsTensor(
+        "model.embed_tokens.weight", "int8row", (4, 16),
+        torch.tensor([-0.5, 0.25, -1.0, 0.125], dtype=torch.float16),
+        torch.full((4, 16), 128, dtype=torch.uint8),
+        role="embedding",
+    )
+    names_d = {
+        "layers": "model.layers.",
+        "experts": "mlp.experts",
+        "embedding": "model.embed_tokens.weight",
+        "head": "lm_head.weight",
+    }
+    meta = {"snapshot": "1.0", "partial": None, "names": names_d, "model": {"model_type": "qwen3"}}
+    w = DirectWriter(f_neg, hx.Names.of(names_d))
+    w.plan(rec_neg)
+    w.begin(meta)
+    w.put(rec_neg)
+    w.finish()
+    res = verify_target(f_neg, require_folder_files=False)
+    assert res["ok"] is True
+
+    # 2. Non-zero unused pad bit in byte 2 of 32-bit sign word (n=16, divisible by 8, NOT 32!) must FAIL
+    f_sig = tmp_path / "bad_sign_pad.fitq"
+    rec_sig = SignVector("L0.in.foo", torch.zeros(16, dtype=torch.bool), block=16)
+    w2 = DirectWriter(f_sig, hx.Names.of(names_d))
+    w2.plan(rec_sig)
+    w2.begin(meta)
+    w2.put(rec_sig)
+    w2.finish()
+    # Patch bit 16 (byte 2) of the 4-byte sign word and recompute header + tensor sha so ONLY pad-bit check catches it
+    raw = bytearray(f_sig.read_bytes())
+    h_len = int.from_bytes(raw[8:16], "little")
+    base = 16 + h_len
+    hdr = json.loads(raw[16:base].decode("utf-8"))
+    tname = next(iter(hdr["tensors"]))
+    off, nb = hdr["tensors"][tname]["parts"]["bits"]
+    assert nb == 4
+    raw[base + off + 2] = 0x01  # bit 16 is unused pad for n=16!
+    tsha = hashlib.sha256(bytes(raw[base + off : base + off + nb])).hexdigest()
+    hdr["meta"]["tensor_sha256"][tname] = tsha
+    if "signature" in hdr["meta"]:
+        hdr["meta"]["signature"] = "0" * 64
+    hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if "weights_sha256" in hdr["meta"]:
+        hdr["meta"]["weights_sha256"] = hx.stored_weights_sha256(hdr_bytes)
+        hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if "signature" in hdr["meta"]:
+        _, sig_hex = hx.stored_signature10(hdr_bytes)
+        hdr["meta"]["signature"] = sig_hex
+        hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    pad_len = (-(16 + len(hdr_bytes))) % 64
+    hdr_bytes += b" " * pad_len
+    out_bytes = raw[:8] + len(hdr_bytes).to_bytes(8, "little") + hdr_bytes + raw[base:]
+    f_sig.write_bytes(bytes(out_bytes))
+    with pytest.raises(VerifyError, match="unused sign pad bits"):
+        verify_target(f_sig, require_folder_files=False)
+
+    # 3. Malformed meta.source_files must be rejected even on standalone .fitq (patch valid file header & re-sign)
+    f_bad_sf = tmp_path / "bad_sf.fitq"
+    raw3 = bytearray(f_neg.read_bytes())
+    h_len3 = int.from_bytes(raw3[8:16], "little")
+    base3 = 16 + h_len3
+    hdr3 = json.loads(raw3[16:base3].decode("utf-8"))
+    hdr3["meta"]["source_files"] = {"../escape.json": {"bytes": 1, "sha256": "0" * 64}}
+    if "signature" in hdr3["meta"]:
+        hdr3["meta"]["signature"] = "0" * 64
+    hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if "weights_sha256" in hdr3["meta"]:
+        hdr3["meta"]["weights_sha256"] = hx.stored_weights_sha256(hb3)
+        hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if "signature" in hdr3["meta"]:
+        _, sig3 = hx.stored_signature10(hb3)
+        hdr3["meta"]["signature"] = sig3
+        hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    hb3 += b" " * ((-(16 + len(hb3))) % 64)
+    f_bad_sf.write_bytes(bytes(raw3[:8]) + len(hb3).to_bytes(8, "little") + hb3 + bytes(raw3[base3:]))
+    with pytest.raises(VerifyError, match="source_files"):
+        verify_target(f_bad_sf, require_folder_files=False)
+
+
+def test_r2_h10_deepseek_v3_mtp_rule_not_shadowed_by_norms():
+    from fitq.convert.settings import generic_hf_settings
+
+    cfg = {
+        "model_type": "deepseek_v3_synth",
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "num_hidden_layers": 61,
+        "hidden_size": 7168,
+        "num_attention_heads": 128,
+        "num_key_value_heads": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 2048,
+    }
+    st = generic_hf_settings("deepseek_v3_synth", cfg=cfg, model_dir=None)
+    for k in (
+        "model.layers.61.enorm.weight",
+        "model.layers.61.hnorm.weight",
+        "model.layers.61.eh_proj.weight",
+        "model.layers.61.shared_head.norm.weight",
+    ):
+        role, kind = st.classify(k)
+        assert role == "mtp" and kind == "exact", f"{k} classified as {(role, kind)}, expected ('mtp', 'exact')"
+
+
+def test_r2_medium_guards_prepacked_hout_ergo_pmvit_exact_stored_reader():
+    import types
+    from fitq.convert.cli_args import exact_stored
+    from fitq.convert.enc.pmvit import KernelStatusError, deferred_status
+    from fitq.convert.hout import _ExpertStats
+    from fitq.convert.quality import apply_records
+    from fitq.format.container import PrepackedRecord
+
+    # apply_records refuses PrepackedRecord
+    fake_arch = types.SimpleNamespace(
+        layer_prefix=lambda l: f"model.layers.{l}.",
+        experts=lambda layer: None,
+        st=types.SimpleNamespace(experts_module="mlp.experts"),
+    )
+    pre = PrepackedRecord(name="model.layers.0.mlp.down_proj.weight", entry={}, parts={}, sha256="0" * 64)
+    with pytest.raises(TypeError, match="PrepackedRecord"):
+        apply_records(fake_arch, None, 0, [pre], "cpu")
+
+    # _ExpertStats refuses Ergo post_expert_norm
+    ex_ergo = types.SimpleNamespace(
+        gate_up_proj=torch.zeros(2, 128, 128),
+        down_proj=torch.zeros(2, 128, 128),
+        post_expert_norm=object(),
+    )
+    eh = _ExpertStats(ex_ergo, dev="cpu")
+    with pytest.raises(NotImplementedError, match="post_expert_norm"):
+        eh.add(ex_ergo, torch.zeros(2, 128), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1), torch.zeros(2, 128))
+
+    # DeferredStatus raises KernelStatusError when passed exc_cls=KernelStatusError
+    with pytest.raises(KernelStatusError, match="boom"):
+        with deferred_status(every=4) as dctx:
+            dctx.record_nonfinite(torch.tensor(False), "boom", exc_cls=KernelStatusError)
+
+    # exact_stored includes both suffix-less and .weight names (for Ergo shared_up_proj etc.)
+    ex_set = exact_stored({"layers.1.feed_forward.shared_up_proj": {"protected": "exact"}}, {"u": "exact"})
+    assert "layers.1.feed_forward.shared_up_proj" in ex_set
+    assert "layers.1.feed_forward.shared_up_proj.weight" in ex_set
+    assert "u" in ex_set and "u.weight" in ex_set
+
+
+def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
+    """Stress-test catch: hout_expect() must call arith_record() so environments with
+    flash-linear-attention / causal-conv1d installed accept their own H_out manifests,
+    while still refusing mismatched kernel versions or sums/experts modes."""
+    from fitq.convert import hout as fitq_hout
+    from fitq.convert.cli_args import hout_expect
+    from fitq.convert.sources import HoutSource, InputError
+
+    fake_arith = {"experts": "off", "sums": "split", "fla": "0.6.0", "causal_conv1d": "1.7.0"}
+    monkeypatch.setattr(fitq_hout, "arith_record", lambda experts, sums="ieee": dict(fake_arith))
+
+    model_id = {"model_type": "qwen3_5_moe", "config_sha256": "a" * 64}
+    rows_text = {"ids_sha256": "b" * 64, "rows": 16, "seq_len": 512}
+    hdir = tmp_path / "hout"
+    hdir.mkdir()
+    (hdir / "manifest.json").write_text(json.dumps({
+        "model": model_id,
+        "text": rows_text,
+        "seed": 0,
+        "position_weights": None,
+        "arith": fake_arith,
+        "files": {},
+    }), encoding="utf-8")
+
+    # Same fast-kernel environment -> PASS
+    exp = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    assert exp["arith"] == fake_arith
+    src = HoutSource(hdir, legacy=False, expect=exp, experts_optional=False)
+    assert src.manifest["arith"] == fake_arith
+
+    # Mismatched fla version -> REFUSE
+    monkeypatch.setattr(
+        fitq_hout,
+        "arith_record",
+        lambda experts, sums="ieee": {"experts": "off", "sums": "split", "fla": "0.5.0", "causal_conv1d": "1.7.0"},
+    )
+    exp_bad = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    with pytest.raises(InputError, match="arith"):
+        HoutSource(hdir, legacy=False, expect=exp_bad, experts_optional=False)
+
+
+def test_sampletext_builtin_verifier_text_and_coverage(tmp_path):
+    """Stress-test catch: hx-sampletext/1 calibration & coverage_pool directories must verify
+    strictly in-package without external fitq.text.corpus.check, and refuse tampered hashes/guards/roles."""
+    from fitq.convert.sources import InputError, file_sha256, ids_sha256, load_coverage, load_text
+
+    mdir = tmp_path / "model"
+    mdir.mkdir()
+    (mdir / "config.json").write_text('{"model_type": "qwen3"}\n', encoding="utf-8")
+    cfg_sha = file_sha256(mdir / "config.json")
+
+    def _make_pack(p: Path, rows: int, role: str, *, main_text_id: str | None = None, guard_hits: int = 0) -> tuple[Path, str]:
+        p.mkdir(parents=True, exist_ok=True)
+        ids = torch.randint(1, 50, (rows, 16), dtype=torch.int64)
+        torch.save(ids, p / "tokens.pt")
+        isha = ids_sha256(ids)
+        tid = f"st1-{isha[:16]}"
+        man = {
+            "format": "hx-sampletext/1",
+            "text_id": tid,
+            "role": role,
+            "rows": rows,
+            "seq_len": 16,
+            "model": {"config_sha256": cfg_sha},
+            "files": {"tokens.pt": {"ids_sha256": isha, "file_sha256": file_sha256(p / "tokens.pt")}},
+            "guards": [{"name": "sealed", "hits": guard_hits}],
+        }
+        if main_text_id is not None:
+            man["main_text_id"] = main_text_id
+        (p / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        return p, tid
+
+    tdir, tid = _make_pack(tmp_path / "calib", 4, "text")
+    cdir, _ = _make_pack(tmp_path / "cov", 3, "coverage_pool", main_text_id=tid)
+
+    ids, trec = load_text(str(tdir), None, str(mdir), None)
+    assert ids.shape == (4, 16) and trec["text_id"] == tid
+    pool, crec = load_coverage(str(cdir), trec, ids, 4, str(mdir), None)
+    assert pool.shape == (3, 16) and crec["rows"] == 3
+
+    # Refusal: non-zero guard hit
+    bad_g, _ = _make_pack(tmp_path / "bad_guard", 2, "text", guard_hits=1)
+    with pytest.raises(InputError, match="guard"):
+        load_text(str(bad_g), None, str(mdir), None)
+
+    # Refusal: wrong role (eval)
+    bad_r, _ = _make_pack(tmp_path / "bad_role", 2, "eval")
+    with pytest.raises(InputError, match="reserved"):
+        load_text(str(bad_r), None, str(mdir), None)
+
+    # Refusal: mismatched main_text_id on coverage pool
+    bad_c, _ = _make_pack(tmp_path / "bad_cov", 2, "coverage_pool", main_text_id="st1-deadbeef")
+    with pytest.raises(InputError, match="belongs to text"):
+        load_coverage(str(bad_c), trec, ids, 4, str(mdir), None)
+
+    # ST-6: base_rows < rows on hx-sampletext/1 propagates into text record; omitted when absent
+    assert "base_rows" not in trec
+    tdir_b, _ = _make_pack(tmp_path / "calib_base", 6, "text")
+    mp = tdir_b / "manifest.json"
+    m_obj = json.loads(mp.read_text(encoding="utf-8"))
+    m_obj["base_rows"] = 4
+    mp.write_text(json.dumps(m_obj), encoding="utf-8")
+    _, trec_b = load_text(str(tdir_b), None, str(mdir), None)
+    assert trec_b.get("base_rows") == 4
+
+
+def test_st5_terminate_procs_kills_grandchild_process_group(tmp_path):
+    """Stress-test ST-5: _spawn_stage_subprocess + _terminate_procs must kill grandchildren
+    spawned by a stage (e.g. ProcessPoolExecutor workers) via process-group signalling."""
+    import os
+    import subprocess
+    import sys
+    import time
+    from fitq.quantize import _terminate_procs
+
+    if os.name != "posix":
+        pytest.skip("POSIX process groups only")
+
+    pid_file = tmp_path / "grandchild.pid"
+    code = (
+        "import pathlib, subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    t0 = time.monotonic()
+    while not pid_file.is_file() and (time.monotonic() - t0) < 10.0:
+        time.sleep(0.05)
+    assert pid_file.is_file(), "grandchild pid file never written"
+    gc_pid = int(pid_file.read_text().strip())
+
+    _terminate_procs([proc])
+    # Wait briefly for OS reap
+    deadline = time.monotonic() + 5.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"grandchild pid {gc_pid} survived _terminate_procs!"
+
+
+def test_layer_safety_guards_all_zero_and_runaway_error(monkeypatch):
+    """Safety guards: all-zero dense weight stored exact without floor noise; runaway
+    quantization error (wmse > 1.0 and proxy > 1.0) refused loudly."""
+    import types
+    import torch.nn as nn
+    from fitq.convert import layer as fitq_layer
+    from fitq.format.hadamard import Rotations
+
+    class _Blk(nn.Module):
+        def __init__(self, fill_zero: bool):
+            super().__init__()
+            self.proj = nn.Linear(32, 32, bias=False)
+            with torch.no_grad():
+                if fill_zero:
+                    self.proj.weight.zero_()
+                else:
+                    self.proj.weight.normal_(0.0, 0.1)
+
+    class _DummySettings:
+        onesided = ()
+        shared_expert_inputs = ()
+        experts_module = "experts"
+
+        def linear_role(self, name: str, layer: int | None = None) -> str:
+            return "attn"
+
+        def checkpoint_local(self, name: str) -> str:
+            return name
+
+    def _make_ctx():
+        return fitq_layer.LayerCtx(
+            choice="plain8",
+            rots=Rotations(seed=0, device="cpu", max_block_in=32, max_block_out=32),
+            twosided=False,
+            dense_twosided=False,
+            experts_twosided=False,
+            onesided=(),
+            role_choice={},
+            width_choice={},
+            protect=None,
+            device="cpu",
+            damp=0.01,
+            damp_out=1.0,
+            lazy=32,
+            keep_orig=False,
+            settings=_DummySettings(),
+        )
+
+    hres = {
+        "H": {"proj": torch.eye(32, dtype=torch.float32)},
+        "leader": {"proj": "proj"},
+        "n": {"proj": 32},
+        "n_tok": 32,
+    }
+    logs = []
+    # 1. All-zero matrix -> stored exact (records empty, pstats marks protected="exact")
+    blk_zero = _Blk(fill_zero=True)
+    recs, stats, _ = fitq_layer.round_dense(
+        blk_zero, 0, "model.layers.0.", "L0", hres, None, _make_ctx(), logs.append
+    )
+    assert recs == []
+    assert stats["model.layers.0.proj"]["protected"] == "exact"
+    assert stats["model.layers.0.proj"]["protect_why"] == "all_zero"
+
+    # 2. Runaway quantization error (bad quantized output Q = -10 * W -> wmse >> 1, proxy >> 1) -> refused
+    blk_nz = _Blk(fill_zero=False)
+    def _bad_round(items, damp, lazy):
+        out = {}
+        for it in items:
+            out[it.name] = types.SimpleNamespace(
+                Q=-10.0 * it.W,
+                s=torch.ones(it.W.shape[0], 1, dtype=torch.float32),
+                u8=torch.zeros_like(it.W, dtype=torch.uint8),
+                states=None,
+                sec=0.0,
+                twosided=False,
+            )
+        return out
+
+    monkeypatch.setattr(fitq_layer, "round_items", _bad_round)
+    with pytest.raises(ValueError, match="runaway quantization error"):
+        fitq_layer.round_dense(
+            blk_nz, 0, "model.layers.0.", "L0", hres, None, _make_ctx(), logs.append
+        )
+
+
+def test_st7_spilled_calls_fallback_without_xxhash(tmp_path, monkeypatch):
+    """Stress-test ST-7: SpilledCalls must cleanly fall back to stdlib blake2b_128 when
+    xxhash is not installed, verify integrity on read, and fail RED on corruption."""
+    import builtins
+    from fitq.convert import capture as cap
+
+    real_import = builtins.__import__
+
+    def _no_xxhash(name, *args, **kwargs):
+        if name == "xxhash":
+            raise ImportError("no xxhash")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_xxhash)
+    sdir = tmp_path / "spill"
+    sdir.mkdir()
+    sc = cap.SpilledCalls(sdir)
+    t = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    sc.append((t, torch.zeros(4, 1, dtype=torch.int32), torch.ones(4, 1)), behind=False)
+    idx_p = tmp_path / "L000.calls.pt"
+    sc.write_index(idx_p)
+    assert "blake2b_128" in sc.shards[0]
+
+    loaded = cap.load_calls(idx_p)
+    got = list(loaded)
+    assert len(got) == 1 and torch.equal(got[0][0], t)
+
+    # Planted corruption in spilled shard must go RED
+    p0 = sdir / sc.shards[0]["file"]
+    raw = bytearray(p0.read_bytes())
+    raw[-1] ^= 0xFF
+    p0.write_bytes(bytes(raw))
+    loaded_bad = cap.load_calls(idx_p)
+    with pytest.raises(RuntimeError, match="blake2b_128"):
+        list(loaded_bad)
+
+
+def test_st8_tp_safe_strips_linear_wrapper_for_inkling_o_proj():
+    """Stress-test ST-8: wrapped Linear submodules like Inkling's self_attn.o_proj.linear must be
+    recognized as TP-sharded so --tp-safe 2 caps rot_in to 512 (not 1024) on dim=3072."""
+    from fitq.format.hadamard import (
+        Rotations,
+        is_tp_col_sharded,
+        is_tp_row_sharded,
+        native_tp_compatibility,
+    )
+
+    assert is_tp_col_sharded("L0.in.self_attn.o_proj.linear")
+    assert is_tp_row_sharded("L0.out.self_attn.q_proj.linear")
+    rots = Rotations(seed=0, device="cpu", tp_div=2)
+    r_in = rots.get("L0.in.self_attn.o_proj.linear", 3072)
+    assert r_in.b == 512, f"expected rot_in=512 for TP=2 on 3072, got {r_in.b}"
+    assert 2 in native_tp_compatibility([(3072, r_in.b)])
+
+
+def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
+    """Bundled default corpora: .jsonl.gz transparent ingestion, exact token weights, and auto MoE coverage sizing."""
+    import gzip
+    import json
+    from fitq import quantize as fq
+    from fitq.text import ingest as ti
+
+    class _StubTok:
+        eos_token_id = 2
+        vocab_size = 256
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False):
+            return "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs)
+
+        def encode(self, s, add_special_tokens=False):
+            return [3 + (ord(c) % 200) for c in s]
+
+    gz_p = tmp_path / "sample.jsonl.gz"
+    with gzip.open(gz_p, "wt", encoding="utf-8") as gz:
+        for cat in ("code", "tools", "math", "multilingual", "chat", "structured"):
+            for i in range(12):
+                if cat in ("tools", "chat"):
+                    rec = {
+                        "category": cat,
+                        "messages": [
+                            {"role": "user", "content": f"{cat} prompt {i} " + ("x" * 90)},
+                            {"role": "assistant", "content": f"{cat} reply {i} " + ("y" * 90)},
+                        ],
+                    }
+                else:
+                    rec = {"category": cat, "text": f"{cat} sample {i} " + ("z" * 200)}
+                gz.write(json.dumps(rec) + "\n")
+
+    out_d = tmp_path / "packed"
+    res = ti.ingest_calibration_text(
+        [str(gz_p)],
+        tmp_path,
+        out_d,
+        rows=20,
+        extra_coverage_rows=20,
+        seq_len=32,
+        domain_weights=dict(ti.DEFAULT_CALIB_DOMAIN_WEIGHTS),
+        tokenizer=_StubTok(),
+    )
+    man = res["manifest"]
+    assert man["base_rows"] == 20 and man["extra_coverage_rows"] == 20
+    assert man["categories"] == {"chat": 6, "code": 8, "math": 6, "multilingual": 6, "structured": 6, "tools": 8}
+
+    # Verify auto MoE coverage pool scaling formula on Qwen3.5-35B, Flash-Next, and DeepSeek-V4.1 configs
+    for name, cfg, want_min in [
+        ("q35", {"num_experts": 256, "num_experts_per_tok": 8, "hidden_size": 2048}, 256),
+        ("fn", {"text_config": {"num_experts": 512, "num_experts_per_tok": 10, "hidden_size": 4096}}, 800),
+        ("dsv41", {"n_routed_experts": 384, "num_experts_per_tok": 6, "hidden_size": 5120}, 1200),
+    ]:
+        md = tmp_path / name
+        md.mkdir()
+        (md / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        got = fq._auto_moe_coverage_rows(md, seq_len=2048, base_rows=128)
+        assert got >= want_min, f"{name}: expected >= {want_min}, got {got}"
+
+
+def test_gpu_bitstream_unpack_matches_cpu_bit_exact():
+    """GPU streams_to_states and split_streams_to_states must match CPU bit-for-bit."""
+    from fitq.format.header import (
+        check_and_pack_split_streams,
+        check_and_pack_streams,
+        code_choice,
+        split_streams_to_states,
+        streams_to_states,
+    )
+
+    N, K = 32, 32
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for cname in ("t3", "t4", "t5", "t6"):
+        cc = code_choice(cname, snapshot="1.0")
+        ns = 256 // cc.V
+        # Valid tail-biting rings (all-zero coarse + random fine nibbles for split)
+        st = torch.zeros((N // 16, K // 16, ns), dtype=torch.int64)
+        if cc.pm.is_split:
+            rng = torch.Generator().manual_seed(42)
+            mask = (1 << cc.pm.f_bits) - 1
+            fp = torch.zeros((N // 16, K // 16, ns), dtype=torch.int64)
+            for lane in range(4):
+                fp |= torch.randint(0, mask + 1, (N // 16, K // 16, ns), generator=rng, dtype=torch.int64) << (4 * lane)
+            st = st | (fp << 32)
+            raw = check_and_pack_split_streams(cname, st, cc, N, K)
+            cpu_out = split_streams_to_states(raw, cc, N, K, cname, device="cpu")
+            dev_out = split_streams_to_states(raw, cc, N, K, cname, device=dev)
+        else:
+            raw = check_and_pack_streams(cname, st, cc.L, cc.kS, cc.V, N, K)
+            cpu_out = streams_to_states(raw, cc.L, cc.kS, cc.V, N, K, device="cpu")
+            dev_out = streams_to_states(raw, cc.L, cc.kS, cc.V, N, K, device=dev)
+        assert torch.equal(cpu_out, st), f"{cname}: CPU unpack mismatch"
+        assert torch.equal(dev_out.cpu(), cpu_out), f"{cname}: {dev} unpack != CPU bit-exact!"
+
+
+def test_unpack_fine_words_torch_parity_and_bad_pad_refusal():
+    """GPU/torch fine-word unpacker must match NumPy bit-for-bit across f_bits=2,3,4 (incl. rem=4 tail) and refuse bad pad."""
+    import numpy as np
+    import pytest
+    from fitq.format.header import HxFormatError, _unpack_fine_words_torch, pack_fine_words, unpack_fine_words
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rng = np.random.default_rng(123)
+    for f_bits in (2, 3, 4):
+        lim = (1 << f_bits) - 1
+        for n_steps in (64, 12):
+            fp = np.zeros((5, n_steps), dtype=np.uint32)
+            for lane in range(4):
+                fp |= rng.integers(0, lim + 1, size=(5, n_steps), dtype=np.uint32) << np.uint32(4 * lane)
+            wf = pack_fine_words(fp, f_bits, "t")
+            ref = unpack_fine_words(wf, n_steps, f_bits, "t")
+            wf_t = torch.from_numpy(wf.view(np.int32)).to(dev).to(torch.int64) & 0xFFFFFFFF
+            got = _unpack_fine_words_torch(wf_t, n_steps, f_bits, "t").cpu().numpy()
+            assert np.array_equal(got, ref), f"f_bits={f_bits} n_steps={n_steps} mismatch"
+            assert np.array_equal(got, fp.astype(np.int64))
+
+    # Planted fault: non-zero pad bit in f_bits=3 rem=4 tail must raise HxFormatError
+    wf_bad = pack_fine_words(np.zeros((2, 12), dtype=np.uint32), 3, "t").copy()
+    wf_bad[0, -1] |= np.uint32(0x40000000)
+    wf_bad_t = torch.from_numpy(wf_bad.view(np.int32)).to(dev).to(torch.int64) & 0xFFFFFFFF
+    with pytest.raises(HxFormatError, match="non-zero fine pad"):
+        _unpack_fine_words_torch(wf_bad_t, 12, 3, "bad_pad")
+
+
+def test_eval_effective_batch_size_scaling(monkeypatch):
+    """_effective_batch_size respects explicit overrides and scales cleanly by free VRAM."""
+    import fitq.eval as fe
+
+    assert fe._effective_batch_size(6, 2048) == 6
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cpu")) == 4
+
+    monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 52 << 30)
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 16
+    monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 30 << 30)
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 8
+    monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 16 << 30)
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 4
+
+
+
+
+
+
+
+
+

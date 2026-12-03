@@ -1,0 +1,403 @@
+{
+ "format": "fitq-model/1",
+ "name": "glm5_next",
+ "describes": "GLM-5.3 Flash (glm5_next; text model glm5_next_text under text_config): 45 layers = 34 linear-attention (Kimi delta attention) + 11 sparse-attention (MLA with a DSA indexer), 4-stream manifold hyper-connections (Sinkhorn), NoPE; layers 0-2 dense MLP, 3-44 288 routed experts (top-8, sigmoid + correction bias, scale 2.5) + 1 shared expert, clamped SwiGLU (limit 10); 1 drafting layer at model.language_model.layers.45; vision tower model.visual (24 blocks).",
+ "match": {
+  "model_type": [
+   "glm5_next"
+  ]
+ },
+ "prefix": "model.language_model.",
+ "roles": [
+  {
+   "role": "mtp_experts",
+   "match": "^model\\.language_model\\.layers\\.45\\.mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "mtp",
+   "match": "^model\\.language_model\\.layers\\.45\\.(eh_proj|self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj|indexer\\.(wq_b|wk))|mlp\\.shared_experts\\.(gate|up|down)_proj)\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "mtp",
+   "match": "^model\\.language_model\\.layers\\.45\\.",
+   "kind": "exact"
+  },
+  {
+   "role": "attn",
+   "match": "{layer}self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "attn",
+   "match": "{layer}self_attn\\.o_proj\\.weight$",
+   "layer_types": [
+    "indexed_attention"
+   ],
+   "kind": "packed"
+  },
+  {
+   "role": "indexer",
+   "match": "{layer}self_attn\\.indexer\\.(wq_b|wk)\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "exact_misc",
+   "match": "{layer}self_attn\\.indexer\\.(weights_proj\\.weight|index_kpool_compress_ape|index_kpool_compress_gate)$",
+   "kind": "exact"
+  },
+  {
+   "role": "linear_attn",
+   "match": "{layer}self_attn\\.(q|k|v)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "linear_attn",
+   "match": "{layer}self_attn\\.o_proj\\.weight$",
+   "layer_types": [
+    "linear_attention"
+   ],
+   "kind": "packed"
+  },
+  {
+   "role": "linear_gate",
+   "match": "{layer}self_attn\\.(b_proj|f_a_proj|f_b_proj|g_a_proj|g_b_proj)\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "exact_misc",
+   "match": "{layer}self_attn\\.((q|k|v)_conv1d\\.weight|A_log|dt_bias)$",
+   "kind": "exact"
+  },
+  {
+   "role": "mlp",
+   "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "shared",
+   "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "experts",
+   "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "router",
+   "match": "{layer}mlp\\.gate\\.(weight|e_score_correction_bias)$",
+   "kind": "exact"
+  },
+  {
+   "role": "exact_misc",
+   "match": "{layer}hc_(attn|ffn)_(fn|base|scale)$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{layer}(input_layernorm|post_attention_layernorm|self_attn\\.(q_a_layernorm|kv_a_layernorm|o_norm)|self_attn\\.indexer\\.k_norm)\\.(weight|bias)$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{prefix}norm\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "embedding",
+   "match": "{prefix}embed_tokens\\.weight$",
+   "kind": "int8row"
+  },
+  {
+   "role": "head",
+   "match": "^lm_head\\.weight$",
+   "kind": "plain8"
+  },
+  {
+   "role": "vision",
+   "match": "^model\\.visual\\.",
+   "kind": "exact"
+  }
+ ],
+ "linear_roles": {
+  "self_attn.q_a_proj": "attn",
+  "self_attn.q_b_proj": "attn",
+  "self_attn.kv_a_proj_with_mqa": "attn",
+  "self_attn.kv_b_proj": "attn",
+  "self_attn.o_proj": "attn",
+  "self_attn.indexer.wq_b": "indexer",
+  "self_attn.indexer.wk": "indexer",
+  "self_attn.indexer.weights_proj": "linear_gate",
+  "self_attn.q_proj": "linear_attn",
+  "self_attn.k_proj": "linear_attn",
+  "self_attn.v_proj": "linear_attn",
+  "self_attn.b_proj": "linear_gate",
+  "self_attn.forget_gate.f_a_proj": "linear_gate",
+  "self_attn.forget_gate.f_b_proj": "linear_gate",
+  "self_attn.g_a_proj": "linear_gate",
+  "self_attn.g_b_proj": "linear_gate",
+  "mlp.gate_proj": "mlp",
+  "mlp.up_proj": "mlp",
+  "mlp.down_proj": "mlp",
+  "mlp.shared_experts.gate_proj": "shared",
+  "mlp.shared_experts.up_proj": "shared",
+  "mlp.shared_experts.down_proj": "shared",
+  "eh_proj": "mtp_fc"
+ },
+ "linear_roles_by_type": {
+  "linear_attention": {
+   "self_attn.o_proj": "linear_attn"
+  },
+  "indexed_attention": {
+   "self_attn.o_proj": "attn"
+  }
+ },
+ "rounding": {
+  "onesided": [],
+  "shared_expert_inputs": [
+   "mlp.shared_experts.gate_proj",
+   "mlp.shared_experts.up_proj"
+  ]
+ },
+ "engine_groups": [
+  [
+   "self_attn.q_a_proj",
+   "self_attn.kv_a_proj_with_mqa"
+  ],
+  [
+   "self_attn.q_proj",
+   "self_attn.k_proj",
+   "self_attn.v_proj"
+  ],
+  [
+   "mlp.gate_proj",
+   "mlp.up_proj"
+  ],
+  [
+   "mlp.shared_experts.gate_proj",
+   "mlp.shared_experts.up_proj"
+  ]
+ ],
+ "engine_groups_note": "Projections reading the same input vector share one width and one rotated 8-bit activation.",
+ "budget": {
+  "groups": {
+   "self_attn.q_a_proj": "mla_in",
+   "self_attn.kv_a_proj_with_mqa": "mla_in",
+   "self_attn.q_b_proj": "mla_q",
+   "self_attn.kv_b_proj": "mla_kv",
+   "self_attn.o_proj": "attn_out",
+   "self_attn.indexer.wq_b": "idx",
+   "self_attn.indexer.wk": "idx",
+   "self_attn.q_proj": "la_in",
+   "self_attn.k_proj": "la_in",
+   "self_attn.v_proj": "la_in",
+   "mlp.gate_proj": "mlp_in",
+   "mlp.up_proj": "mlp_in",
+   "mlp.down_proj": "mlp_out",
+   "mlp.shared_experts.gate_proj": "sh_in",
+   "mlp.shared_experts.up_proj": "sh_in",
+   "mlp.shared_experts.down_proj": "sh_out"
+  },
+  "group_patterns": []
+ },
+ "architecture": {
+  "code_path": "glm5n",
+  "code_path_note": "fitq.convert.families.glm5n.Glm5NextArch: 4-stream hyper-connections between layers, NoPE, recurrent masks, layers returning (hidden, top-k), fp32-kept parameters, the drafting layer's forward (tests/test_glm_arch.py)",
+  "transformers_module": "transformers.models.glm5_next.modeling_glm5_next",
+  "classes": {
+   "layer": "Glm5NextTextDecoderLayer",
+   "norm": "Glm5NextTextRMSNorm",
+   "rotary": null,
+   "inmemory_model": null
+  },
+  "text_config": "text_config",
+  "layer_types": {
+   "linear_attention": "create_recurrent_attention_mask",
+   "indexed_attention": "create_recurrent_attention_mask"
+  },
+  "default_layer_type": null,
+  "moe": true,
+  "experts": {
+   "module": "mlp.experts",
+   "router": "mlp.gate",
+   "layout": "per_expert_checkpoint"
+  },
+  "routers": {
+   "Glm5NextTextTopkRouter": "sigmoid_bias_group_topk_scaled"
+  },
+  "checkpoint_local": {
+   "self_attn.forget_gate.f_a_proj": "self_attn.f_a_proj",
+   "self_attn.forget_gate.f_b_proj": "self_attn.f_b_proj"
+  },
+  "checkpoint_renames": {
+   "self_attn.f_a_proj.": "self_attn.forget_gate.f_a_proj.",
+   "self_attn.f_b_proj.": "self_attn.forget_gate.f_b_proj.",
+   "self_attn.dt_bias": "self_attn.forget_gate.dt_bias",
+   "self_attn.A_log": "self_attn.forget_gate.A_log",
+   "hc_attn_fn": "attn_hc.fn",
+   "hc_attn_base": "attn_hc.base",
+   "hc_attn_scale": "attn_hc.scale",
+   "hc_ffn_fn": "ffn_hc.fn",
+   "hc_ffn_base": "ffn_hc.base",
+   "hc_ffn_scale": "ffn_hc.scale"
+  },
+  "checkpoint_concat": {
+   "self_attn.conv1d.weight": [
+    "self_attn.q_conv1d.weight",
+    "self_attn.k_conv1d.weight",
+    "self_attn.v_conv1d.weight"
+   ]
+  },
+  "embedding": "embed_tokens.weight",
+  "final_norm": "norm.weight",
+  "head": "lm_head.weight",
+  "drafting": {
+   "prefix": "model.language_model.layers.45.",
+   "marker": "model.language_model.layers.45.eh_proj.weight",
+   "layers_key": "num_nextn_predict_layers",
+   "layer_type": "indexed_attention",
+   "layers": [
+    1
+   ]
+  },
+  "no_grad_linears": [
+   "self_attn.indexer.wq_b",
+   "self_attn.indexer.wk",
+   "self_attn.indexer.weights_proj"
+  ],
+  "inmemory": false,
+  "layer_types_note": "transformers' config presents the sparse layers as 'indexed_attention' (config.json: 'deepseek_sparse_attention'; dry run on transformers 5.22.2: linear_attention 34, indexed_attention 11); memory.kv_bytes_per_token counts config.json's own name"
+ },
+ "config_keys": {
+  "layers": [
+   "num_hidden_layers"
+  ],
+  "hidden_size": [
+   "hidden_size"
+  ],
+  "num_experts": [
+   "n_routed_experts",
+   "num_local_experts"
+  ],
+  "experts_per_token": [
+   "num_experts_per_tok"
+  ],
+  "expert_width": [
+   "moe_intermediate_size"
+  ],
+  "drafting_layers": [
+   "num_nextn_predict_layers"
+  ]
+ },
+ "recipe": {
+  "rot_in_max": 1024
+ },
+ "recipe_note": "rot_in_max 1024 keeps input-rotation blocks compatible with multi-GPU tensor splits.",
+ "chat_template": {
+  "file": "chat_template.jinja",
+  "prefix": "[gMASK]<sop>",
+  "turn_start": null,
+  "turn_end": null,
+  "roles": {
+   "system": "<|system|>",
+   "user": "<|user|>",
+   "assistant": "<|assistant|>",
+   "tool": "<|observation|>"
+  },
+  "roles_note": "a turn is its role token followed by the text, no end marker: the next role token (or <|endoftext|>) ends it",
+  "think_start": "<think>",
+  "think_end": "</think>",
+  "tool_call": {
+   "syntax": "glm_xml_args",
+   "start": "<tool_call>",
+   "end": "</tool_call>",
+   "arg_key": [
+    "<arg_key>",
+    "</arg_key>"
+   ],
+   "arg_value": [
+    "<arg_value>",
+    "</arg_value>"
+   ],
+   "tools_start": "<tools>",
+   "tools_end": "</tools>",
+   "response": [
+    "<tool_response>",
+    "</tool_response>"
+   ]
+  },
+  "stop": [
+   "<|endoftext|>",
+   "<|user|>",
+   "<|observation|>"
+  ],
+  "thinking_switch": null,
+  "thinking_note": "no thinking switch: the generation prompt always opens <think>; an assistant turn without reasoning is rendered <think></think>; clear_thinking (default false) drops the thinking of turns before the last user turn",
+  "effort_switch": {
+   "name": "reasoning_effort",
+   "values": [
+    "low",
+    "high",
+    "max"
+   ],
+   "default": "max"
+  },
+  "effort_note": "the template renders '<|system|>Reasoning Effort: Low|High|Max' first; any value other than low / high gives Max"
+ },
+ "sampling": {
+  "thinking": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 0,
+   "presence_penalty": 0.0
+  },
+  "template_kwargs": {
+   "reasoning_effort": "max"
+  },
+  "source": "generation_config.json of zai-org/GLM-5.3-Flash-BF16 (temperature 1.0, top_p 0.95; no top_k); template reasoning_effort low | high | max (default max), clear_thinking (default false: reasoning kept); top_k 0 = off, presence 0 (card gives none)",
+  "think_max_new": 16384,
+  "think_max_len": 32768
+ },
+ "memory": {
+  "kv_bytes_per_token": "(count('deepseek_sparse_attention') + num_nextn_predict_layers) * ((kv_lora_rank + qk_rope_head_dim) * 2 + index_head_dim * 2 // index_kpool)",
+  "kv_bytes_per_token_check": {
+   "bytes": 13056,
+   "source": "MLA latent + pooled index key bytes per token."
+  },
+  "kv_note": "Per MLA/drafting layer: BF16 latent (kv_lora_rank + rope dims) plus pooled index key.",
+  "host_side": {
+   "contains": [],
+   "prefixes": [
+    "model.language_model.layers.45.",
+    "model.visual."
+   ]
+  },
+  "embedding_on_card": "int8row",
+  "cards": 4,
+  "card_gib": 64,
+  "card_after_load_gib": 62.6,
+  "reserve_gib": 2.0,
+  "load_overhead_gib": 1.79,
+  "scoring_cap_gib": 50.0,
+  "source": "Measured 64 GB GPU card memory accounting.",
+  "kv_replicated": true,
+  "state_gib_per_seq": 0.27
+ },
+ "gaps": [
+  {
+   "part": "FP8 checkpoints",
+   "kind": "note",
+   "needs": "Use a BF16 checkpoint (standard FP8 block-scaled weights require BF16 casting first).",
+   "source": "fitq.convert.ckpt"
+  },
+  {
+   "part": "MLA / KDA serving",
+   "kind": "note",
+   "needs": "Serving requires an engine backend implementing MLA + KDA layers.",
+   "source": "fitq.format.models"
+  }
+ ],
+ "verified": false
+}

@@ -1,0 +1,950 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Long-state (L <= 32) hash trellis codes with group-pruned beam Viterbi: the encoder of the FITQ 1.0 pm codes
+(unified V=4 low-bit SyAv codes t2 / t2p5 / t3 in value mode 5 on pmfast32 / pm_viterbi, and unified V=4 zero-dp4a
+split-trellis codes t3p5 / t4 / t5 / t6 in value mode 8 on pmsplit).
+
+Tail-biting (QTIP Alg. 4): pass 1 on the sequence rolled by n/2 (free start / end), o = the group at the rolled
+position n/2; pass 2 with start = end = o: constrained end (beam forced to reach o) or widened closure.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import math
+import sys
+import threading
+
+import torch
+
+from fitq.convert.runtime.build import load
+
+M32 = 0xFFFFFFFF
+END_RULES = ("constrained", "widened")
+KERNELS = ("auto", "generic")
+# fitq.convert.driver --trunc-rerun (recorded in the recipe): "off" (default) = a fast kernel's candidate buffer
+# truncated under ties stays a hard error (_check_status); "pm_viterbi" = those sequences are re-run on pm_viterbi (the
+# reference the fast kernels equal whenever neither truncates), counted in PMCode.stats['trunc_reruns'] and logged
+TRUNC_RERUN_MODES = ("off", "pm_viterbi")
+TRUNC_RERUN = "off"
+# process-wide counts over every PMCode (fitq.convert.driver reads the difference around each saved part: per-layer counts)
+COUNTS = {"seqs": 0, "trunc_reruns": 0, "spot_checked": 0, "spot_mismatch": 0}
+_STATE_LOCK = threading.Lock()
+_ENCODE_TLS = threading.local()
+_SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+
+
+def _get_split_streams(dev: torch.device) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
+    """Lazily create and cache one (st_a, st_b) CUDA stream pair per device."""
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    streams = _SPLIT_STREAMS.get(dev_idx)
+    if streams is None:
+        with _STATE_LOCK:
+            streams = _SPLIT_STREAMS.get(dev_idx)
+            if streams is None:
+                streams = (torch.cuda.Stream(dev), torch.cuda.Stream(dev))
+                _SPLIT_STREAMS[dev_idx] = streams
+    return streams
+
+
+class _DeferredStatusCtx:
+    """Thread-local batched status accumulator (Win #2): avoids per-wavefront/per-step CUDA host syncs by
+    OR-ing status/scale/non-finite fault flags on device and syncing periodically + unconditionally on exit.
+    Raises the exact same ``ValueError`` / ``HessianError`` / ``KernelStatusError`` on any fault (zero silent fallback)."""
+
+    def __init__(self, every: int = 32, *, allow_split_microbatch: bool = False, nonfinite_every: int = 128):
+        self.every = max(1, int(every))
+        self.nonfinite_every = max(1, int(nonfinite_every))
+        self.allow_split_microbatch = bool(allow_split_microbatch)
+        self._pending_enc: list[tuple[str, str, torch.Tensor, torch.Tensor]] = []
+        self._pending_scale: list[tuple[str, torch.Tensor]] = []
+        self._bad_gpu: torch.Tensor | None = None
+        self._nf_pending: list[tuple[torch.Tensor, str]] = []
+        self._nf_bad_gpu: torch.Tensor | None = None
+        self.flushes = 0
+
+    def record_enc(self, name: str, end: str, s1: torch.Tensor, s2: torch.Tensor) -> None:
+        b = (s1 | s2).any()
+        if self._bad_gpu is not None and self._bad_gpu.device != b.device:
+            self.flush()
+        self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
+        self._pending_enc.append((name, end, s1, s2))
+        if len(self._pending_enc) + len(self._pending_scale) >= self.every:
+            self.flush()
+
+    def record_scale(self, tensor_name: str, bad: torch.Tensor) -> None:
+        b = bad.any()
+        if self._bad_gpu is not None and self._bad_gpu.device != b.device:
+            self.flush()
+        self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
+        self._pending_scale.append((tensor_name, bad))
+        if len(self._pending_enc) + len(self._pending_scale) >= self.every:
+            self.flush()
+
+    def record_nonfinite(self, is_finite: torch.Tensor, err_msg: str, exc_cls=None) -> None:
+        b = (~is_finite) if is_finite.ndim == 0 else (~is_finite).any()
+        if self._nf_bad_gpu is not None and self._nf_bad_gpu.device != b.device:
+            self.flush()
+        self._nf_bad_gpu = b if self._nf_bad_gpu is None else (self._nf_bad_gpu | b)
+        self._nf_pending.append((b, err_msg, exc_cls))
+        if len(self._nf_pending) >= self.nonfinite_every:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._bad_gpu is None and self._nf_bad_gpu is None:
+            self._pending_enc.clear()
+            self._pending_scale.clear()
+            self._nf_pending.clear()
+            return
+        self.flushes += 1
+        any_bad = bool(self._bad_gpu) if self._bad_gpu is not None else False
+        any_nf = bool(self._nf_bad_gpu) if self._nf_bad_gpu is not None else False
+        penc = self._pending_enc
+        psc = self._pending_scale
+        pnf = self._nf_pending
+        self._pending_enc = []
+        self._pending_scale = []
+        self._nf_pending = []
+        self._bad_gpu = None
+        self._nf_bad_gpu = None
+        if not any_bad and not any_nf:
+            return
+        if any_bad:
+            for tname, bad in psc:
+                if bool(bad.any()):
+                    r = bad.flatten().nonzero().flatten()[:8].tolist()
+                    raise ValueError(
+                        f"{tname}: row scale not representable in fp16 (zero or overflow) for "
+                        f"{int(bad.sum())} row(s), first rows {r} of this call (all-zero or huge rows)"
+                    )
+        if any_nf:
+            from fitq.convert.rounding import HessianError
+
+            for b, msg, exc_cls in pnf:
+                if bool(b):
+                    raise (exc_cls or HessianError)(msg)
+        if any_bad:
+            for name, end, s1, s2 in penc:
+                _check_status(s1, f"{name} pass 1")
+                _check_status(s2, f"{name} pass 2 ({end})")
+
+
+def current_deferred_status() -> _DeferredStatusCtx | None:
+    return getattr(_ENCODE_TLS, "ctx", None)
+
+
+@contextlib.contextmanager
+def deferred_status(every: int = 32, *, allow_split_microbatch: bool = False, nonfinite_every: int = 128):
+    """Enable batched status-check flushing every ``every`` steps (+ unconditional flush on normal exit)."""
+    prev = getattr(_ENCODE_TLS, "ctx", None)
+    ctx = _DeferredStatusCtx(every=every, allow_split_microbatch=allow_split_microbatch, nonfinite_every=nonfinite_every)
+    _ENCODE_TLS.ctx = ctx
+    try:
+        yield ctx
+    except BaseException:
+        _ENCODE_TLS.ctx = prev
+        raise
+    else:
+        _ENCODE_TLS.ctx = prev
+        ctx.flush()
+# Optional fast-path flags for widened-end and SyAv kernels (reserved for kernel A/B testing).
+PRUNE_RAW = True
+PRUNE_SY = False
+# Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
+# re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
+SPOT_CALLS = 512
+SPOT_SEQS = 128
+SPOT_SEED = 20261114
+# fitq.convert.driver --spot-rule: "calls" (default) = the rule above; "seqhash" =
+# a sequence is checked when an order-free hash of its own targets is 0 mod SPOT_EVERY, so the checked set is the same
+# whatever the batching (lockstep one-sided rounding, rounding calls per tap chunk), the split over cards or the call
+# sizes; recorded in the recipe (deviations) when not "calls". SPOT_LOG: optional file, one line per checked sequence
+# (its hash), for the proof that two builds check the same sequences.
+SPOT_RULES = ("calls", "seqhash")
+SPOT_RULE = "calls"
+SPOT_EVERY = 140
+SPOT_LOG = None
+_HASH_W: dict = {}
+
+
+def seq_hash(X: torch.Tensor) -> torch.Tensor:
+    """int64 [B]: hash of each sequence's target bits (fp32 words x fixed odd weights, summed: order-free integer
+    arithmetic, the same value on any device and in any batch), then mixed."""
+    B = X.shape[0]
+    w32 = X.reshape(B, -1).float().contiguous().view(torch.int32).to(torch.int64)
+    m = w32.shape[1]
+    key = (m, str(X.device))
+    if key not in _HASH_W:
+        g = torch.Generator().manual_seed(SPOT_SEED)
+        _HASH_W[key] = (torch.randint(0, 2 ** 62, (m,), generator=g, dtype=torch.int64) * 2 + 1).to(X.device)
+    h = (w32 * _HASH_W[key]).sum(1)
+    h = h ^ (h >> 29)
+    h = h * 0x5851F42D4C957F2D
+    h = h ^ (h >> 32)
+    return h & 0x7FFFFFFFFFFFFFFF
+
+
+class KernelStatusError(RuntimeError):
+    pass
+
+
+def _check_status(status: torch.Tensor, what: str):
+    bad = status != 0
+    if not bool(bad.any()):
+        return
+    s = status[bad]
+    first = int(bad.nonzero()[0, 0])
+    nonfin = s == -999999
+    if bool(nonfin.any()):
+        raise KernelStatusError(
+            f"{what}: non-finite targets (NaN / inf) in {int(nonfin.sum())} sequence(s) (first sequence {first})"
+        )
+    trunc = s <= -100000
+    if bool(trunc.any()):
+        raise KernelStatusError(f"{what}: {int(trunc.sum())} sequence(s) had their candidate buffer truncated under "
+                                f"ties (first sequence {first}, step {int(-100000 - s[trunc][0])}): the beam would "
+                                f"continue with an arbitrary subset (kernel-review 7)")
+    raise KernelStatusError(f"{what}: {int(bad.sum())} sequence(s) lost every candidate (first sequence {first}, "
+                            f"status {int(s[0])}): NaN / inf targets or an unreachable end constraint")
+
+
+class PMCode:
+    V = 4
+
+    def __init__(self, L, kS, C0, C1, XR, em, x17, centre, unit, keep, name="pm", esh=0, xre=0, oadd=0, oam=M32, V=4,
+                 end="constrained", kernel="auto"):
+        self.L, self.kS, self.C0, self.C1, self.XR, self.em, self.x17 = int(L), int(kS), C0, C1, int(XR), em, int(x17)
+        self.esh, self.xre, self.oadd, self.oam = int(esh), int(xre), int(oadd), int(oam)   # odd addend ((s>>oadd)&oam)*C0
+        self.fields = None   # field-sum kinds (Climb4 K4) archived
+        self.fv = torch.tensor([], dtype=torch.int64)
+        self.is_split = False
+        self.split = None
+        self.kS_c = self.kS
+        self.f_bits = 0
+        self.is_q2 = 0
+        self.sc = 1
+        self.delta = 0
+        self.centre, self.unit, self.keep, self.name = float(centre), float(unit), int(keep), name
+        if end not in END_RULES:
+            raise ValueError(f"end rule {end!r}: one of {END_RULES}")
+        if kernel not in KERNELS:
+            raise ValueError(f"kernel {kernel!r}: one of {KERNELS}")
+        self.end, self.kernel = end, kernel
+        # V < 4 (mode 4: V = 2): the kernels work on 4-value steps; the unused bytes decode to the pad byte and the
+        # targets are padded with that byte's own value (same fp32 ops as the kernel: zero error)
+        self.V = int(V)
+        self.pad = int(math.floor(self.centre))
+        self.xpad = float((torch.tensor(float(self.pad)) - torch.tensor(self.centre)) * torch.tensor(self.unit))
+        if (self.x17 & 0xFF) in (4, 7):
+            self.x17 = (self.x17 & ~0xFF00) | (self.pad << 8)
+        assert self.V == 4 or (self.x17 & 0xFF) in (4, 7), "V < 4 only for the nibble-sum modes 4 / 7"
+        self.k = self.kS / self.V
+        self.LG = self.L - self.kS
+        self.maskL = (1 << self.L) - 1
+        self.maskG = (1 << self.LG) - 1
+        # free start needs the first (even) step's value to depend on the group u only
+        self.free_ok = self.esh == 0 and self.em <= self.maskG
+        self.stats = dict(calls=0, seqs=0, prune_reruns=0, trunc_reruns=0, spot_checked=0, spot_mismatch=0)
+        self._ref = None   # this code on the reference kernels (spot-check), made on first use
+
+    @property
+    def mode(self) -> int:
+        return self.x17 & 0xFF
+
+    @property
+    def phases(self) -> int:
+        """Step phase period of the value function: 4 for modes 5 / 8 (split-trellis), else 2."""
+
+        return 4 if self.mode in (5, 8) else 2
+
+    @classmethod
+    def from_spec(cls, spec, rate, keep, unit, centre, end="constrained", kernel="auto"):
+        """Load a FITQ 1.0 code from spec.SPLIT[rate] (mode 8: t3p5 / t4 / t5 / t6) or spec.ES5[rate]
+        (mode 5: t2 / t2p5 / t3). `keep`, `unit` and `centre` come from fitq.format.codes."""
+        name = getattr(spec, "NAME", "pm")
+        rate = float(rate)
+        if hasattr(spec, "SPLIT") and rate in spec.SPLIT:   # FITQ 1.0 Option-2 unified V=4 split-trellis (mode 8, pmsplit.cu)
+            h = spec.SPLIT[rate]
+            L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
+            is_q2, sc, delta = int(h["is_q2"]), int(h["sc"]), int(h["delta"])
+            K0 = [int(x) & M32 for x in h["K0"]]
+            K1 = [int(x) & M32 for x in h["K1"]]
+            if V != 4 or kS != kS_c + 4 * f_bits or f_bits not in (2, 3, 4) or L not in (24, 32) or kS_c not in (6, 8):
+                raise ValueError(f"{name}: invalid SPLIT geometry {h!r}")
+            if len(K0) != 4 or len(K1) != 4 or is_q2 not in (0, 1):
+                raise ValueError(f"{name}: invalid SPLIT constants/kind {h!r}")
+            code = cls(L, kS, K0[0], K1[0], 0, 0, 8, centre, unit, keep, name=f"{name}_k{rate:g}", V=V, end=end,
+                       kernel=kernel)
+            code.is_split = True
+            code.kS_c, code.f_bits, code.is_q2, code.sc, code.delta = kS_c, f_bits, is_q2, sc, delta
+            code.LG = L - kS_c
+            code.maskG = (1 << code.LG) - 1
+            code.free_ok = False
+            code.split = dict(L=L, kS_c=kS_c, f_bits=f_bits, is_q2=is_q2, sc=sc, delta=delta, K0=K0, K1=K1)
+            code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
+            return code
+        if hasattr(spec, "NIB4") and rate in spec.NIB4:
+            h = spec.NIB4[rate]
+            ysel, nbm = int(h["YSEL"]), int(h["NBM"])
+            if not (0 <= ysel < (1 << 16) and all(((ysel >> (4 * k)) & 0xF) <= 4 for k in range(4))):
+                raise ValueError(f"{name}: PRMT selector {ysel:#x}: every nibble must be <= 4 (byte 0-3 or zero) and "
+                                 f"the selector < 2^16 (kernel-review 9)")
+            if not 0 < nbm < 16:
+                raise ValueError(f"{name}: nibble byte mask {nbm:#x} must be in 1..15 (kernel-review 9)")
+            x17 = 4 | (ysel << 16) | (nbm << 32)
+            return cls(h["L"], h["kS"], h["C"][0], h["C"][1], 0, 0, x17, centre, unit, keep,
+                       name=f"{name}_k{rate:g}", V=2, end=end, kernel=kernel)
+        if hasattr(spec, "PDF") and rate in spec.PDF:   # value mode 7 (Code56 'pdf', SPEC 6.5b), V = 2
+            h = spec.PDF[rate]
+            prm = int(h["PRM"])
+            if not (0 <= prm < (1 << 13) and (prm & 3) != 3):
+                raise ValueError(f"{name}: pdf parameters {prm:#x}: 13 bits, pre-mix kind 0..2 (pm_viterbi pdf_word)")
+            return cls(h["L"], h["kS"], h["C"][0], h["C"][1], 0, 0, 7 | (prm << 16), centre, unit, keep,
+                       name=f"{name}_k{rate:g}", V=2, end=end, kernel=kernel)
+        if hasattr(spec, "ES5") and rate in spec.ES5:
+            h = spec.ES5[rate]
+            K = [int(k) for k in h["K"]]
+            code = cls(h["L"], h["kS"], K[0], K[1], 0, 0, 5, centre, unit, keep, name=f"{name}_k{rate:g}", end=end,
+                       kernel=kernel)
+            # ADD = "r1" (SyAv codes): the word's addend is r1 instead of r2
+            # (kernels: fv[5] bit 8; pmfast32 runs it as its own instantiation, kernel MODE 6)
+            a1 = h.get("ADD", "r2")
+            if a1 not in ("r1", "r2"):
+                raise ValueError(f"{name}: ES5 ADD {a1!r}: 'r1' or 'r2'")
+            if not 0 <= int(h["R"]) <= 31:
+                raise ValueError(f"{name}: ES5 rotation R {h['R']} not in 0..31")
+            code.es5 = dict(K=K, C2=int(h["C2"]), M1=int(h["M1"]), M2=int(h["M2"]), R=int(h["R"]), A1=a1 == "r1")
+            code.fv = torch.tensor([K[2], K[3], int(h["C2"]), int(h["M1"]), int(h["M2"]),
+                                    int(h["R"]) | (256 if a1 == "r1" else 0)], dtype=torch.int64)
+            return code
+        if hasattr(spec, "_FAM") and rate in spec._FAM:   # CodeUnify family
+            kS = spec._cfg(rate)["kS"]
+            h = spec._FAM[rate]
+            w0, w1 = h["W"]
+            sh = h["sh"][0]
+            # W = (w, w), w < 32, no addend: both parities see the low w bits = an L = w code
+            Lw = w0 if (w0 == w1 and w0 < 32 and not h.get("ADD")) else 32
+            assert (w1 == 32 or Lw == w1) and h["sh"][1] == sh, f"_FAM widths / shapes {h['W']} {h['sh']}"
+            xr = 0
+            if sh == "x":
+                mode = 1
+            elif sh == "u":
+                mode = 0
+            elif sh[0] == "r":                   # x17(p ^ rotl(p, k)) on both parities
+                mode, xr = 1, int(sh[1:])
+            elif sh[0] in "an":                  # nibble sum (p & 0x0F0F0F0F) + (rotl(p, k) & 0x0F0F0F0F)
+                mode = 2 | (int(sh[1:]) << 8)
+            else:
+                raise ValueError(f"_FAM shape {sh} not supported")
+            return cls(Lw, kS, h["C"][0], h["C"][1], xr, (1 << w0) - 1, mode, centre, unit, keep,
+                       name=f"{name}_k{rate:g}", xre=1, oadd=kS if h.get("ADD") else 0, oam=(1 << w0) - 1, end=end,
+                       kernel=kernel)
+        raise ValueError(f"{name}: no _FAM / NIB4 / PDF / ES5 entry for rate {rate} (other spec shapes are archived)")
+
+    def _args(self):
+        return (self.C0, self.C1, self.em, self.esh, self.oadd | ((self.oam & M32) << 8), self.XR, self.xre, self.x17,
+                self.fv)
+
+    def _x4(self, X):
+        """targets [B, n, V] -> fp32 [B, n, 4] for the kernels (V < 4: padded with the pad byte's value)"""
+        X = X.float()
+        if X.shape[-1] == 4:
+            return X.contiguous()
+        assert X.shape[-1] == self.V
+        return torch.cat([X, X.new_full(X.shape[:-1] + (4 - self.V,), self.xpad)], -1).contiguous()
+
+    def fast32_ok(self) -> bool:
+        """pmfast32.cu covers: hash codes whose state product splits into group + symbol shares, and modes 4 / 5;
+        kS >= 8, mode 4 also kS 7"""
+        R1 = (1 << self.kS) - 1
+        m3 = self.mode in (4, 5)   # value modes that see the whole state (the kernel sets em itself)
+        return (self.esh == 0 and ((self.em & R1) == R1 or m3) and self.oadd in (0, self.kS)
+                and (self.kS >= 8 or (self.mode == 4 and self.kS == 7))
+                and 2 * self.kS <= self.L <= 32 and self.L - self.kS <= 24 and float(256 * self.centre).is_integer())
+
+    def tab4_ok(self) -> bool:
+        """pmfast32's L3 table rule: mode 4, no sign-replicating selector nibble,
+        every state bit above the successor group's bits ([kS + LB, L)) reaches only byte 3 of PRMT(s') C for both
+        constants, and the nibble bytes are all four or bytes 1-3 with both constants' low byte zero"""
+        if self.mode != 4:
+            return False
+        ys, nbm = (self.x17 >> 16) & 0xFFFF, (self.x17 >> 32) & 0xF
+        if ys & 0x8888 or not (nbm == 0xF or (nbm == 0xE and self.C0 & 0xFF == 0 and self.C1 & 0xFF == 0)):
+            return False
+
+        def prmt(x):
+            return sum(((x >> (8 * s)) & 255 if s < 4 else 0) << (8 * k)
+                       for k, s in enumerate((ys >> (4 * k)) & 7 for k in range(4)))
+        LB = self.LG - self.kS
+        return all((prmt(1 << j) * C) & 0xFFFFFF == 0 for j in range(self.kS + LB, self.L) for C in (self.C0, self.C1))
+
+    def fast32_max(self) -> int:
+        """the largest keep pmfast32 runs: 4096 for mode 4 with the L3 table and a compact layout (u16
+        groups, LG <= 16, LB <= 8; or u32 groups and 17-bit u, LG 17, LB <= 10), else 2048 on >=115 KiB
+        opt-in SMEM GPUs (sm_80/sm_90) or 1024 on 99 KiB consumer GPUs (sm_86/sm_89/sm_120: K=2048 plain layout needs
+        ~104-112 KiB, so K=2048 routes cleanly and bit-identically to pm_viterbi)."""
+        LB = self.LG - self.kS
+        cw = (self.LG <= 16 and LB <= 8) or (self.LG == 17 and LB <= 10)
+        if self.tab4_ok() and cw:
+            return 4096
+        if torch.cuda.is_available():
+            try:
+                optin = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
+                if optin < 115000:
+                    return 1024
+            except Exception:
+                pass
+        return 2048
+
+    def prune_ok(self, K) -> bool:
+        """Retired pre-1.0 pruned-beam path (unused by FITQ t2..t6)."""
+        return False
+
+    def pass_kernel(self, K=None) -> str:
+        """Kernel of a constrained / pass-1 beam pass at keep K."""
+        K = K or self.keep
+        if self.is_split:
+            return "pmsplit_ref" if self.kernel == "generic" else "pmsplit"
+        if self.kernel == "generic" or not (self.fast32_ok() and K <= self.fast32_max()):
+            return "pm_viterbi"
+        return "pmfast32"
+
+    def close_ok(self, K=None) -> bool:
+        """The card closure (pm_viterbi.cu close_widen) covers this shape: J = ceil(LG / kS) = 2, step n-3 free,
+        step n-2 fixing c1 = min(kS, LG - kS) > 0 symbol bits, step n-2's top-k keeping every reachable group."""
+        K = K or self.keep
+        LB = self.LG - self.kS
+        if not (1 <= LB <= 12 and -(-self.LG // self.kS) == 2 and self.LG - 2 * self.kS <= 0):
+            return False
+        c1 = min(self.kS, LB)
+        return min(K << self.kS, 1 << self.LG) >= 1 << (LB + self.kS - c1)
+
+    def widen_kernel(self, K=None) -> str:
+        """Kernels of the widened pass 2: 'auto' = pmfast32 encode_raw + card closure; 'generic' = pm_viterbi + torch."""
+        K = K or self.keep
+        if self.kernel == "generic" or not self.close_ok(K):
+            return "pm_viterbi + torch widened closure"
+        part = "pmfast32 (raw)" if self.fast32_ok() and K <= self.fast32_max() else "pm_viterbi"
+        return f"{part} + card widened closure"
+
+    def kernel_plan(self) -> dict:
+        p1 = self.pass_kernel()
+        return {"pass1": p1, "pass2": p1 if self.end == "constrained" else self.widen_kernel()}
+
+    def forward(self, X, start=None, end=None, par0=0, keep=None):
+        """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
+        X = self._x4(X)
+        B, n, _ = X.shape
+        K = keep or self.keep
+        e = torch.empty(0, dtype=torch.int32, device=X.device)
+        cs = e if start is None else (start if (start.dtype == torch.int32 and start.is_contiguous()) else start.to(torch.int32).contiguous())
+        ce = e if end is None else (end if (end.dtype == torch.int32 and end.is_contiguous()) else end.to(torch.int32).contiguous())
+        if start is None:
+            # free start = states s = u (top kS bits zero) for every group u, the value of that very state: valid for
+            # any value function. free_ok marks the codes that use it by default
+            assert par0 % 2 == 0, "free start needs an even first step"
+        kern = self.pass_kernel(K)
+        if kern in ("pmsplit", "pmsplit_ref"):
+            ext = load("hx_pmsplit")
+            fn = ext.encode_pass_ref if kern == "pmsplit_ref" else ext.encode_pass
+            return fn(X, cs, ce, self.L, self.kS_c, self.f_bits, self.is_q2, self.sc, self.delta, K, par0,
+                      self.fv, self.centre, self.unit)
+        if kern == "pmfast32":
+            st, status = load("hx_pmfast32").encode_pass(X, cs, ce, self.L, self.kS, K, par0, self.C0, self.C1,
+                                                         self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
+                                                         self.XR, self.xre, self.x17, self.centre, self.unit, self.fv)
+            return self._trunc_rerun(X, cs, ce, K, par0, st, status)
+        return self._forward_generic(X, cs, ce, K, par0)
+
+    def _trunc_rows(self, status, what: str):
+        """Indices of a fast kernel's sequences with a truncated candidate buffer (status <= -100000: pathological ties
+        at the threshold after its 24 candidate passes) to re-run on pm_viterbi, or None (none, or --trunc-rerun off:
+        the status stays and _check_status raises)."""
+        bad = status <= -100000
+        if TRUNC_RERUN != "pm_viterbi" or not bool(bad.any()):
+            return None
+        i = bad.nonzero().flatten()
+        n_r = int(i.numel())
+        with _STATE_LOCK:
+            self.stats["trunc_reruns"] += n_r
+            COUNTS["trunc_reruns"] += n_r
+            tot_r = self.stats["trunc_reruns"]
+        print(f"pmvit: {self.name} {what}: {n_r} sequence(s) truncated under ties, re-run on pm_viterbi "
+              f"(--trunc-rerun pm_viterbi; {tot_r} in this process)", file=sys.stderr, flush=True)
+        return i
+
+    def _trunc_rerun(self, X, cs, ce, K, par0, st, status):
+        """A fast kernel's truncated sequences (_trunc_rows) re-run through pm_viterbi, the reference those kernels
+        equal bit for bit whenever neither truncates (its own pass schedule). A truncation there too
+        stays a hard error (_check_status)."""
+        i = self._trunc_rows(status, "beam pass")
+        if i is not None:
+            st[i], status[i] = self._forward_generic(X[i].contiguous(), cs[i].contiguous() if cs.numel() else cs,
+                                                     ce[i].contiguous() if ce.numel() else ce, K, par0)
+        return st, status
+
+    def _forward_generic(self, X, cs, ce, K, par0):
+        """pm_viterbi's pass + backtrack -> (states [B, n] int64, status [B] int32)"""
+        gl, gp, status, _ = load("hx_pmvit").forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
+                                                     *self._args(), self.centre, self.unit, 4.0)
+        return self._backtrack(gl, gp, cs, X.shape[1]), status
+
+    def _backtrack(self, gl, gp, cs, n):
+        """states [B, n] int64 of the best path from a pass's kept groups gl and parents gp (pm_viterbi's layout)"""
+        B = gl.shape[0]
+        j = torch.zeros(B, dtype=torch.long, device=gl.device)
+        ar = torch.arange(B, device=gl.device)
+        us = torch.empty(B, n, dtype=torch.long, device=gl.device)
+        for t in range(n - 1, -1, -1):
+            us[:, t] = gl[ar, t, j].long() & M32
+            j = gp[ar, t, j].long() & 0xFFFF
+        # free start: s_0 = u_0 (top bits zero), i.e. predecessor group u_0 >> kS; constrained: the start group
+        g0 = (cs.long() & self.maskG) if cs.numel() else (us[:, 0] >> self.kS)
+        prev = torch.cat([g0[:, None], us[:, :-1]], 1)
+        return ((prev << self.kS) | (us & ((1 << self.kS) - 1))) & self.maskL
+
+    def forward_widen(self, X, g, par0=0, keep=None):
+        """pass 2 with CodeUnify's widened closure (codeunify/pq_fam.py): start group g, path ends in group g; at step
+        n-1-j only symbols whose low c_j = min(kS, LG - j kS) bits equal bits [j kS, j kS + c_j) of g, and before such a
+        step keep keep << c_j groups (equal expansions). The kernel runs steps 0 .. T-1 (T = n-1-J, J = ceil(LG / kS)),
+        returning its kept groups and path costs; the J + 1 closure steps follow torch's rule (_forward_widen_torch,
+        the reference) or, where close_ok, the same rule on the GPU (close_widen; bit-identical states).
+        Returns (states [B, n] int64, status)."""
+        K = keep or self.keep
+        plan = self.widen_kernel(K)
+        if plan.endswith("torch widened closure"):
+            return self._forward_widen_torch(X, g, par0, keep)
+        X = self._x4(X)
+        n = X.shape[1]
+        J = -(-self.LG // self.kS)
+        T = n - 1 - J
+        assert T >= 1, "sequence too short for the closure"
+        Xf = X.float().contiguous()
+        g32 = g.to(torch.int32).contiguous()
+        e0 = torch.empty(0, dtype=torch.int32, device=X.device)
+        if plan.startswith("pmfast32"):
+            gl, gp, status, gc = load("hx_pmfast32").encode_raw(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K,
+                                                                par0, self.C0, self.C1, self.em, self.esh,
+                                                                self.oadd | ((self.oam & M32) << 8), self.XR,
+                                                                self.xre, self.x17, self.centre, self.unit, self.fv)
+            i = self._trunc_rows(status, "widened closure")   # as _trunc_rerun (same raw outputs)
+            if i is not None:
+                gl[i], gp[i], status[i], gc[i] = load("hx_pmvit").forward(
+                    Xf[i, :T].contiguous(), g32[i].contiguous(), e0, self.L, self.kS, K, par0, *self._args(),
+                    self.centre, self.unit, 4.0)
+        else:
+            gl, gp, status, gc = load("hx_pmvit").forward(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K, par0,
+                                                          *self._args(), self.centre, self.unit, 4.0)
+        _check_status(status, f"{self.name} widened closure, kernel part")
+        st, s2 = load("hx_pmvit").close_widen(Xf, g32, gl, gp, gc, self.L, self.kS, K, par0, *self._args(),
+                                              self.centre, self.unit)
+        if bool((s2 != 0).any()):
+            raise KernelStatusError(f"{self.name} widened closure: no finite path ends in the start group")
+        return st, s2
+
+    def _forward_widen_torch(self, X, g, par0=0, keep=None):
+        """the reference widened pass 2: pm_viterbi for steps 0 .. T-1, the J + 1 closure steps dense over the 2^LG
+        groups in torch."""
+        X = self._x4(X)
+        B, n, _ = X.shape
+        K = keep or self.keep
+        kS, LG, dev = self.kS, self.LG, X.device
+        J = -(-LG // kS)
+        T = n - 1 - J
+        assert T >= 1, "sequence too short for the closure"
+        Xf = X.float().contiguous()
+        e0 = torch.empty(0, dtype=torch.int32, device=dev)
+        ext = load("hx_pmvit")
+        gl, gp, status, gc = ext.forward(Xf[:, :T].contiguous(), g.to(torch.int32).contiguous(), e0, self.L, kS, K,
+                                         par0, *self._args(), self.centre, self.unit, 4.0)
+        _check_status(status, f"{self.name} widened closure, kernel part")
+        tail = torch.empty(B, J + 1, dtype=torch.long, device=dev)   # states at steps T .. n-1
+        kT = torch.empty(B, dtype=torch.long, device=dev)            # kernel kept index (step T-1) the path leaves
+        R, NG = 1 << kS, 1 << LG
+        bc = max(1, min(B, (1 << 24) // max(K << kS, NG)))
+        for b0 in range(0, B, bc):
+            sl = slice(b0, min(B, b0 + bc))
+            nb = sl.stop - b0
+            kM = gc[sl]
+            kg = torch.where(torch.isfinite(kM), gl[sl, T - 1].long() & M32, torch.zeros_like(kM, dtype=torch.long))
+            ge = g[sl].long() & self.maskG
+            hist = []
+            for t in range(T, n):
+                j = n - 1 - t
+                c = min(kS, LG - j * kS)
+                if c > 0:
+                    hi = torch.arange(1 << (kS - c), device=dev)
+                    sym = (hi[None] << c) | ((ge >> (j * kS)) & ((1 << c) - 1))[:, None]       # [nb, ns]
+                else:
+                    sym = torch.arange(R, device=dev)[None].expand(nb, R)
+                ns = sym.shape[1]
+                s = (((kg[:, :, None] << kS) | sym[:, None, :]) & self.maskL).reshape(nb, -1)   # [nb, kc * ns]
+                q = ext.decode(s.reshape(-1, 1).contiguous(), (t + par0) & 3, *self._args())
+                v = (q.float() - self.centre) * self.unit
+                err = ((Xf[sl, t][:, None, :] - v.view(nb, -1, 4)) ** 2).sum(-1)
+                cost = (kM[:, :, None] + err.view(nb, -1, ns)).view(nb, -1)
+                h = s & self.maskG
+                D = torch.full((nb, NG), math.inf, device=dev)
+                D.scatter_reduce_(1, h, cost, "amin")
+                m = cost.shape[1]
+                fl = torch.arange(m, device=dev).expand(nb, m)
+                P = torch.full((nb, NG), m - 1, dtype=torch.long, device=dev)
+                P.scatter_reduce_(1, h, torch.where(cost == D.gather(1, h), fl, m - 1), "amin")   # ties: first
+                if j == 0:
+                    best = P.gather(1, ge[:, None])
+                    if not bool(torch.isfinite(D.gather(1, ge[:, None])).all()):
+                        raise KernelStatusError(f"{self.name} widened closure: no finite path ends in the start group")
+                    tail[sl, J] = s.gather(1, best)[:, 0]
+                    k = best[:, 0] // ns
+                    break
+                cn = max(0, min(kS, LG - (j - 1) * kS))      # constrained bits of the next step: widen by 2^cn
+                Mv, idx = torch.topk(D, min(K << cn, NG), dim=1, largest=False, sorted=True)
+                pf = P.gather(1, idx)
+                hist.append((s.gather(1, pf), pf // ns))
+                kg, kM = idx, Mv
+            for i in range(J - 1, -1, -1):
+                sts, par = hist[i]
+                tail[sl, i] = sts.gather(1, k[:, None])[:, 0]
+                k = par.gather(1, k[:, None])[:, 0]
+            kT[sl] = k
+        ar = torch.arange(B, device=dev)
+        us = torch.empty(B, T, dtype=torch.long, device=dev)
+        j = kT
+        for t in range(T - 1, -1, -1):
+            us[:, t] = gl[ar, t, j].long() & M32
+            j = gp[ar, t, j].long() & 0xFFFF
+        prev = torch.cat([(g.long() & self.maskG)[:, None], us[:, :-1]], 1)
+        st = torch.cat([((prev << kS) | (us & (R - 1))) & self.maskL, tail], 1)
+        return st, status
+
+    def encode(self, X, tailbite=True, keep=None, info=None):
+        """tail-biting encode: pass 1 on the sequence rolled by n/2 (free start when the first (even) value depends
+        on the group only, else from group 0), overlap = the group at the rolled position n/2; pass 2 with start =
+        end = overlap under self.end ('constrained' beam end or 'widened' closure).
+
+        Standing spot-check of the fast kernels: every SPOT_CALLS-th call, a seeded sample
+        of up to SPOT_SEQS sequences is re-encoded on the reference kernels (kernel 'generic': pm_viterbi + the torch
+        widened closure) and compared state for state; a mismatch re-encodes the whole call on the reference, is
+        logged on stderr and counted (stats / COUNTS spot_checked, spot_mismatch: per layer in the file meta)."""
+        if not tailbite:
+            raise ValueError("the file format stores tail-biting streams only")
+        st = self._encode(X, keep, info)
+        with _STATE_LOCK:
+            c = self.stats["calls"]
+        i = None
+        if self.kernel != "generic" and self.kernel_plan() != self._reference().kernel_plan():
+            if SPOT_RULE == "seqhash":
+                if SPOT_EVERY:
+                    h = seq_hash(X)
+                    i = (h % SPOT_EVERY == 0).nonzero().flatten()
+                    if SPOT_LOG and i.numel():
+                        with _STATE_LOCK:
+                            with open(SPOT_LOG, "a") as f:
+                                f.write("".join(f"{v}\n" for v in h[i].tolist()))
+                    if not i.numel():
+                        i = None
+            elif SPOT_CALLS and (c + SPOT_SEED) % SPOT_CALLS == 0:
+                gen = torch.Generator().manual_seed(SPOT_SEED + c)
+                i = torch.randperm(X.shape[0], generator=gen)[:SPOT_SEQS].to(X.device)
+        if i is not None:
+            B = X.shape[0]
+            ref = self._reference()._encode(X[i], keep, None)
+            with _STATE_LOCK:
+                self.stats["spot_checked"] += int(i.numel())
+                COUNTS["spot_checked"] += int(i.numel())
+            if not torch.equal(ref, st[i]):
+                with _STATE_LOCK:
+                    self.stats["spot_mismatch"] += 1
+                    COUNTS["spot_mismatch"] += 1
+                    call_n = self.stats["calls"]
+                print(f"{self.name}: SPOT-CHECK MISMATCH in call {call_n} ({B} sequences): the whole call "
+                      f"re-encoded on the reference kernels", file=sys.stderr, flush=True)
+                st = self._reference()._encode(X, keep, info)
+        with _STATE_LOCK:
+            self.stats["calls"] += 1
+            self.stats["seqs"] += X.shape[0]
+            COUNTS["seqs"] += X.shape[0]
+        return st
+
+    def _reference(self):
+        """this code on the reference kernels (kernel 'generic'), made once (thread-safe)"""
+        ref = self._ref
+        if ref is None:
+            with _STATE_LOCK:
+                ref = self._ref
+                if ref is None:
+                    ref = copy.copy(self)
+                    ref.kernel = "generic"
+                    ref.stats = dict(self.stats)
+                    ref._ref = ref
+                    self._ref = ref
+        return ref
+
+    def _encode(self, X, keep, info):
+        ctx = current_deferred_status()
+        if not self.is_split:
+            fin_x = torch.isfinite(X).all()
+            if ctx is not None:
+                ctx.record_nonfinite(
+                    fin_x,
+                    f"{self.name}: non-finite targets (NaN / inf) in this call",
+                    exc_cls=KernelStatusError,
+                )
+            elif not bool(fin_x):
+                raise KernelStatusError(f"{self.name}: non-finite targets (NaN / inf) in this call")
+        n = X.shape[1]
+        h = n // 2
+        if h % self.phases:
+            raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
+        ks_step = self.kS_c if self.is_split else self.kS
+        # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
+        # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!
+        if (
+            self.is_split
+            and X.is_cuda
+            and X.shape[0] >= 256
+            and info is None
+            and ctx is not None
+            and ctx.allow_split_microbatch
+        ):
+            dev = X.device
+            mid = X.shape[0] // 2
+            X0, X1 = X[:mid], X[mid:]
+            cur = torch.cuda.current_stream(dev)
+            st_a, st_b = _get_split_streams(dev)
+            st_a.wait_stream(cur)
+            st_b.wait_stream(cur)
+            X0.record_stream(st_a)
+            X1.record_stream(st_b)
+            with torch.cuda.stream(st_a):
+                z0 = None if self.free_ok else torch.zeros(mid, dtype=torch.int32, device=dev)
+                st1_0, err1_0 = self.forward(torch.roll(X0, h, dims=1), z0, keep=keep)
+            with torch.cuda.stream(st_b):
+                z1 = None if self.free_ok else torch.zeros(X.shape[0] - mid, dtype=torch.int32, device=dev)
+                st1_1, err1_1 = self.forward(torch.roll(X1, h, dims=1), z1, keep=keep)
+            with torch.cuda.stream(st_a):
+                o0 = (((st1_0[:, h] & M32) >> ks_step) & self.maskG).to(torch.int32)
+                st_0, err2_0 = (
+                    self.forward_widen(X0, o0, keep=keep)
+                    if self.end == "widened"
+                    else self.forward(X0, o0, o0, keep=keep)
+                )
+            with torch.cuda.stream(st_b):
+                o1 = (((st1_1[:, h] & M32) >> ks_step) & self.maskG).to(torch.int32)
+                st_1, err2_1 = (
+                    self.forward_widen(X1, o1, keep=keep)
+                    if self.end == "widened"
+                    else self.forward(X1, o1, o1, keep=keep)
+                )
+            cur.wait_stream(st_a)
+            cur.wait_stream(st_b)
+            for _t in (st_0, err1_0, err2_0, st_1, err1_1, err2_1):
+                _t.record_stream(cur)
+            st = torch.cat((st_0, st_1), dim=0)
+            s1 = torch.cat((err1_0, err1_1), dim=0)
+            s2 = torch.cat((err2_0, err2_1), dim=0)
+        else:
+            z_dt = torch.int32 if self.is_split else torch.long
+            z = None if self.free_ok else torch.zeros(X.shape[0], dtype=z_dt, device=X.device)
+            st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+            if not self.is_split and ctx is None:
+                _check_status(s1, f"{self.name} pass 1")
+            o = ((st1[:, h] & M32) >> ks_step) & self.maskG
+            o_in = o.to(torch.int32) if (self.is_split and info is None) else o
+            if self.end == "widened":
+                st, s2 = self.forward_widen(X, o_in, keep=keep)
+            else:
+                st, s2 = self.forward(X, o_in, o_in, keep=keep)
+        if ctx is not None:
+            ctx.record_enc(self.name, self.end, s1, s2)
+        elif bool((s1 | s2).any()):
+            _check_status(s1, f"{self.name} pass 1")
+            _check_status(s2, f"{self.name} pass 2 ({self.end})")
+        if info is not None:
+            info.update(o=o, pass1=st1)
+        return st
+
+    def qbytes(self, st, par0=0):
+        if self.is_split:
+            if st.is_cuda:
+                return load("hx_pmsplit").decode(st.contiguous(), par0, self.is_q2, self.sc, self.delta, self.fv).long()
+            n = st.shape[-1]
+            out = torch.empty(*st.shape, 4, dtype=torch.long, device=st.device)
+            for ph in range(4):
+                idx = torch.arange(ph, n, 4, device=st.device)
+                out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) & 3, self)
+            return out
+        return load("hx_pmvit").decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
+
+    def decode(self, st, par0=0):
+        return (self.qbytes(st, par0).float() - self.centre) * self.unit
+
+    def bp_bytes_per_seq(self, n):
+        return n * self.keep * 6 + n * 32
+
+    def describe(self) -> dict:
+        return dict(kind="pm", name=self.name, mode=self.mode, L=self.L, kS=self.kS, V=self.V, keep=self.keep,
+                    centre=self.centre, unit=self.unit, end=self.end, kernel=self.kernel, plan=self.kernel_plan())
+
+    class _CheckTailbiting:
+        """Descriptor allowing both ``PMCode.check_tailbiting(states, kS, L)`` and ``pm.check_tailbiting(states, ...)``.
+        Handles FITQ 1.0 split-trellis (mode 8) automatically by masking low 32 bits (coarse state) and shifting by ``kS_c``."""
+
+        def __get__(self, inst, owner=None):
+            def _check(states, kS=None, L=None, *, is_split: bool | None = None):
+                split = bool(getattr(inst, "is_split", False)) if is_split is None else bool(is_split)
+                if split:
+                    use_kS = inst.kS_c if (inst is not None and (kS is None or kS == inst.kS)) else kS
+                    use_L = inst.L if (inst is not None and L is None) else L
+                    s = states & M32
+                else:
+                    use_kS = inst.kS if (inst is not None and kS is None) else kS
+                    use_L = inst.L if (inst is not None and L is None) else L
+                    s = states
+                LG = use_L - use_kS
+                prev = torch.roll(s, 1, dims=1)
+                return bool(((s >> use_kS) == (prev & ((1 << LG) - 1))).all())
+            return _check
+
+    check_tailbiting = _CheckTailbiting()
+
+
+# ------------------------------------------------------------------------------------------------ references (torch)
+def mul32(x, C):
+    lo, hi = x & 0xFFFF, x >> 16
+    return (lo * C + ((hi * C) & 0xFFFF) * 65536) & M32
+
+
+def word_ref(s, odd, code):
+    """The 32-bit value word of states s (int64 tensor) at step phase `odd` (modes 5 / 8: t mod 4; else t mod 2)."""
+    if code.mode == 8:   # FITQ 1.0 Option-2 V=4 split-trellis: low 32 bits = coarse state x, bits 32..47 = fine nibbles
+        sp = code.split
+        ph = int(odd) & 3
+        x = s & M32
+        fp = (s >> 32) & 0xFFFF
+        A = mul32(x, sp["K0"][ph])
+        c = ((A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)) & M32
+        if not sp["is_q2"]:
+            B = mul32(x, sp["K1"][ph])
+            c = (c + (B & 0x0F0F0F0F)) & M32
+        f = (fp & 0xF) | ((fp & 0xF0) << 4) | ((fp & 0xF00) << 8) | ((fp & 0xF000) << 12)
+        return (sp["sc"] * c + sp["delta"] * f) & M32
+    if code.mode == 5:
+        e = code.es5
+        r1, r2 = mul32(s, e["K"][int(odd) & 3]), mul32(s, e["C2"])
+        m2 = r2 & e["M2"]
+        rot = ((m2 << e["R"]) | (m2 >> (32 - e["R"]))) & M32 if e["R"] else m2
+        return (mul32((rot + (r1 & e["M1"])) & M32, 0x11) + (r1 if e.get("A1") else r2)) & M32
+    if code.mode == 7:   # pdf (SPEC 6.5b for pdf6 / pdf5): pm_viterbi.cu pdf_word
+        prm = (code.x17 >> 16) & 0xFFFF
+        kind, r, fsh = prm & 3, (prm >> 2) & 31, (prm >> 7) & 31
+        y = s if kind == 0 else (((s << r) | (s >> (32 - r))) & M32 if r else s) if kind == 1 else s ^ (s >> r)
+        p = mul32(y, code.C1 if int(odd) & 1 else code.C0)
+        f = s >> fsh
+        nb, fb, fm = (0x7, 8, 7) if (prm >> 12) & 1 else (0xF, 4, 3)
+        w0 = fb * sum((p >> (8 * i)) & nb for i in range(4)) + (f & fm)
+        w1 = fb * sum((p >> (8 * i + 4)) & nb for i in range(4)) + ((f >> 8) & fm)
+        return w0 | (w1 << 8) | (code.pad << 16) | (code.pad << 24)
+    odd = int(odd) & 1
+    p = mul32(s, code.C1) if odd else mul32((s >> code.esh) & code.em, code.C0)
+    if odd and code.oadd:
+        p = (p + mul32((s >> code.oadd) & code.oam, code.C0)) & M32
+    if code.XR and (odd or code.xre):
+        p = ((p << code.XR) | (p >> (32 - code.XR))) & M32 ^ p
+    mode = code.mode
+    if mode == 4:   # y = PRMT(s, 0, ysel) (selector nibble 4: zero byte), P = y C_parity, nibble sums
+        ysel, nbm = (code.x17 >> 16) & 0xFFFF, (code.x17 >> 32) & 0xF
+        y = torch.zeros_like(s)
+        for k in range(4):
+            b = (ysel >> (4 * k)) & 7
+            if b < 4:
+                y = y | (((s >> (8 * b)) & 255) << (8 * k))
+        p = mul32(y, code.C1 if odd else code.C0)
+        w0 = sum((p >> (8 * i)) & 15 for i in range(4) if (nbm >> i) & 1)
+        w1 = sum((p >> (8 * i + 4)) & 15 for i in range(4) if (nbm >> i) & 1)
+        return w0 | (w1 << 8) | (code.pad << 16) | (code.pad << 24)
+    if mode == 2:
+        k = (code.x17 >> 8) & 31
+        return ((p & 0x0F0F0F0F) + ((((p << k) | (p >> (32 - k))) & M32 if k else p) & 0x0F0F0F0F)) & M32
+    return ((p & 0x77777777) * 0x11) & M32 if mode else p
+
+
+def qbytes_ref(s, odd, code):
+    """u8 values [.., V] of states s at phase `odd` (pure torch, CPU: the file reader's decoder)."""
+    r = word_ref(s, odd, code)
+    return torch.stack([(r >> (8 * v)) & 255 for v in range(code.V)], -1)
+
+
+def values_ref(s, odd, code):
+    r = word_ref(s, odd, code)
+    q = torch.stack([(r >> (8 * v)) & 255 for v in range(4)], -1).double()
+    return (q - code.centre) * code.unit
+
+
+def beam_ref(code, X, K, start=None, end=None, par0=0):
+    """float64 dense-group reference of the kernel's rule (top-K successor groups by (cost, u), end forced reachable
+    at n - 2); returns (states, cost). Memory 2^LG per sequence per step: fine for LG <= 20 and a few sequences."""
+    B, n, _ = X.shape
+    dev = X.device
+    kS, LG = code.kS, code.LG
+    NG, R = 1 << LG, 1 << kS
+    c_all = torch.arange(R, device=dev)
+    states = torch.zeros(B, n, dtype=torch.long, device=dev)
+    costs = torch.zeros(B, dtype=torch.float64, device=dev)
+    for b in range(B):
+        x = X[b].double()
+        if start is None:
+            kept = None
+        else:
+            kept, Mk = (torch.tensor([int(start[b]) & code.maskG], device=dev),
+                        torch.zeros(1, dtype=torch.float64, device=dev))
+        hist = []
+        for t in range(n):
+            odd = (t + par0) & (code.phases - 1)   # mode 5: the step phase t mod 4 (kernel-review, b2396c0)
+            if kept is None:
+                u = torch.arange(NG, device=dev)
+                cost = ((x[t] - values_ref(u, odd, code)) ** 2).sum(-1)
+                par = torch.zeros(NG, dtype=torch.long, device=dev)
+            else:
+                s = ((kept[:, None] << kS) | c_all[None]) & code.maskL                   # [K, R]
+                uu = s & code.maskG
+                cst = Mk[:, None] + ((x[t] - values_ref(s, odd, code)) ** 2).sum(-1)
+                dense = torch.full((NG,), math.inf, dtype=torch.float64, device=dev)
+                # lexicographic (cost, beam index): process beam indices in descending order, strict < keeps smallest j
+                par = torch.zeros(NG, dtype=torch.long, device=dev)
+                for j in range(len(kept) - 1, -1, -1):
+                    better = cst[j] <= dense[uu[j]]
+                    dense[uu[j][better]] = cst[j][better]
+                    par[uu[j][better]] = j
+                cost, u = dense, torch.arange(NG, device=dev)
+            if end is not None and t == n - 1:
+                cost = torch.where(u == int(end[b]), cost, torch.full_like(cost, math.inf))
+            dd = n - 1 - t   # end reachability: low LG - dd kS bits of u = end >> (dd kS)  (dd >= 1)
+            if end is not None and dd >= 1 and code.LG - dd * kS > 0:
+                cm = (1 << (code.LG - dd * kS)) - 1
+                cost = torch.where((u & cm) == ((int(end[b]) >> (dd * kS)) & cm), cost, torch.full_like(cost, math.inf))
+            fin = torch.isfinite(cost)
+            order = torch.argsort(cost[fin], stable=True)   # ties: smaller u first (u ascending)
+            idx = u[fin][order][:K]
+            hist.append((idx, par[idx]))
+            kept, Mk = idx, cost[idx]
+        j = 0
+        us = []
+        for t in range(n - 1, -1, -1):
+            idx, pr = hist[t]
+            us.append(int(idx[j]))
+            j = int(pr[j])
+        us = us[::-1]
+        g = (int(start[b]) & code.maskG) if start is not None else (us[0] >> kS)
+        for t in range(n):
+            states[b, t] = ((g << kS) | (us[t] & (R - 1))) & code.maskL
+            g = us[t]
+        costs[b] = float(Mk[0])
+    return states, costs
+
+
+def path_cost(code, X, st, par0=0):
+    n = X.shape[1]
+    pm = code.phases - 1   # mode 5: the step phase t mod 4 (kernel-review 13-11, b2396c0)
+    v = torch.stack([values_ref(st[:, t], (t + par0) & pm, code) for t in range(n)], 1)
+    return ((X.double() - v[..., :X.shape[-1]]) ** 2).sum((1, 2))

@@ -1,0 +1,166 @@
+{
+  "format": "fitq-default-corpora/1",
+  "built_utc": "2026-12-03T13:49:10Z",
+  "calib": {
+    "file": "default_calib.jsonl.gz",
+    "sha256": "be309b93e744a7ec9a6535be5d78124d398024f5bbaf2459b9382ddc529891a8",
+    "bytes": 7819794,
+    "records": 7900,
+    "default_domain_weights": {
+      "code": 0.2,
+      "tools": 0.2,
+      "math": 0.15,
+      "multilingual": 0.15,
+      "chat": 0.15,
+      "structured": 0.15
+    }
+  },
+  "eval": {
+    "file": "default_eval.jsonl.gz",
+    "sha256": "197b9baae4852561df3a51e201cc3c27ed4ddfce2a53c752dfefb7461e73ee6e",
+    "bytes": 470021,
+    "records": 479,
+    "default_domain_weights": {
+      "code": 0.16666666666666666,
+      "tools": 0.16666666666666666,
+      "math": 0.16666666666666666,
+      "multilingual": 0.16666666666666666,
+      "chat": 0.16666666666666666,
+      "structured": 0.16666666666666666
+    }
+  },
+  "disjointness": {
+    "exact_overlap": 0,
+    "shingle_150_overlap": 0,
+    "planted_leak_control_hits": 1
+  },
+  "sources": [
+    {
+      "bucket": "code",
+      "dataset": "codeparrot/codeparrot-clean",
+      "license": "MIT/Apache-2.0/BSD/ISC (filtered)"
+    },
+    {
+      "bucket": "code",
+      "dataset": "ise-uiuc/Magicoder-OSS-Instruct-75K",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "code",
+      "dataset": "nvidia/OpenCodeInstruct",
+      "license": "CC-BY-4.0"
+    },
+    {
+      "bucket": "tools",
+      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, func_calling_singleturn)",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "tools",
+      "dataset": "glaiveai/glaive-function-calling-v2",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "math",
+      "dataset": "AI-MO/NuminaMath-CoT",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "math",
+      "dataset": "open-thoughts/OpenThoughts-114k",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "multilingual",
+      "dataset": "HuggingFaceFW/fineweb-2 (9 scripts: zh/ja/ko/es/fr/de/ru/ar/hi)",
+      "license": "ODC-BY"
+    },
+    {
+      "bucket": "multilingual",
+      "dataset": "CohereForAI/aya_dataset",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "chat",
+      "dataset": "HuggingFaceTB/smoltalk",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "chat",
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, <7k chars)",
+      "license": "ODC-BY"
+    },
+    {
+      "bucket": "structured",
+      "dataset": "NousResearch/hermes-function-calling-v1 (json_mode_singleturn, json_mode_agentic)",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "structured",
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, >=7.5k chars long docs)",
+      "license": "ODC-BY"
+    }
+  ],
+  "tokenizer_audit": {
+    "qwen38_flash_next": {
+      "calib_total_tokens": 5804506,
+      "calib_by_category": {
+        "chat": 870547,
+        "code": 1160221,
+        "math": 873080,
+        "multilingual": 870013,
+        "structured": 870212,
+        "tools": 1160433
+      },
+      "eval_total_tokens": 322923,
+      "eval_by_category": {
+        "chat": 60877,
+        "code": 58828,
+        "math": 61604,
+        "multilingual": 58284,
+        "structured": 60576,
+        "tools": 22754
+      }
+    },
+    "qwen35_35b": {
+      "calib_total_tokens": 5581226,
+      "calib_by_category": {
+        "chat": 846689,
+        "code": 1111291,
+        "math": 833908,
+        "multilingual": 845359,
+        "structured": 842130,
+        "tools": 1101849
+      },
+      "eval_total_tokens": 310123,
+      "eval_by_category": {
+        "chat": 59101,
+        "code": 56434,
+        "math": 58590,
+        "multilingual": 56352,
+        "structured": 58600,
+        "tools": 21046
+      }
+    },
+    "nanbeige43_33b": {
+      "calib_total_tokens": 6386914,
+      "calib_by_category": {
+        "chat": 872989,
+        "code": 1254986,
+        "math": 866456,
+        "multilingual": 1381896,
+        "structured": 848714,
+        "tools": 1161873
+      },
+      "eval_total_tokens": 356380,
+      "eval_by_category": {
+        "chat": 60817,
+        "code": 63754,
+        "math": 61040,
+        "multilingual": 89353,
+        "structured": 59224,
+        "tools": 22192
+      }
+    }
+  }
+}

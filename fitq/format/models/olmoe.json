@@ -1,0 +1,195 @@
+{
+ "format": "fitq-model/1",
+ "name": "olmoe",
+ "describes": "OLMoE-1B-7B-0125-Instruct (allenai, model_type olmoe, Apache-2.0; Z2 of the F4 model-independence set): 16 decoder layers, hidden 2048, full multi-head attention (16 heads, 16 KV heads, head dim 128, RoPE theta 10000) with q_norm / k_norm RMSNorms over the WHOLE q / k projection output, every layer MoE only (64 routed experts of width 1024, top-8, softmax router with norm_topk_prob false = the chosen probabilities are NOT renormalised), no shared expert, no dense MLP, SwiGLU (silu), untied head, vocabulary 50304, checkpoint stores every expert's gate / up / down on its own (model.layers.N.mlp.experts.E.{gate,up,down}_proj.weight, router mlp.gate.weight). Read from allenai/OLMoE-1B-7B-0125-Instruct rev b89a7c4b (config.json, model.safetensors.index.json, tokenizer_config.json, README) and transformers 5.22.2 models/olmoe (modeling, configuration)",
+ "match": {
+  "model_type": [
+   "olmoe"
+  ]
+ },
+ "prefix": "model.",
+ "roles": [
+  {
+   "role": "attn",
+   "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "experts",
+   "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+   "kind": "packed"
+  },
+  {
+   "role": "router",
+   "match": "{layer}mlp\\.gate\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{layer}(input_layernorm|post_attention_layernorm|self_attn\\.(q|k)_norm)\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "norms",
+   "match": "{prefix}norm\\.weight$",
+   "kind": "exact"
+  },
+  {
+   "role": "embedding",
+   "match": "{prefix}embed_tokens\\.weight$",
+   "kind": "int8row"
+  },
+  {
+   "role": "head",
+   "match": "^lm_head\\.weight$",
+   "kind": "plain8"
+  }
+ ],
+ "linear_roles": {
+  "self_attn.q_proj": "attn",
+  "self_attn.k_proj": "attn",
+  "self_attn.v_proj": "attn",
+  "self_attn.o_proj": "attn"
+ },
+ "rounding": {
+  "onesided": [
+   "self_attn.v_proj"
+  ],
+  "shared_expert_inputs": []
+ },
+ "rounding_note": "onesided = self_attn.v_proj is the Qwen / Llama default carried over: NOT measured on this family (no first-layers comparison was run; F4 reports it as the converter's default recipe)",
+ "engine_groups": [
+  [
+   "self_attn.q_proj",
+   "self_attn.k_proj",
+   "self_attn.v_proj"
+  ]
+ ],
+ "budget": {
+  "groups": {
+   "self_attn.q_proj": "attn_in",
+   "self_attn.k_proj": "attn_in",
+   "self_attn.v_proj": "attn_in",
+   "self_attn.o_proj": "attn_out"
+  },
+  "group_patterns": []
+ },
+ "architecture": {
+  "code_path": "decoder",
+  "transformers_module": "transformers.models.olmoe.modeling_olmoe",
+  "classes": {
+   "layer": "OlmoeDecoderLayer",
+   "norm": "OlmoeRMSNorm",
+   "rotary": "OlmoeRotaryEmbedding",
+   "inmemory_model": null
+  },
+  "text_config": null,
+  "layer_types": {
+   "full_attention": "create_causal_mask"
+  },
+  "default_layer_type": "full_attention",
+  "moe": true,
+  "experts": {
+   "module": "mlp.experts",
+   "router": "mlp.gate",
+   "layout": "per_expert_checkpoint"
+  },
+  "routers": {
+   "OlmoeTopKRouter": "softmax_topk"
+  },
+  "embedding": "embed_tokens.weight",
+  "final_norm": "norm.weight",
+  "head": "lm_head.weight",
+  "drafting": null,
+  "no_grad_linears": [],
+  "inmemory": false
+ },
+ "config_keys": {
+  "layers": [
+   "num_hidden_layers"
+  ],
+  "hidden_size": [
+   "hidden_size"
+  ],
+  "num_experts": [
+   "num_experts"
+  ],
+  "experts_per_token": [
+   "num_experts_per_tok"
+  ],
+  "expert_width": [
+   "intermediate_size"
+  ],
+  "drafting_layers": []
+ },
+ "chat_template": {
+  "file": "tokenizer_config.json",
+  "prefix": "|||IP_ADDRESS|||",
+  "turn_start": null,
+  "turn_end": "|||IP_ADDRESS|||",
+  "roles": {
+   "system": "<|system|>",
+   "user": "<|user|>",
+   "assistant": "<|assistant|>"
+  },
+  "think_start": null,
+  "think_end": null,
+  "tool_call": {
+   "syntax": null,
+   "start": null,
+   "end": null,
+   "tools_start": null,
+   "tools_end": null
+  },
+  "stop": [
+   "|||IP_ADDRESS|||"
+  ],
+  "thinking_switch": null,
+  "effort_switch": null,
+  "note": "read from the template in tokenizer_config.json (rev b89a7c4b): bos_token, then per message '<|system|>\\n' / '<|user|>\\n' + content + '\\n'; an assistant message '<|assistant|>\\n' + content + eos_token (+ '\\n' unless last); generation prompt '<|assistant|>\\n'. bos_token and eos_token are both the token id 50279, whose TEXT in this tokenizer is '|||IP_ADDRESS|||' (the card calls it <|endoftext|>); no thinking mode, no tool support in the template; generation_config.json eos_token_id 50279"
+ },
+ "sampling": {
+  "thinking": null,
+  "plain": {
+   "temperature": 1.0,
+   "top_p": 1.0
+  },
+  "template_kwargs": {},
+  "source": "OLMoE-1B-7B-0125-Instruct model card (rev b89a7c4b) and generation_config.json give NO sampling parameters (generation_config.json: eos_token_id 50279, pad_token_id 1 only); plain = transformers' generate defaults (temperature 1.0, top_p 1.0), NOT a card recommendation. No thinking mode",
+  "think_max_new": 2048,
+  "think_max_len": 4096
+ },
+ "memory": {
+  "kv_bytes_per_token": "num_hidden_layers * 2 * num_key_value_heads * (hidden_size // num_attention_heads) * 2",
+  "kv_bytes_per_token_check": null,
+  "host_side": {
+   "contains": [],
+   "prefixes": []
+  },
+  "embedding_on_card": "int8row",
+  "cards": 1,
+  "card_gib": 64,
+  "card_after_load_gib": 62.6,
+  "reserve_gib": 2.0,
+  "load_overhead_gib": 1.0,
+  "scoring_cap_gib": 50.0,
+  "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
+  "kv_replicated": false,
+  "state_gib_per_seq": 0.0
+ },
+ "gaps": [
+  {
+   "part": "engine",
+   "kind": "engine",
+   "needs": "no TensorFold FITQ lane loads olmoe files (F4 reports files, read-back and weight-damage KL only)",
+   "source": "fitq.format.models"
+  },
+  {
+   "part": "protect",
+   "kind": "recipe",
+   "needs": "no `protect` block (share_min / floor_bits are measured per family; none measured for olmoe): conversions pass --protect off",
+   "source": "fitq.format.models"
+  }
+ ],
+ "verified": false
+}

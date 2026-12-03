@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Protection rule (policy, `convert --protect auto|on|off`, default auto): every-token tensors are never stored
+below a floor, whatever the role table says.
+
+Usage share of a decoder linear = the tokens its input statistics saw / the layer's tokens (HessianHooks row counts;
+the largest count of the layer = every token). A routed expert's share is experts_per_token / num_experts on average.
+
+  tiny-exact  (every model, auto and on): an every-token tensor (share >= share_min) whose checkpoint size is
+              < tensor_frac of the file, or whose role's whole-model total is < role_frac of the file, is stored exact
+              (--protect-small plain8: an 8-bit floor instead). Routed experts are never protected.
+              --protect-tiny-exempt ROLE[,ROLE] (off by default): the tiny test skips those trunk roles, so their
+              tensors keep the role table's / width map's choice (e.g. a plan storing the mixers and the ple
+              projections plain 8-bit: `--protect-tiny-exempt mixer,ple_proj`; a smaller --protect-tensor-frac misses
+              roles that are tiny by their whole-model total, and moves other tensors).
+  floor       auto: an every-token tensor stored below floor_bits whose share is >= bulk_factor x the size-weighted
+              average share of the model's packed bulk is rounded with the floor code (the file's floor_bits default
+              code) instead. MoE: attention ~100 % against a bulk of ~2 % -> floored; dense: share / bulk = 1 -> never.
+              on: every every-token tensor below floor_bits is floored (no bulk test).
+              Width map wins : a tensor the --width-map names explicitly keeps the map's width (the
+              planner's measured choice) even below floor_bits; the floor applies only to tensors the map does not
+              name. Tiny-exact still applies to mapped tensors. The mapped tensors below the floor (and not tiny) are
+              listed in meta.recipe.protect.map_below_floor (absent when none: runs without such a map are unchanged).
+share_min and floor_bits are the model family's (settings `protect`; the Qwen files: 0.99 and 4, fit on Qwen MoE). A settings file without them refuses --protect auto / on; --protect off then plans nothing (no would-protect
+log).
+'The file' = an estimate of the output file's bytes from the checkpoint's shapes and the role table (before the rule):
+packed weights at their code's bits, plain8 1 byte, exact as shipped, tables and the embedding by their --table /
+--embedding storage; row scales ignored.
+The rule's settings (and the estimate) are in meta.recipe.protect and the signature; each decision is in meta.stats
+(`protected`, `protect_from`, `share`, `delta_bytes`). --protect off records nothing (the files before the rule).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from fitq.convert.roles import PACKED_ROLES
+
+ROW_BYTES = {"exact": None, "int8row": 1.0, "int6row": 0.75}   # bytes per value of the row kinds (None: as shipped)
+DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8, "I32": 4, "U8": 1, "I8": 1, "BOOL": 1}
+
+
+def bits_of(c) -> float:
+    """bits per weight of a role choice: a CodeChoice, 'plain8', 'plain6' or 'exact' (16)"""
+    if c == "exact":
+        return 16.0
+    if c in ("plain8", "plain6"):
+        return 8.0 if c == "plain8" else 6.0
+    return float(c.bits_per_weight)
+
+
+def row_bytes(c):
+    """bytes per value of a table / embedding storage (--table / --embedding: a kind name or a CodeChoice), None =
+    as shipped"""
+    return ROW_BYTES[c] if isinstance(c, str) else c.bits_per_weight / 8
+
+
+@dataclass
+class Protect:
+    mode: str                       # 'auto' | 'on' | 'off' (off: decisions logged as 'would protect', not applied)
+    tensor_frac: float              # tiny-exact: tensor < this share of the file
+    role_frac: float                # tiny-exact: role's whole-model total < this share of the file
+    small: str                      # 'exact' | 'plain8'
+    floor_bits: int                 # floor width (bits): settings protect.floor_bits
+    share_min: float                # every-token share: settings protect.share_min
+    bulk_factor: float              # auto: share >= factor x bulk average -> floor
+    floor_choice: object            # CodeChoice of the floor (the file's floor_bits default code)
+    file_bytes: float               # estimate of the output file (before the rule)
+    role_bytes: dict = field(default_factory=dict)   # checkpoint bytes per packed trunk role (whole model)
+    bulk_share: float = 1.0         # size-weighted average usage share of the packed bulk
+    tiny_exempt: tuple = ()         # --protect-tiny-exempt: trunk roles the tiny test skips (empty = off)
+    would: dict = field(default_factory=dict)        # --protect off: this process's would-protect decisions (log only)
+    map_below: tuple = ()           # width-map units kept below floor_bits by the map (set by map_wins)
+
+    def record(self) -> dict:
+        """meta.recipe.protect (signature input)"""
+        r = dict(mode=self.mode, tensor_frac=self.tensor_frac, role_frac=self.role_frac, small=self.small,
+                 floor_bits=self.floor_bits, floor_code=label(self.floor_choice), bulk_factor=self.bulk_factor,
+                 share_min=self.share_min, file_bytes_est=int(self.file_bytes), bulk_share=round(self.bulk_share, 6),
+                 role_bytes={r: int(b) for r, b in sorted(self.role_bytes.items())})
+        if self.tiny_exempt:   # recorded only when on: without the option the record (and signature) is unchanged
+            r["tiny_exempt"] = list(self.tiny_exempt)
+        if self.map_below:   # recorded only when a width map puts a non-tiny tensor below the floor
+            r["map_below_floor"] = list(self.map_below)
+        floor_setting = getattr(self.floor_choice, "setting", None)
+        if floor_setting is not None:   # record the floor code's exact setting beside its label
+            r["floor_setting"] = floor_setting
+        return r
+
+    def tiny(self, role: str, nbytes: int) -> bool:
+        return role not in self.tiny_exempt and (
+            nbytes < self.tensor_frac * self.file_bytes
+            or (role in self.role_bytes and self.role_bytes[role] < self.role_frac * self.file_bytes))
+
+    def map_wins(self, width_choice: dict, unit_roles: dict, ck) -> tuple:
+        """the width-map units (non-expert, not tiny) whose mapped width is below floor_bits: the map keeps them
+        there (decide(mapped=True)); sets and returns self.map_below"""
+        out = []
+        for u, c in sorted(width_choice.items()):
+            role = unit_roles.get(u)
+            if role is None or role == "experts" or c == "exact" or bits_of(c) >= self.floor_bits:
+                continue
+            k = (u + ".weight") if (u + ".weight") in ck.map else u
+            info = ck.info(k)
+            numel = 1
+            for s in info["shape"]:
+                numel *= s
+            if info.get("blockfp"):
+                from fitq.format.blockfp import bits_per_weight
+                nb = numel * bits_per_weight(info["blockfp"]) / 8
+            else:
+                nb = numel * DTYPE_BYTES.get(info["dtype"], 2)
+            if not self.tiny(role, nb):
+                out.append(u)
+        self.map_below = tuple(out)
+        return self.map_below
+
+    def decide(self, role: str, current, share: float, nbytes: int, numel: int, mapped: bool = False):
+        """(choice, info): the choice a tensor is rounded / stored with ('exact', 'plain8' or a CodeChoice) and the
+        decision record (None when the rule leaves it as the role table says). mapped: the width map names the
+        tensor; its width then wins over the floor (tiny-exact still applies)."""
+        if role == "experts" or role not in PACKED_ROLES or share < self.share_min:
+            return current, None
+        cur_bits = bits_of(current)
+        if self.tiny(role, nbytes):
+            want, why = self.small, "tiny"
+        elif mapped:
+            return current, None
+        elif self.mode == "on" or share >= self.bulk_factor * self.bulk_share:   # off: logged under the auto rule
+            want, why = self.floor_choice, "floor"
+        else:
+            return current, None
+        if bits_of(want) <= cur_bits:
+            return current, None
+        delta = numel * (bits_of(want) - cur_bits) / 8 if want != "exact" else nbytes - numel * cur_bits / 8
+        return want, dict(protected=label(want), protect_from=label(current), protect_why=why,
+                          share=round(share, 6), delta_bytes=int(delta))
+
+
+def label(c) -> str:
+    """'exact' / 'plain8' / 'code:effort'"""
+    return c if isinstance(c, str) else f"{c.name}:{c.effort}"
+
+
+def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choice="exact",
+         embedding_choice="int8row", log=None) -> Protect | None:
+    """the rule for --protect auto|on|off (off: decisions are only logged), from the checkpoint's shapes, the role
+    table and the model family's constants (settings `protect`), falling back to universal FITQ 1.0 defaults
+    (share_min=0.99, floor_bits=4, tensor_frac=1e-4, role_frac=1e-3) whenever settings `protect` is None so
+    `tiny-exact` ALWAYS protects tiny every-token bottlenecks on ALL architectures. Explicit --protect off
+    returns None cleanly when no family constants are set."""
+    from fitq.budget.rules import PROTECT_DEFAULTS
+    from fitq.format.codes import CodeChoice, default_code
+    if a.protect not in ("auto", "on", "off"):
+        raise SystemExit(f"--protect {a.protect!r}: must be one of 'auto', 'on', 'off'")
+    const = arch.st.protect
+    if const is None:
+        if a.protect == "off":
+            return None
+        const = {
+            "share_min": float(PROTECT_DEFAULTS["share_min"]),
+            "floor_bits": int(PROTECT_DEFAULTS["floor_bits"]),
+            "source": "universal FITQ 1.0 protect defaults",
+        }
+        if log is not None:
+            log(f"protect {a.protect}: model settings {arch.st.name} define no family protect constants; "
+                f"using universal defaults (share_min={const['share_min']}, floor_bits={const['floor_bits']})")
+    if default_code(const["floor_bits"]) is None:   # require a registered default code for the floor width
+        raise SystemExit(f"model settings {arch.st.name}: protect.floor_bits {const['floor_bits']} has no default code "
+                         f"in this format")
+    ck = arch.ck
+    E = arch.st.value(arch.tc, "num_experts") or 0
+    k = arch.st.value(arch.tc, "experts_per_token") or 0
+    exp_share = k / E if E else 1.0
+    total, role_bytes, bulk_w, bulk_s = 0.0, {}, 0.0, 0.0
+    for name in ck.map:
+        role, kind = arch.st.classify(name)
+        info = ck.info(name)
+        numel = 1
+        for s in info["shape"]:
+            numel *= s
+        nb = numel * DTYPE_BYTES.get(info["dtype"], 2)
+        if info.get("blockfp"):   # shipped block-scaled (NVFP4 / MXFP8): its bytes as shipped
+            from fitq.format.blockfp import bits_per_weight
+            nb = numel * bits_per_weight(info["blockfp"]) / 8
+        if role in PACKED_ROLES:
+            c = role_choice.get(role, choice)
+            total += numel * bits_of(c) / 8 if c not in ("exact", "asis") else nb
+            role_bytes[role] = role_bytes.get(role, 0) + nb
+            share = exp_share if role == "experts" else 1.0
+            bulk_w += nb
+            bulk_s += nb * share
+        elif role == "table":
+            tb = row_bytes(table_choice)
+            total += nb if tb is None else numel * tb
+        elif role == "embedding":
+            eb = row_bytes(embedding_choice)
+            total += nb if eb is None else numel * eb
+        elif role == "head":
+            if head_choice == "exact":
+                total += nb
+            elif head_choice in (None, "int8row"):
+                total += numel * 1.0
+            else:
+                total += numel * bits_of(head_choice) / 8
+        elif role in ("mtp", "mtp_experts", "mtp_fc"):
+            if getattr(a, "mtp", None) == "omit":
+                continue
+            if kind == "packed" and mtp_choice is not None:
+                total += numel * bits_of(mtp_choice) / 8
+            else:
+                total += nb
+        elif role == "vision":
+            vmode = getattr(a, "vision", "exact")
+            if vmode == "omit":
+                continue
+            if vmode in ("int8row", "plain8") and len(info["shape"]) == 2 and name.endswith(".weight"):
+                total += numel * 1.0
+            else:
+                total += nb
+        else:
+            total += nb
+    floor = CodeChoice(default_code(const["floor_bits"]), None, None, a.kernel)
+    exempt = tuple(sorted({r for r in (a.protect_tiny_exempt or "").split(",") if r}))
+    bad = [r for r in exempt if r == "experts" or r not in PACKED_ROLES]
+    if bad:
+        raise SystemExit(f"--protect-tiny-exempt: {bad} not trunk roles; one or more of "
+                         f"{sorted(PACKED_ROLES - {'experts'})}, comma-separated")
+    return Protect(mode=a.protect, tensor_frac=a.protect_tensor_frac, role_frac=a.protect_role_frac,
+                   small=a.protect_small, floor_bits=const["floor_bits"], share_min=const["share_min"],
+                   bulk_factor=a.protect_bulk_factor,
+                   floor_choice=floor, file_bytes=total, role_bytes=role_bytes,
+                   bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt)
+
+
+def table(stats: dict) -> list[str]:
+    """Printed protection table from meta.stats entries: per role and decision, tensors, from -> to, GB"""
+    rows = {}
+    for n, s in stats.items():
+        if not isinstance(s, dict) or "protected" not in s:
+            continue
+        key = (s.get("role", "?"), s["protect_why"], s["protect_from"], s["protected"])
+        r = rows.setdefault(key, [0, 0])
+        r[0] += 1
+        r[1] += s["delta_bytes"]
+    out = [f"{'role':12s} {'why':5s} {'from':22s} {'to':22s} {'tensors':>7s} {'+GB':>8s}"]
+    tot = 0
+    for (role, why, fr, to), (n, d) in sorted(rows.items()):
+        out.append(f"{role:12s} {why:5s} {fr:22s} {to:22s} {n:7d} {d / 1e9:8.3f}")
+        tot += d
+    out.append(f"{'total':12s} {'':5s} {'':22s} {'':22s} {sum(r[0] for r in rows.values()):7d} {tot / 1e9:8.3f}")
+    return out

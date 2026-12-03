@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""One decoder layer's capture split over several processes (`convert --capture-shards K`; OFF by
+default = the serial capture, unchanged). The capture's results are sums and sequences over the text rows, so the rows
+can be cut: the base rows and the coverage-pool rows are each split into K consecutive runs of WHOLE batches of the
+serial pass (slice j = base rows plan.base[j] + pool rows plan.pool[j]); any process of the run (the lead, its
+--worker processes) claims a slice, forwards the same layer over exactly the serial pass's batches of those rows with
+HessianHooks and ExpertRecorder, writes its output rows at their places in the next stream parity and saves a partial
+(<transient>/capshard/L###/s###.pt, atomic). The lead merges the K partials in slice order:
+- input statistics: the slices' fp64 sums of the per-batch fp32 Gram matrices added in slice order, then divided as
+  HessianHooks.result() does (on the same device). The serial pass adds the same per-batch terms in one running fp64
+  sum: the two differ only by the order of fp64 additions (bounded by ~n_batches * 2^-53 relative to the sum of
+  |terms|), i.e. at most an ulp of the fp32 result in rare entries; token counts and the leader map are equal.
+- expert calls: base calls of slice 0, 1, ..., then pool calls in the same order: the serial order.
+- coverage top-up (ExpertRecorder.stop_at): the serial recorder takes a pool call while some expert has fewer than
+  stop_at routed tokens counting the base and the pool calls taken before it; once that fails it fails for every later
+  call (counts only grow), so the serial pool calls are a PREFIX of the pool calls in row order. A slice cannot know
+  the other slices' counts; its recorder (the same ExpertRecorder, stop_at set after its own base rows) stops on its
+  own base + pool counts, a lower bound of the serial counts at every one of its calls, so it records a superset of
+  the serial prefix within its rows. merge_routing replays the serial rule over the slices' per-call counts in row
+  order and keeps exactly the serial prefix (hard error if a slice stopped before it: impossible by the bound).
+- coverage counts / record: n_base = sum of every base call's counts, counts = n_base + the kept pool calls' counts,
+  ntok likewise: integer sums, equal to the serial ones.
+- output stream rows: each slice writes its own rows (streamio rows=(r0, r1)); the batches are the serial ones.
+Resume: the plan (plan.json, the run's signature, parity, K, slices, the recording switches) is written once per layer
+step; a lead restarted inside the step reuses the partials of the same plan (their output rows are written: a partial
+is saved only after its writer closed) and redoes the rest; a slice whose claimer died is taken over (claims as the
+card workers' expert chunks, convert.claim_file). The merge reads only the partials: run twice, the same result.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+FORMAT = "fitq.capshard/1"
+COMP_FORMAT = "fitq.compshard/1"
+ACCUM_STATE_FILE = "accum_state.json"
+
+
+class AccumState(str, Enum):
+    ACTIVE = "active"
+    CORRUPT = "corrupt"
+    FINALIZED = "finalized"
+
+
+class AccumCorruptError(RuntimeError):
+    """Raised when a shared in-place Gram accumulator was left dirty by a crashed reducer."""
+
+
+def read_accum_state(d: Path) -> AccumState:
+    """Explicit state of a capture-shard directory's shared Gram accumulator."""
+    d = Path(d)
+    if (d / ".accum.corrupt").exists():
+        return AccumState.CORRUPT
+    p = d / ACCUM_STATE_FILE
+    if not p.exists():
+        return AccumState.ACTIVE
+    try:
+        raw = json.loads(p.read_text()).get("state", "active")
+        return AccumState(raw)
+    except (OSError, ValueError, KeyError):
+        return AccumState.CORRUPT
+
+
+def write_accum_state(d: Path, state: AccumState, reason: str = "") -> None:
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / ACCUM_STATE_FILE
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"state": state.value, "pid": os.getpid(), "reason": reason}, sort_keys=True))
+    os.replace(tmp, p)
+
+
+def mark_accum_corrupt(d: Path, reason: str = "") -> None:
+    """Atomically mark a capture-shard accumulator CORRUPT so lead/workers reset to a new epoch."""
+    try:
+        write_accum_state(d, AccumState.CORRUPT, reason=reason)
+    except OSError:
+        pass
+
+
+def slices(n: int, bs: int, k: int) -> list:
+    """rows [0, n) cut into k runs of whole batches of bs rows (the serial pass's batches: every run starts at a
+    multiple of bs, the last run ends at n); [[r0, r1], ...], empty runs possible when k exceeds the batches"""
+    nb = -(-n // bs)
+    cut = [min(n, (j * nb // k) * bs) for j in range(k + 1)]
+    return [[cut[j], cut[j + 1]] for j in range(k)]
+
+
+def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, stats: bool, inputs: bool,
+              spill: bool, stop_at: int | None, sig: str, *, up: bool = False, app: int | None = None,
+              epoch: int = 0) -> dict:
+    plan = {"format": FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs, "base": slices(n_base, bs, k),
+            "pool": slices(n_pool, bs, k), "stats": stats, "inputs": inputs, "spill": spill, "stop_at": stop_at,
+            "sig": sig, "epoch": int(epoch)}
+    if up:
+        plan["up"] = True
+    if app is not None:
+        plan["app"] = int(app)
+    return plan
+
+
+def make_comp_plan(l: int, parity: int, k: int, bs: int, n_rows: int, in_todo: bool, sig: str) -> dict:
+    return {"format": COMP_FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs,
+            "rows": slices(n_rows, bs, k), "in_todo": bool(in_todo), "sig": sig}
+
+
+def comp_dir(root: Path, l: int) -> Path:
+    return Path(root) / f"L{l:03d}.comp"
+
+
+def comp_done_path(d: Path, j: int) -> Path:
+    return Path(d) / f"s{j:03d}.done"
+
+
+def save_comp_done(d: Path, j: int, info: dict) -> None:
+    p = comp_done_path(d, j)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(info, sort_keys=True))
+    os.replace(tmp, p)
+
+
+def _shm_accum_dir(d: Path, plan: dict, est_bytes: int) -> Path:
+    """Choose shared-memory (/dev/shm) directory for the single in-place fp64 Gram accumulator when available
+    with >= est_bytes + 4 GiB free; otherwise fall back to `d / 'accum'` on the transient disk."""
+    shm = Path("/dev/shm")
+    if shm.is_dir():
+        try:
+            free_b = shutil.disk_usage(shm).free
+            if free_b >= est_bytes + (4 << 30):
+                return shm / f"fitq_capshard_{os.getuid()}_{plan['sig'][:12]}_L{plan['layer']:03d}_{plan_id(plan)[:8]}"
+        except OSError:
+            pass
+    return Path(d) / "accum"
+
+
+def _accum_loc_path(d: Path) -> Path:
+    return Path(d) / "accum.loc"
+
+
+_REDUCE_CHUNK_ELEMS = 32 * 1024 * 1024   # 256 MiB fp64 streaming buffer (pinned on CUDA)
+
+
+def _mmap_f64(path: Path, shape: tuple[int, ...], create_zero: bool) -> torch.Tensor:
+    n = 1
+    for s in shape:
+        n *= int(s)
+    nbytes = n * 8
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_zero or not path.exists() or path.stat().st_size != nbytes:
+        with open(path, "wb") as f:
+            f.truncate(nbytes)
+    t = torch.from_file(str(path), shared=True, size=n, dtype=torch.float64).view(*shape)
+    if create_zero:
+        t.zero_()
+    return t
+
+
+def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | None:
+    """Reduce slice `j`'s fp64 Gram sums (`hooks.H` and optional `utap.C` / `utap.N`) IN-PLACE into a single
+    shared accumulator (preferring `/dev/shm`, falling back to `d / 'accum'`) using per-matrix locks and a
+    256 MiB pinned streaming buffer so all K workers reduce different matrices in parallel without page-fault
+    thrashing or a global lock bottleneck.
+
+    Peak storage is 1x per layer (~15.3 GB on 33B) instead of Kx (~92 GB). Dirty sentinels are checked ONLY
+    while holding the corresponding `flock(LOCK_EX)` (auto-released by the OS on worker crash), guaranteeing
+    zero false positives while another worker is actively reducing and fail-closed detection if a worker crashes.
+    Frees GPU sum tensors as it goes. Returns the accumulator directory path (or None if the slice had no base tokens)."""
+    import fcntl
+
+    if hooks is None or not hooks.n:
+        return None
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    pid_hash = plan_id(plan)
+    est_bytes = sum(v.numel() * 8 for v in hooks.H.values())
+    if utap is not None:
+        est_bytes += sum(v.numel() * 8 for v in utap.C.values())
+        est_bytes += sum(v.numel() * 8 for v in utap.N.values())
+
+    # 1. Fast metadata init/check under .meta.lock (< 1 ms)
+    with open(d / ".meta.lock", "a") as mlk:
+        fcntl.flock(mlk, fcntl.LOCK_EX)
+        try:
+            if read_accum_state(d) != AccumState.ACTIVE:
+                raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
+            loc_p = _accum_loc_path(d)
+            if loc_p.exists():
+                adir = Path(loc_p.read_text().strip())
+            else:
+                adir = _shm_accum_dir(d, plan, est_bytes)
+                adir.mkdir(parents=True, exist_ok=True)
+                ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
+                ltmp.write_text(str(adir))
+                os.replace(ltmp, loc_p)
+
+            meta_p = adir / "meta.json"
+            if meta_p.exists():
+                meta = json.loads(meta_p.read_text())
+                if meta.get("plan") != pid_hash:
+                    raise AccumCorruptError(f"{adir}: accumulator plan mismatch")
+                if j in meta["slices"]:
+                    return adir
+                if list(hooks.leader.items()) != list(meta["leader"].items()) or list(hooks.H) != list(meta["keys"]):
+                    raise RuntimeError(f"capture slice {j}: leader map / statistics keys differ from first slice")
+                if meta["has_up"] and (utap is None or list(utap.C.keys()) != list(meta["up_keys"])):
+                    raise RuntimeError(f"capture slice {j}: upstream keys differ from first slice")
+            else:
+                meta = {
+                    "format": FORMAT,
+                    "plan": pid_hash,
+                    "keys": list(hooks.H.keys()),
+                    "shapes": {k: list(v.shape) for k, v in hooks.H.items()},
+                    "leader": dict(hooks.leader),
+                    "n": {k: 0 for k in hooks.H},
+                    "n_tok": 0,
+                    "has_up": bool(utap is not None and utap.C),
+                    "up_keys": list(utap.C.keys()) if (utap is not None and utap.C) else [],
+                    "up_shapes": {k: list(v.shape) for k, v in utap.C.items()} if (utap is not None and utap.C) else {},
+                    "up_n": {k: 0 for k in utap.C} if (utap is not None and utap.C) else {},
+                    "slices": [],
+                }
+                mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
+                mtmp.write_text(json.dumps(meta))
+                os.replace(mtmp, meta_p)
+        finally:
+            fcntl.flock(mlk, fcntl.LOCK_UN)
+
+    # 2. Per-matrix parallel streaming reduction with 1 reusable 256 MiB pinned buffer, staggered across slices
+    items: list[tuple[str, torch.Tensor, str, str]] = []
+    for idx, k in enumerate(meta["keys"]):
+        items.append((f"H_{idx:04d}", hooks.H[k], "H", k))
+    if meta["has_up"] and utap is not None:
+        for idx, k in enumerate(meta["up_keys"]):
+            items.append((f"C_{idx:04d}", utap.C[k], "C", k))
+            items.append((f"N_{idx:04d}", utap.N[k], "N", k))
+
+    # Sort largest matrices first, then rotate by slice index j so K workers hit different large matrices concurrently
+    items.sort(key=lambda x: x[1].numel(), reverse=True)
+    if items:
+        rot = int(j) % len(items)
+        items = items[rot:] + items[:rot]
+        max_n = max(t.numel() for _, t, _, _ in items)
+        use_pin = any(t.is_cuda for _, t, _, _ in items)
+        scratch = torch.empty(min(max_n, _REDUCE_CHUNK_ELEMS), dtype=torch.float64, pin_memory=use_pin)
+    else:
+        scratch = None
+
+    for tag, tensor, kind, key in items:
+        flat = tensor.detach().reshape(-1)
+        numel = flat.numel()
+        with open(adir / f"{tag}.lock", "a") as tlk:
+            fcntl.flock(tlk, fcntl.LOCK_EX)
+            try:
+                tdirty = adir / f"{tag}.dirty"
+                if tdirty.exists():
+                    raise AccumCorruptError(f"{adir}/{tag}: matrix accumulator left dirty by a crashed worker")
+                sl_p = adir / f"{tag}.slices.json"
+                done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
+                if int(j) not in done_s:
+                    first_mat = len(done_s) == 0
+                    tdirty.write_text(f"{os.getpid()}\n")
+                    mm = _mmap_f64(adir / f"{tag}.bin", (numel,), create_zero=False)
+                    for off in range(0, numel, _REDUCE_CHUNK_ELEMS):
+                        n_c = min(_REDUCE_CHUNK_ELEMS, numel - off)
+                        sub = scratch[:n_c]
+                        sub.copy_(flat[off:off + n_c])
+                        if first_mat:
+                            mm[off:off + n_c].copy_(sub)
+                        else:
+                            mm[off:off + n_c].add_(sub)
+                    del mm
+                    done_s.append(int(j))
+                    stmp = sl_p.with_name(f"{sl_p.name}.{os.getpid()}.tmp")
+                    stmp.write_text(json.dumps(done_s))
+                    os.replace(stmp, sl_p)
+                    tdirty.unlink(missing_ok=True)
+            finally:
+                fcntl.flock(tlk, fcntl.LOCK_UN)
+        # Release GPU tensor immediately once reduced
+        if kind == "H":
+            hooks.H[key] = None
+        elif kind == "C":
+            utap.C[key] = None
+        else:
+            utap.N[key] = None
+    del scratch
+
+    # 3. Record token counts & slice completion under .meta.lock (< 1 ms)
+    with open(d / ".meta.lock", "a") as mlk:
+        fcntl.flock(mlk, fcntl.LOCK_EX)
+        try:
+            meta_p = adir / "meta.json"
+            meta = json.loads(meta_p.read_text())
+            if int(j) not in meta["slices"]:
+                for k in meta["keys"]:
+                    meta["n"][k] += int(hooks.n[k])
+                meta["n_tok"] += int(hooks.total_tokens())
+                if meta["has_up"] and utap is not None:
+                    for k in meta["up_keys"]:
+                        meta["up_n"][k] += int(utap.n[k])
+                meta["slices"].append(int(j))
+                mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
+                mtmp.write_text(json.dumps(meta))
+                os.replace(mtmp, meta_p)
+            return adir
+        finally:
+            fcntl.flock(mlk, fcntl.LOCK_UN)
+
+
+def cleanup_accum(d: Path) -> None:
+    """Delete the shared Gram accumulator (whether in `/dev/shm` or under `d / 'accum'`) and its locator file."""
+    d = Path(d)
+    loc_p = _accum_loc_path(d)
+    if loc_p.exists():
+        try:
+            adir = Path(loc_p.read_text().strip())
+            if adir.exists():
+                shutil.rmtree(adir, ignore_errors=True)
+        except OSError:
+            pass
+        loc_p.unlink(missing_ok=True)
+    shutil.rmtree(d / "accum", ignore_errors=True)
+    (d / ".accum.corrupt").unlink(missing_ok=True)
+
+
+def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
+    """Finalize the shared in-place fp64 Gram accumulator into `hres` (`H`, `leader`, `n`, `n_tok`, and optional
+    `up: {k: {'C', 'N'}}`), then immediately delete the accumulator (freeing `/dev/shm` before rounding starts)."""
+    d = Path(d)
+    if read_accum_state(d) != AccumState.ACTIVE:
+        raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value}")
+    loc_p = _accum_loc_path(d)
+    if not loc_p.exists():
+        return None
+    adir = Path(loc_p.read_text().strip())
+    meta_p = adir / "meta.json"
+    if not meta_p.exists():
+        raise AccumCorruptError(f"{adir}: missing meta.json in shared Gram accumulator")
+    try:
+        if any(adir.glob("*.dirty")):
+            raise AccumCorruptError(f"{adir}: one or more matrix accumulators left dirty (crashed worker)")
+        meta = json.loads(meta_p.read_text())
+        if meta.get("plan") != plan_id(plan):
+            raise AccumCorruptError(f"{adir}: accumulator plan mismatch")
+        need_slices = {j for j, (r0, r1) in enumerate(plan["base"]) if r1 > r0}
+        have_slices = set(meta["slices"])
+        if need_slices != have_slices:
+            raise AccumCorruptError(f"{adir}: expected slices {sorted(need_slices)}, reduced {sorted(have_slices)}")
+        H_out = {}
+        for idx, k in enumerate(meta["keys"]):
+            sl_p = adir / f"H_{idx:04d}.slices.json"
+            if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
+                raise AccumCorruptError(f"{adir}/H_{idx:04d}: incomplete slice set")
+            buf = _mmap_f64(adir / f"H_{idx:04d}.bin", tuple(meta["shapes"][k]), create_zero=False)
+            H_out[k] = (buf.to(dev) / meta["n"][k]).float().cpu()
+            del buf
+        res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
+        if meta.get("has_up"):
+            up_out = {}
+            for idx, k in enumerate(meta["up_keys"]):
+                for pfx in ("C", "N"):
+                    sl_p = adir / f"{pfx}_{idx:04d}.slices.json"
+                    if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
+                        raise AccumCorruptError(f"{adir}/{pfx}_{idx:04d}: incomplete slice set")
+                cbuf = _mmap_f64(adir / f"C_{idx:04d}.bin", tuple(meta["up_shapes"][k]), create_zero=False)
+                nbuf = _mmap_f64(adir / f"N_{idx:04d}.bin", tuple(meta["up_shapes"][k]), create_zero=False)
+                n_k = meta["up_n"][k]
+                up_out[k] = {
+                    "C": (cbuf.to(dev) / n_k).float().cpu(),
+                    "N": (nbuf.to(dev) / n_k).float().cpu(),
+                }
+                del cbuf, nbuf
+            res["up"] = up_out
+        write_accum_state(d, AccumState.FINALIZED)
+        return res
+    except AccumCorruptError as e:
+        mark_accum_corrupt(d, str(e))
+        raise
+    finally:
+        cleanup_accum(d)
+
+
+def plan_id(plan: dict) -> str:
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+
+
+def layer_dir(root: Path, l: int, app: int | None = None) -> Path:
+    return Path(root) / (f"L{l:03d}.a{int(app):03d}" if app is not None else f"L{l:03d}")
+
+
+def part_path(d: Path, j: int) -> Path:
+    return Path(d) / f"s{j:03d}.pt"
+
+
+def read_plan(d: Path) -> dict | None:
+    try:
+        return json.loads((Path(d) / "plan.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _accum_healthy_for_resume(d: Path, plan: dict) -> bool:
+    """True when `d` holds a clean, reusable ACTIVE accumulator (or no reduced partials yet)."""
+    if read_accum_state(d) != AccumState.ACTIVE:
+        return False
+    if not plan.get("stats"):
+        return True
+    # Check if any existing partial already reduced into a shared accumulator
+    reduced_slices: set[int] = set()
+    for j in range(int(plan.get("k", 0))):
+        pp = part_path(d, j)
+        if not pp.exists():
+            continue
+        try:
+            obj = torch.load(pp, map_location="cpu", weights_only=False)
+        except Exception:
+            return False
+        if obj.get("plan") != plan_id(plan):
+            return False
+        if obj.get("reduced"):
+            reduced_slices.add(j)
+    if not reduced_slices:
+        return True
+    loc_p = _accum_loc_path(d)
+    if not loc_p.exists():
+        return False
+    try:
+        adir = Path(loc_p.read_text().strip())
+        meta_p = adir / "meta.json"
+        if not meta_p.exists() or any(adir.glob("*.dirty")):
+            return False
+        meta = json.loads(meta_p.read_text())
+        if meta.get("plan") != plan_id(plan):
+            return False
+        return reduced_slices.issubset(set(meta.get("slices") or []))
+    except (OSError, ValueError):
+        return False
+
+
+def open_plan(d: Path, plan: dict) -> bool:
+    """The lead's plan of a layer step in d: kept with its partials when d holds the same plan and a healthy ACTIVE
+    accumulator (a resumed step: True), otherwise d is emptied and the plan written atomically (False)."""
+    d = Path(d)
+    if read_plan(d) == plan and _accum_healthy_for_resume(d, plan):
+        return True
+    cleanup_accum(d)
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    write_accum_state(d, AccumState.ACTIVE)
+    tmp = d / f"plan.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(plan, sort_keys=True))
+    os.replace(tmp, d / "plan.json")
+    return False
+
+
+def save_partial(d: Path, j: int, obj: dict) -> None:
+    p = part_path(d, j)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, p)
+
+
+def load_partials(d: Path, plan: dict, hsum: "HessianSum | None" = None) -> list:
+    """the K partials of the plan, slice order; a partial of another plan is a hard error. hsum: each partial's
+    statistics sums are added to it as it is read and dropped from the returned partial (read through a memory map:
+    the sums of one slice are never copied whole into this process; Flash-Next: 3.9 GB per slice)"""
+    pid, parts = plan_id(plan), []
+    for j in range(plan["k"]):
+        p = torch.load(part_path(d, j), map_location="cpu", weights_only=False, mmap=True)
+        if p.get("format") != FORMAT or p.get("plan") != pid or p.get("slice") != j:
+            raise RuntimeError(f"{part_path(d, j)}: a partial of another plan than {d}/plan.json")
+        if hsum is not None:
+            hsum.add(p)
+            p["H"] = None
+        parts.append(p)
+    return parts
+
+
+def spill_dirs_used(d: Path, plan: dict) -> set:
+    """the spill directory names (under the capture directory) of the saved partials of this plan"""
+    pid, used = plan_id(plan), set()
+    for j in range(plan["k"]):
+        p = part_path(d, j)
+        if p.exists():
+            obj = torch.load(p, map_location="cpu", weights_only=False)
+            if obj.get("plan") == pid and obj.get("calls") is not None and "dir" in obj["calls"]:
+                used.add(obj["calls"]["dir"])
+    return used
+
+
+class CallLog:
+    """A slice's per-batch record of its ExpertRecorder: before(): the recorder's own test, made before the batch's
+    forward, whether it will take the batch's expert call; after(part): exactly that many calls were recorded (one
+    expert call per layer forward, else a hard error) and the call's tokens kept; part = 'base' | 'pool'."""
+
+    def __init__(self, recd):
+        self.recd = recd
+        self.ntok = {"base": [], "pool": []}
+        self.batches = {"base": 0, "pool": 0}
+
+    def before(self) -> None:
+        r = self.recd
+        if r is not None:
+            self.takes = r.stop_at is None or int(r.counts.min()) < r.stop_at
+            self.c0, self.n0 = len(r.per_call), r.ntok
+
+    def after(self, part: str) -> None:
+        r = self.recd
+        self.batches[part] += 1
+        if r is None:
+            return
+        got = len(r.per_call) - self.c0
+        if got != int(self.takes):
+            raise RuntimeError(f"capture slice: {got} recorded expert calls in one batch, {int(self.takes)} expected "
+                               f"(one expert call per layer forward)")
+        if got:
+            self.ntok[part].append(r.ntok - self.n0)
+
+
+def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *, reduced: bool = False, **extra) -> dict:
+    """slice j's partial: the statistics hooks' fp64 sums (omitted when `reduced=True`, already accumulated into the
+    shared in-place accumulator), token counts and leader map (host copies), the recorder's per-call counts and tokens
+    split into base / pool, its calls (the shard entries of its spill directory, or the tensors) and the number of pool
+    batches it forwarded"""
+    kb = len(log.ntok["base"])
+    pc = recd.per_call if recd is not None else []
+    calls = None
+    if recd is not None and plan["inputs"]:
+        if spill is not None:   # the merged index names them '<spill dir>/<file>'
+            calls = {"dir": Path(spill).name, "base": recd.calls.shards[:kb], "pool": recd.calls.shards[kb:]}
+        else:
+            calls = {"base": recd.calls[:kb], "pool": recd.calls[kb:]}
+    return dict({"format": FORMAT, "plan": plan_id(plan), "slice": j,
+                 "reduced": bool(reduced),
+                 "H": ({} if reduced or hooks is None else {k: v.cpu() for k, v in hooks.H.items()}),
+                 "n": dict(hooks.n) if hooks is not None else {},
+                 "n_tok": hooks.total_tokens() if hooks is not None else 0,
+                 "leader": dict(hooks.leader) if hooks is not None else {},
+                 "base_per_call": pc[:kb], "base_ntok": log.ntok["base"], "pool_per_call": pc[kb:],
+                 "pool_ntok": log.ntok["pool"], "pool_calls": log.batches["pool"], "calls": calls}, **extra)
+
+
+class HessianSum:
+    """HessianHooks.result() of the whole pass from the slices' sums: add(partial) in slice order (fp64 additions),
+    result(dev) = (v / n).float() on dev, as the serial pass divides its fp64 sums on its own device (a card divides by
+    a scalar as a multiplication by its reciprocal, the CPU as a division)"""
+
+    def __init__(self):
+        self.H = self.n = self.leader = None
+        self.n_tok = 0
+        self.j = -1
+
+    def add(self, p: dict) -> None:
+        self.j += 1
+        if not p["n"]:   # a slice without base rows (or a layer without statistics)
+            return
+        self.n_tok += int(p.get("n_tok") or max(p["n"].values(), default=0))
+        if self.H is None:
+            self.leader, self.n = dict(p["leader"]), dict(p["n"])
+            self.H = {k: v.clone() for k, v in p["H"].items()}
+            return
+        if list(p["leader"].items()) != list(self.leader.items()) or list(p["H"]) != list(self.H):
+            raise RuntimeError(f"capture slice {p.get('slice', self.j)}: leader map / statistics keys differ from the "
+                               f"first slice's (statistics identity)")
+        for k, v in p["H"].items():
+            self.H[k] += v
+            self.n[k] += p["n"][k]
+
+    def result(self, dev) -> dict | None:
+        if self.H is None:
+            return None
+        return {"H": {k: (v.to(dev) / self.n[k]).float().cpu() for k, v in self.H.items()},
+                "leader": self.leader, "n": self.n, "n_tok": self.n_tok}
+
+
+def merge_hessians(parts: list, dev) -> dict | None:
+    """HessianSum over partials that still hold their sums"""
+    s = HessianSum()
+    for p in parts:
+        s.add(p)
+    return s.result(dev)
+
+
+def merge_routing(parts: list, E: int, stop_at: int | None) -> SimpleNamespace:
+    """The ExpertRecorder of the serial pass, rebuilt from the slices: per_call = the base calls' counts (row order),
+    counts / ntok after the pool, stop_at; n_base / ntok_base after the base rows; keep[j] = slice j's pool calls the
+    serial recorder takes (a prefix of the slice's recorded ones)."""
+    base_pc = [t for p in parts for t in p["base_per_call"]]
+    n_base = torch.zeros(E, dtype=torch.long)
+    for t in base_pc:
+        n_base += t
+    ntok_base = sum(t for p in parts for t in p["base_ntok"])
+    counts, ntok, keep, stopped = n_base.clone(), ntok_base, [], stop_at is None
+    for j, p in enumerate(parts):
+        pc, pt, kj = p["pool_per_call"], p["pool_ntok"], 0
+        while not stopped:
+            if int(counts.min()) >= stop_at:
+                stopped = True
+                break
+            if kj == len(pc):
+                if p["pool_calls"] > len(pc):
+                    raise RuntimeError(f"capture slice {j}: stopped recording at its pool call {kj} of "
+                                       f"{p['pool_calls']}, the serial recorder takes it (counts min "
+                                       f"{int(counts.min())} < {stop_at})")
+                break
+            counts += pc[kj]
+            ntok += pt[kj]
+            kj += 1
+        keep.append(kj)
+    return SimpleNamespace(per_call=base_pc, n_base=n_base, ntok_base=ntok_base, counts=counts, ntok=ntok,
+                           stop_at=stop_at, keep=keep)
+
+
+def merge_calls(parts: list, keep: list, capd: Path):
+    """the recorded calls in the serial order: every slice's base calls, then each slice's first keep[j] pool calls.
+    In memory (lists): a list. Spilled: a capture.SpilledCalls over the slices' shard directories under capd (its
+    index names each shard as '<spill dir>/<file>'). None: the layer records no calls (forwarded only)."""
+    from fitq.convert.capture import SpilledCalls
+    got = [p["calls"] for p in parts]
+    if all(c is None for c in got):
+        return None
+    if any(c is None for c in got):
+        raise RuntimeError("capture slices: some recorded calls, some not")
+    if all("dir" in c for c in got):
+        sh = [dict(e, file=f"{c['dir']}/{e['file']}") for c in got for e in c["base"]]
+        sh += [dict(e, file=f"{c['dir']}/{e['file']}") for c, kj in zip(got, keep) for e in c["pool"][:kj]]
+        return SpilledCalls(Path(capd), sh)
+    if any("dir" in c for c in got):
+        raise RuntimeError("capture slices: spilled and in-memory calls mixed")
+    return [x for c in got for x in c["base"]] + [x for c, kj in zip(got, keep) for x in c["pool"][:kj]]
+
+
+def drop_unkept(parts: list, keep: list, capd: Path) -> int:
+    """the shard files of pool calls the serial recorder does not take (slices' surplus past the serial prefix):
+    deleted (no index names them); bytes freed"""
+    freed = 0
+    for p, kj in zip(parts, keep):
+        c = p["calls"]
+        if c is None or "dir" not in c:
+            continue
+        for e in c["pool"][kj:]:
+            f = Path(capd) / c["dir"] / e["file"]
+            if f.exists():
+                freed += f.stat().st_size
+                f.unlink()
+    return freed
+
+
+def prune_spill(capd: Path, name: str, used: set, alive) -> list:
+    """step `name`'s shard directories in capd (<name>.spill.<pid>.<ns>, capture.spill_dir) that no saved partial
+    names (`used`) and whose writer is gone (alive(pid) False; this process's own count as gone): deleted; their
+    names. A live process may still be capturing a slice into its own directory."""
+    gone = []
+    for p in sorted(Path(capd).glob(f"{name}.spill.*")):
+        try:
+            pid = int(p.name.split(".")[2])
+        except (IndexError, ValueError):
+            pid = None
+        if p.name not in used and (pid is None or pid == os.getpid() or not alive(pid)):
+            shutil.rmtree(p, ignore_errors=True)
+            gone.append(p.name)
+    return gone

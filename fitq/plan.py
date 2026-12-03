@@ -1,0 +1,518 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Header-only FITQ quantization planner (``fitq plan``).
+
+Inspects ONLY ``config.json`` and ``*.safetensors`` headers (zero weight bytes loaded, zero GPU needed)
+and prints a plain-English sizing, VRAM, KV cache, width-breakdown, TP-compatibility, and conversion-resource plan.
+
+Examples:
+    fitq plan --model /path/to/model --vram 24GB --context 32k --users 1
+    fitq plan --model /path/to/model --vram 64GiB --cards 2 --context 128k --users 8 --kv-dtype q8
+    fitq plan --model /path/to/model --target-gb 18.6 --context 128k --users 1
+    fitq plan --model /path/to/model --bpw 4.0 --prefer-speed --json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from fitq.budget import automap
+from fitq.budget import memory as mem
+from fitq.format.codes import parse_bits
+from fitq.format.hadamard import validate_tp_safe
+
+
+class PlanError(ValueError):
+    """Hard refusal for invalid ``fitq plan`` arguments or impossible targets."""
+
+
+def _bits_arg(raw: str) -> int | float:
+    try:
+        return parse_bits(raw)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def _positive_int_arg(raw: str) -> int:
+    try:
+        v = int(raw)
+        return validate_tp_safe(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def add_targeting_arguments(
+    p: argparse.ArgumentParser,
+    *,
+    hw_group: argparse._ArgumentGroup | None = None,
+    opt_group: argparse._ArgumentGroup | None = None,
+    adv_group: argparse._ArgumentGroup | None = None,
+) -> None:
+    """Attach hardware-neutral memory, KV, vision/MTP, TP, and allocation flags shared by ``plan`` and ``quantize``."""
+    g_hw = hw_group if hw_group is not None else p.add_argument_group("Target Serving Hardware / Size")
+    g_opt = opt_group if opt_group is not None else p.add_argument_group("Options")
+    g_adv = adv_group if adv_group is not None else p.add_argument_group("Advanced")
+
+    g_hw.add_argument("--vram", default=None, metavar="SIZE",
+                      help="Target GPU VRAM per card (e.g. 24GB, 24GiB, 64GiB; bare number = GiB)")
+    g_hw.add_argument("--cards", type=_positive_int_arg, default=1, metavar="N",
+                      help="Number of GPUs to serve on / TP ranks (default: 1; automatically sets --tp-safe N when N > 1)")
+    g_hw.add_argument("--context", default=None, metavar="TOKENS",
+                      help="Context length per user (e.g. 32k, 128k, 1M; required with --vram in 'fitq quantize', optional preview menu in 'fitq plan')")
+    g_hw.add_argument("--users", type=_positive_int_arg, default=1, metavar="U",
+                      help="Concurrent users / sequences (default: 1)")
+    g_hw.add_argument("--kv-dtype", choices=["bf16", "q8"], default="bf16",
+                      help="KV cache dtype: bf16 (default) or q8")
+    g_hw.add_argument("--target-gb", type=float, default=None,
+                      help="Target on-disk size in GB (1e9 bytes; mixed-width FITQ auto-allocation)")
+    g_hw.add_argument("--bpw", type=float, default=None,
+                      help="Target average bits per weight (2.0..8.0; mixed-width FITQ auto-allocation)")
+
+    g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default="standard",
+                       help="Calibration quality tier: fast (one-sided), standard (default two-sided), max (standard + sensitivity)")
+    g_opt.add_argument("--prefer-speed", action="store_true",
+                       help="MoE only: cap always-read non-expert layers at t6 with mild active-read weight (refused on dense)")
+
+    g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="{2,2.5,3,3.5,4,5,6}",
+                       help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
+    g_adv.add_argument("--reserve", default="2.0GiB", metavar="SIZE",
+                       help="Per-card safety reserve; raise to leave extra VRAM for on-GPU prompt/prefix caches (default: 2.0GiB)")
+    g_adv.add_argument("--drafter", default="none", metavar="none|t6|bf16|SIZE",
+                       help="Optional speculative drafter VRAM footprint: none (default), t6, bf16, or explicit size (e.g. 1.2GiB)")
+    g_adv.add_argument("--include-vision-vram", action="store_true",
+                       help="Count vision-tower weights inside GPU VRAM budget (default: text-only GPU VRAM)")
+    g_adv.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",
+                       help="Vision-tower weights on VLMs: omit | int8 (default, int8row) | exact")
+    g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="omit",
+                       help="Built-in MTP drafting block: omit (default) | keep (packed4)")
+    g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
+                       help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
+    g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
+                       help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
+    g_adv.add_argument("--model-settings", default=None, metavar="FILE",
+                       help="Optional explicit model settings JSON path")
+    # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
+    p.add_argument("--alloc", choices=list(automap.VALID_ALLOC), default=None, help=argparse.SUPPRESS)
+
+
+def parse_targeting_options(a: argparse.Namespace) -> dict:
+    """Parse and validate shared targeting options into normalized numeric values."""
+    context_explicit = a.context is not None
+    try:
+        vram_gib = mem.parse_vram_gib(a.vram) if a.vram is not None else None
+        reserve_gib = mem.parse_vram_gib(a.reserve)
+        context_tokens = mem.parse_context(a.context) if context_explicit else 4096
+        mem.drafter_footprint_gib(a.drafter)
+    except ValueError as e:
+        raise PlanError(str(e)) from None
+
+    cards = int(a.cards)
+    users = int(a.users)
+    tp_safe = int(a.tp_safe) if a.tp_safe is not None else cards
+    if a.alloc is not None:
+        eff_alloc = a.alloc
+        if a.quality == "max" and a.sensitivity is not None:
+            eff_alloc = "sensitivity"
+    elif a.sensitivity is not None:
+        eff_alloc = "sensitivity"
+    else:
+        eff_alloc = "fast"
+
+    return {
+        "vram_gib": vram_gib,
+        "cards": cards,
+        "context_tokens": context_tokens,
+        "context_explicit": context_explicit,
+        "users": users,
+        "kv_dtype": a.kv_dtype,
+        "reserve_gib": reserve_gib,
+        "drafter": a.drafter,
+        "include_vision_vram": bool(a.include_vision_vram),
+        "target_gb": a.target_gb,
+        "bpw": a.bpw,
+        "bits": a.bits,
+        "prefer_speed": bool(a.prefer_speed),
+        "vision": a.vision,
+        "mtp": a.mtp,
+        "tp_safe": tp_safe,
+        "alloc": eff_alloc,
+        "sensitivity": a.sensitivity,
+        "quality": a.quality,
+        "model_settings": a.model_settings,
+    }
+
+
+DEFAULT_CONTEXT_MENU: tuple[int, ...] = (32768, 65536, 131072, 262144)
+
+
+def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
+    """Validate model-wide inputs and flag exclusivity before running single-plan or context-menu sizing."""
+    if not model_path.is_dir() or not (model_path / "config.json").is_file():
+        raise PlanError(f"--model {model_path}: directory with config.json not found")
+    spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
+    if spec_count > 1:
+        raise PlanError("give at most one of --vram, --target-gb, --bpw, or --bits")
+    if opts.get("alloc") == "sensitivity" and not opts.get("sensitivity"):
+        raise PlanError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
+    if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():
+        raise PlanError(f"--sensitivity {opts['sensitivity']}: path not found")
+    if opts.get("vram_gib") is not None and opts["vram_gib"] <= 0:
+        raise PlanError(f"--vram must be > 0, got {opts['vram_gib']}")
+    if opts.get("target_gb") is not None and opts["target_gb"] <= 0:
+        raise PlanError(f"--target-gb must be > 0, got {opts['target_gb']}")
+    if opts.get("bpw") is not None and opts["bpw"] <= 0:
+        raise PlanError(f"--bpw must be > 0, got {opts['bpw']}")
+    if opts.get("cards", 1) < 1:
+        raise PlanError(f"--cards must be >= 1, got {opts['cards']}")
+    if opts.get("users", 1) < 1:
+        raise PlanError(f"--users must be >= 1, got {opts['users']}")
+
+
+def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int, ...] = DEFAULT_CONTEXT_MENU) -> dict:
+    """Compute a multi-context tradeoff menu when ``fitq plan --vram`` is run without ``--context``."""
+    model_path = Path(model_dir)
+    _validate_plan_inputs(model_path, opts)
+    try:
+        info = automap.inspect_model(model_path, model_settings=opts["model_settings"])
+    except (automap.AutoMapError, ValueError, OSError) as e:
+        raise PlanError(str(e)) from None
+    if opts.get("prefer_speed") and not info.get("is_moe"):
+        raise PlanError("--prefer-speed is only supported on MoE models (not dense models)")
+    if opts.get("sensitivity") is not None:
+        try:
+            automap._load_sensitivity_costs(
+                Path(opts["sensitivity"]),
+                info["units"],
+                head_unit=info.get("lm_head_unit"),
+                st=info.get("settings"),
+            )
+        except (automap.AutoMapError, ValueError, OSError) as e:
+            raise PlanError(str(e)) from None
+    rows: list[dict] = []
+    for ctx in contexts:
+        sub_opts = {**opts, "context_tokens": int(ctx), "context_explicit": True}
+        try:
+            p = compute_plan(model_path, sub_opts)
+            s = p["summary"]
+            sv = s["serving_vram"]
+            fits_flag = bool(sv.get("fits", True))
+            if not fits_flag:
+                rows.append({
+                    "context": int(ctx),
+                    "fits": False,
+                    "reason": (
+                        f"total {sv['total_per_card_gib']:.2f} GiB/card exceeds --vram {opts['vram_gib']:g} GiB/card"
+                    ),
+                    "disk_gb": s["disk_gb"],
+                    "weights_per_card_gib": sv["weights_per_card_gib"],
+                    "kv_gib_per_card": sv["kv_gib_per_card"],
+                    "state_gib_per_card": sv["state_gib_per_card"],
+                    "total_per_card_gib": sv["total_per_card_gib"],
+                })
+            else:
+                rows.append({
+                    "context": int(ctx),
+                    "fits": True,
+                    "disk_gb": s["disk_gb"],
+                    "text_gpu_vram_gib": s["text_gpu_vram_gib"],
+                    "weights_per_card_gib": sv["weights_per_card_gib"],
+                    "kv_gib_per_card": sv["kv_gib_per_card"],
+                    "state_gib_per_card": sv["state_gib_per_card"],
+                    "total_per_card_gib": sv["total_per_card_gib"],
+                    "predicted_bpw": s["predicted_bpw"],
+                    "code_shares": s["code_shares"],
+                    "needs_lowbit": s["needs_lowbit"],
+                })
+        except PlanError as e:
+            rows.append({"context": int(ctx), "fits": False, "reason": str(e)})
+    return {
+        "format": "fitq-plan-menu/1",
+        "model": str(model_path),
+        "vram_gib": opts["vram_gib"],
+        "cards": opts["cards"],
+        "users": opts["users"],
+        "kv_dtype": opts["kv_dtype"],
+        "reserve_gib": opts["reserve_gib"],
+        "rows": rows,
+    }
+
+
+def format_context_menu(menu: dict) -> str:
+    """Render a plain-English multi-context tradeoff table for ``fitq plan --vram`` without ``--context``."""
+    lines = [
+        f"FITQ Context Tradeoff Menu (--vram {menu['vram_gib']:g} GiB x {menu['cards']} card(s), "
+        f"users={menu['users']}, kv={menu['kv_dtype']}, reserve={menu['reserve_gib']:g} GiB)",
+        "=" * 84,
+        f"  {'Context':>8s} | {'Disk GB':>8s} | {'Weights/GPU':>11s} | {'KV+State/GPU':>12s} | {'Trunk bpw':>9s} | Notes",
+        "-" * 84,
+    ]
+    for r in menu["rows"]:
+        ctx_lbl = f"{r['context'] // 1024}K" if r["context"] % 1024 == 0 else str(r["context"])
+        if r["fits"]:
+            kv_st = r["kv_gib_per_card"] + r["state_gib_per_card"]
+            note = "needs --allow-lowbit (<3b)" if r.get("needs_lowbit") else "fits cleanly"
+            lines.append(
+                f"  {ctx_lbl:>8s} | {r['disk_gb']:8.2f} | {r['weights_per_card_gib']:8.2f} GiB | "
+                f"{kv_st:9.2f} GiB | {r['predicted_bpw']:9.2f} | {note}"
+            )
+        else:
+            lines.append(f"  {ctx_lbl:>8s} | {'—':>8s} | {'—':>11s} | {'—':>12s} | {'—':>9s} | does not fit")
+    lines += [
+        "=" * 84,
+        "Pick a context length and pass --context <TOKENS> (e.g. --context 128k) to lock a plan or run 'fitq quantize'.",
+    ]
+    return "\n".join(lines)
+
+
+def compute_plan(model_dir: Path | str, opts: dict) -> dict:
+    """Compute a complete header-only plan dict (width_map + memory/VRAM/TP/conversion summary)."""
+    model_path = Path(model_dir)
+    _validate_plan_inputs(model_path, opts)
+    spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
+
+    # Default to 4.0 bpw when user runs `fitq plan --model M` with no explicit size target
+    bpw = opts["bpw"]
+    target_gb = opts["target_gb"]
+    vram_gib = opts["vram_gib"]
+    uniform_bits = opts["bits"]
+    if spec_count == 0:
+        bpw = 4.0
+
+    try:
+        gen = automap.generate(
+            model_path,
+            bpw=bpw,
+            target_gb=target_gb,
+            vram_gib=vram_gib,
+            uniform_bits=uniform_bits,
+            cards=opts["cards"],
+            context_tokens=opts["context_tokens"],
+            users=opts["users"],
+            kv_dtype=opts["kv_dtype"],
+            reserve_gib=opts["reserve_gib"],
+            drafter=opts["drafter"],
+            include_vision_vram=opts["include_vision_vram"],
+            vision=opts["vision"],
+            mtp=opts["mtp"],
+            prefer_speed=opts["prefer_speed"],
+            tp_safe=opts["tp_safe"],
+            alloc=opts["alloc"],
+            sensitivity_dir=opts["sensitivity"],
+            model_settings=opts["model_settings"],
+            quality=opts["quality"],
+        )
+    except (automap.AutoMapError, ValueError) as e:
+        raise PlanError(str(e)) from None
+
+    return {
+        "format": "fitq-plan/1",
+        "model": str(model_path),
+        "uniform_bits": opts["bits"],
+        "quality": opts["quality"],
+        "summary": gen["summary"],
+        "width_map": gen["width_map"],
+    }
+
+
+def format_plan_table(plan: dict) -> str:
+    """Render a crisp, plain-English human-readable plan table."""
+    s = plan["summary"]
+    sv = s["serving_vram"]
+    ce = s["conversion_resources"]
+
+    arch_kind = "MoE" if s["is_moe"] else "Dense"
+    vis_note = (
+        f"includes {s['vision_disk_gb']:.2f} GB vision ({s['vision_mode']})"
+        if s["has_vision"] and s["vision_mode"] != "omit"
+        else ("vision omitted" if s["has_vision"] else "text-only model")
+    )
+    kv_layout = "replicated per card (MLA)" if sv["kv_replicated"] else (
+        f"sharded across {sv['cards']} cards" if sv["cards"] > 1 else "single card"
+    )
+    tp_str = ", ".join(f"TP={n}" for n in s["native_tp"])
+    codes_str = ", ".join(f"{k} {v * 100:.1f}%" for k, v in s["code_shares"].items())
+
+    lines = [
+        f"FITQ Quantization Plan ({arch_kind}, {s['n_layers']} layers, {s['total_params'] / 1e9:.2f}B params)",
+        "=" * 74,
+        f"  {'On-disk size (calculated):':30s} {s['disk_gb']:7.2f} GB  ({vis_note})",
+        f"  {'Average width (trunk):':30s} {s['predicted_bpw']:7.2f} bpw  (total {s['predicted_total_bpw']:.2f} bpw)",
+        f"  {'Width breakdown:':30s} {codes_str}",
+        f"  {'Allocator / quality:':30s} {s['alloc']} ({s['allocation_source']}) / {plan['quality']}"
+        + (" / prefer-speed" if s["prefer_speed"] else ""),
+        "-" * 74,
+        f"  Serving GPU VRAM estimate (per card, {sv['cards']} card(s), prompt_rows={sv['prompt_rows']}):",
+        (
+            f"  {'  GPU weights:':30s} {sv['weights_per_card_gib']:7.2f} GiB  (total text+vision weights {sv['weights_total_gib']:.2f} GiB)"
+            if (sv.get("include_vision_vram") and sv.get("vision_vram_gib", 0.0) > 0.0)
+            else f"  {'  Text GPU weights:':30s} {sv['weights_per_card_gib']:7.2f} GiB  (total text weights {s['text_gpu_vram_gib']:.2f} GiB)"
+        ),
+        f"  {'  KV cache (' + sv['kv_dtype'] + '):':30s} {sv['kv_gib_per_card']:7.2f} GiB  ({kv_layout})",
+        f"  {'  Per-user fixed state:':30s} {sv['state_gib_per_card']:7.2f} GiB",
+        f"  {'  Drafter footprint:':30s} {sv['drafter_gib_per_card']:7.2f} GiB",
+        f"  {'  Runtime + prompt scratch:':30s} {sv['runtime_scratch_gib']:7.2f} GiB",
+        f"  {'  Safety reserve:':30s} {sv['reserve_gib']:7.2f} GiB",
+        f"  {'  Total VRAM per card:':30s} {sv['total_per_card_gib']:7.2f} GiB  (active usage {sv['used_per_card_gib']:.2f} GiB)",
+        "-" * 74,
+        f"  {'Native TP compatibility:':30s} {tp_str}  (--tp-safe {s['tp_safe']})",
+        f"  {'Active read / token (1u / 8u):':30s} {s['active_read_gb_1u']:.2f} GB / {s['active_read_gb_8u']:.2f} GB",
+        "-" * 74,
+        "  Estimated conversion-time resources (calculated):",
+        f"  {'  Host RAM:':30s} ~{ce['estimated_host_ram_gib']:.1f} GiB",
+        f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
+        f"  {'  Transient scratch disk:':30s} ~{ce['estimated_scratch_disk_gb']:.1f} GB",
+        "=" * 74,
+    ]
+    return "\n".join(lines)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="fitq plan",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    g_model = p.add_argument_group("Model")
+    g_model.add_argument("--model", required=True, help="HuggingFace model directory (config.json + safetensors)")
+    g_hw = p.add_argument_group("Target Serving Hardware / Size")
+    g_opt = p.add_argument_group("Options")
+    g_adv = p.add_argument_group("Advanced")
+    add_targeting_arguments(p, hw_group=g_hw, opt_group=g_opt, adv_group=g_adv)
+    g_opt.add_argument("--write-map", default=None, metavar="FILE", help="Optional path to write the planned qf-widthmap/1 JSON")
+    g_opt.add_argument("--json", action="store_true", dest="as_json", help="Emit full plan as JSON")
+    return p
+
+
+def _fetch_hf_headers_only(repo_id: str) -> Path:
+    """Fetch ONLY config.json + safetensors header metadata for a Hugging Face Hub repo (zero weight shards)."""
+    try:
+        from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+    except ImportError as e:
+        raise PlanError(
+            f"--model {repo_id!r}: local directory not found and huggingface_hub is not installed "
+            f"(pip install huggingface_hub or pass a local model directory)"
+        ) from e
+
+    # Fast path: if the full checkpoint is already cached locally, use it with zero network I/O
+    try:
+        cached = snapshot_download(repo_id=repo_id, local_files_only=True)
+        cp = Path(cached)
+        idx_p = cp / "model.safetensors.index.json"
+        if idx_p.is_file():
+            wmap = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map") or {}
+            shard_names = set(wmap.values())
+            has_shards = bool(shard_names) and all((cp / s).is_file() for s in shard_names)
+        else:
+            has_shards = any(cp.glob("*.safetensors"))
+        if (cp / "config.json").is_file() and has_shards:
+            return cp
+    except Exception:
+        pass
+
+    cache_root = Path(os.environ.get("FITQ_CACHE_DIR") or (Path.home() / ".cache" / "fitq")) / "hub_headers"
+    safe_name = repo_id.replace("/", "__")
+    out_dir = cache_root / safe_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[fitq] fetching headers only for Hugging Face model {repo_id!r}...", file=sys.stderr, flush=True)
+    try:
+        api = HfApi()
+        sf_meta = api.get_safetensors_metadata(repo_id=repo_id)
+        tensors: dict[str, dict] = {}
+        files_meta = getattr(sf_meta, "files_metadata", None) or {}
+        for _fname, fmeta in files_meta.items():
+            tmap = getattr(fmeta, "tensors", None) or {}
+            for tname, tinfo in tmap.items():
+                shape = [int(d) for d in (getattr(tinfo, "shape", None) or [])]
+                dtype = str(getattr(tinfo, "dtype", None) or "BF16")
+                tensors[str(tname)] = {"shape": shape, "dtype": dtype}
+        if not tensors:
+            raise ValueError("safetensors metadata returned 0 tensors")
+
+        cfg_src = Path(hf_hub_download(repo_id=repo_id, filename="config.json"))
+        (out_dir / "config.json").write_bytes(cfg_src.read_bytes())
+        for opt_name in ("hf_quant_config.json", "quantize_config.json", "tokenizer_config.json"):
+            try:
+                opt_src = Path(hf_hub_download(repo_id=repo_id, filename=opt_name))
+                (out_dir / opt_name).write_bytes(opt_src.read_bytes())
+            except Exception:
+                pass
+        (out_dir / ".fitq_safetensors_headers.json").write_text(
+            json.dumps({"repo_id": repo_id, "tensors": tensors}, sort_keys=True),
+            encoding="utf-8",
+        )
+        return out_dir
+    except Exception as e:
+        raise PlanError(
+            f"--model {repo_id!r}: failed to fetch headers-only metadata from Hugging Face Hub ({e})"
+        ) from None
+
+
+def resolve_model_dir(spec: str | Path, *, headers_only: bool = False) -> Path:
+    """Resolve a local model directory OR a Hugging Face Hub repo ID (``org/model``) to a local directory.
+
+    When ``headers_only=True`` (used by ``fitq plan``), fetches ONLY ``config.json`` and safetensors tensor
+    metadata without downloading multi-GB weight shards.
+    """
+    raw = str(spec).strip()
+    p = Path(raw).expanduser()
+    if p.is_dir():
+        return p
+    # Check if spec looks like a Hugging Face Hub repo ID (org/repo, no leading path prefix)
+    if (
+        "/" in raw
+        and raw.count("/") == 1
+        and not raw.startswith(("/", ".", "~"))
+        and all(part and not part.startswith(".") for part in raw.split("/"))
+    ):
+        if headers_only:
+            return _fetch_hf_headers_only(raw)
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as e:
+            raise PlanError(
+                f"--model {raw!r}: local directory not found and huggingface_hub is not installed "
+                f"(pip install huggingface_hub or pass a local model directory)"
+            ) from e
+        try:
+            print(f"[fitq] resolving Hugging Face model {raw!r}...", file=sys.stderr, flush=True)
+            local = snapshot_download(repo_id=raw)
+            return Path(local)
+        except Exception as e:
+            raise PlanError(f"--model {raw!r}: failed to download from Hugging Face Hub: {e}") from None
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = parser().parse_args(argv)
+    try:
+        model_dir = resolve_model_dir(a.model, headers_only=True)
+        opts = parse_targeting_options(a)
+        _validate_plan_inputs(model_dir, opts)
+        if opts["vram_gib"] is not None and not opts["context_explicit"]:
+            if a.write_map:
+                raise PlanError("--write-map with --vram requires an explicit --context (e.g. --context 128k)")
+            menu = compute_context_menu(model_dir, opts)
+            if a.as_json:
+                print(json.dumps(menu, indent=2))
+            else:
+                print(format_context_menu(menu))
+            return 0
+        plan = compute_plan(model_dir, opts)
+        if a.write_map:
+            automap.write_width_map(plan["width_map"], Path(a.write_map))
+    except (PlanError, OSError) as e:
+        print(f"fitq plan: {e}", file=sys.stderr)
+        return 2
+    if a.as_json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(format_plan_table(plan))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

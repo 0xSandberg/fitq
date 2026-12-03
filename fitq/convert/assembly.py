@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Final FITQ container assembly: table encoding, ends quantization, sidecars, DirectWriter/WritePool, and verification."""
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+from fitq.convert.cli_args import exact_stored, fp32_ieee, vision_record
+from fitq.convert.runtime.version import deploy_record, version as converter_version
+from fitq.convert.sources import pathfree
+from fitq.format.codes import CodeChoice
+from fitq.format.container import (
+    STATS_NAME,
+    WEIGHTS_NAME,
+    DirectWriter,
+    Names,
+    WritePool,
+    copy_source_files,
+    read as fitq_read,
+    source_files_meta,
+    write_stats_sidecar,
+)
+from fitq.format.records import ExactTensor
+
+
+def table_key(k: str, unique_leaf: bool) -> str:
+    """Short unique part key for a host-side lookup table tensor."""
+    return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
+
+
+def encode_tables(
+    arch,
+    st,
+    tables: list[str],
+    a,
+    dev: str,
+    clock,
+    chunk_store_cls,
+    log,
+) -> bool:
+    """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
+    unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
+    if a.table != "exact" and tables:
+        import numpy as np
+        from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows, packed_rows
+        tstore = chunk_store_cls("TABLE")
+        with clock.phase("rounding"):
+            for k in tables:
+                key = table_key(k, unique_leaf)
+                if (tstore.dir / f"{key}.pt").exists():
+                    continue
+                tstore.before()
+                c = a.table_choice
+                sh = arch.ck.shape(k)
+                if len(sh) == 2:
+                    if k in arch.ck.blocks:
+                        blk_src = arch.ck.blocks[k]
+                        def _read_rows(r0: int, r1: int, _src=blk_src):
+                            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+                    else:
+                        mm = arch.ck.memmap(k)
+                        dt = arch.ck.dtype(k)
+                        def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
+                            t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
+                            return t.view(torch.bfloat16) if _dt == "BF16" else t
+                    trec = encode_table_streamed(k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev)
+                else:
+                    E = arch.ck.get(k).to(dev)
+                    if isinstance(c, CodeChoice):   # packedrow
+                        trec, _ = packed_rows(k, E, role="table", device=dev, choice=c, need_recon=False)
+                    else:
+                        trec, _ = (int8_rows if c == "int8row" else int6_rows)(k, E, role="table")
+                    del E
+                tstore.save(key, trec)
+                del trec
+        log(f"n-gram table: {len(tables)} shards as {a.table}")
+    return unique_leaf
+
+
+def assemble_and_write(
+    *,
+    a,
+    arch,
+    st,
+    tables: list[str],
+    tbl_unique_leaf: bool,
+    work: Path,
+    tdir: Path,
+    capd: Path,
+    folder: Path,
+    out: Path,
+    todo: list[int],
+    partial: bool,
+    ends_too: bool,
+    par: int,
+    streams: dict,
+    ctx,
+    choice,
+    rec: dict,
+    role_choice: dict,
+    width_choice: dict,
+    mtp_choice,
+    head_choice,
+    prot,
+    state: dict,
+    sig: str,
+    model_id: dict,
+    text: dict,
+    cov: dict,
+    model_sums,
+    trim,
+    precision: dict,
+    hsrc,
+    qual,
+    clock,
+    dev: str,
+    t0: float,
+    chunk_store_cls,
+    shared_chunk_store_cls,
+    embedding_record,
+    atomic_write_json,
+    log,
+    verify_prepacked: bool = False,
+    on_head_done=None,
+    on_done=None,
+) -> None:
+    """Quantize ends (lm_head + embedding), assemble metadata/sidecars, write model.fitq, and verify."""
+    from fitq.convert.ends import convert_ends
+    from fitq.convert.protect import table as protect_table
+
+    if not (Path(a.model) / "LICENSE").is_file():
+        log(f"WARNING: {a.model} has no LICENSE file: the output folder will carry none (check the model license "
+            f"requirements for redistribution)")
+    with clock.phase("rounding"):
+        head_store = shared_chunk_store_cls("HEAD", lead=True) if a.expert_workers else chunk_store_cls("HEAD")
+        ends = (convert_ends(arch, streams["base"], par, ctx, a, log, head_choice=head_choice,
+                             store=head_store, emb_rec=embedding_record(),
+                             head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
+                             sig=sig) if ends_too
+                else {"records": [], "stats": {}})
+        if ends_too:
+            atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
+            if on_head_done is not None:
+                on_head_done()
+    # Only functions of the inputs go into the file (identical conversions produce identical files);
+    # host, GPU, and timings go into the work directory's run.json.
+    stats = {k: {kk: vv for kk, vv in v.items() if kk != "sec"} for k, v in (state["stats"] | ends["stats"]).items()}
+    if fp32_ieee(set_=False) != precision:
+        raise SystemExit("fp32 precision settings changed during the conversion")
+    meta = dict(converter=converter_version(), signature_inputs=state["inputs"], signature_sha256=sig,
+                recipe=rec, code=choice.describe(), model=model_id, text=pathfree(text), coverage=pathfree(cov),
+                hout=state["hout"], seeds={"rotation": a.seed, "hout_labels": a.hout_seed},
+                rotation={"rht": True, "had_block_in": a.rot_in_max, "had_block_out": a.rot_out_max,
+                          **({"tp_safe": int(a.tp_safe)} if getattr(a, "tp_safe", 1) > 1 else {})},
+                stats=stats, num_experts=st.value(arch.tc, "num_experts"),
+                experts_per_token=st.value(arch.tc, "experts_per_token"),
+                activation_route="a8",   # SPEC §9.2: A8 arithmetic; engines may run A16
+                partial=(dict({"layers": sorted(todo)}, **({"ends": True} if a.with_ends else {})) if partial
+                         else None),
+                model_sums=model_sums,                         # checkpoint matched checksum record
+                **({"trim": trim} if trim else {}),            # cut checkpoint marker
+                source_files=source_files_meta(a.model))       # source files copied beside model.fitq
+    if a.format in ("0.2", "1.0"):   # 1.0 = FITQ 1.0 header form
+        meta["snapshot"] = a.format
+    file_names = Names.of(st.record_names())   # SPEC §4.2.3: meta.names is always explicit in FITQ 1.0
+    meta["names"] = file_names.as_dict()
+    for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
+        log(f"protect: {line}")
+    if prot is not None and prot.mode == "off" and prot.would:   # --protect off: what the auto rule would have done
+        for line in protect_table(prot.would):
+            log(f"would protect (auto rule, this job): {line}")
+    prot_exact = exact_stored(stats, width_choice)
+    if a.stop_before_write and dev != "cpu":   # release the GPU: the rest is disk and CPU (rerun with --device cpu)
+        log("rounding complete; stopping before the write (exit 4): rerun the same command with --device cpu")
+        sys.exit(4)
+    with clock.phase("writing"):
+        folder.mkdir(parents=True, exist_ok=True)
+        src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
+        if a.format == "1.0":   # SPEC §4.2.1: stats leave the 1.0 header for the sidecar, listed in meta.source_files
+            meta["source_files"] = dict(src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"))})
+        files = [work / "layers" / f"L{l:03d}.pt" for l in todo]
+        if ends_too and arch.has_mtp and mtp_choice is not None:
+            files.append(work / "layers" / "MTP.pt")
+        tparts = ([work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt" for k in tables]
+                  if ends_too and a.table != "exact" else [])
+
+        def records_out():
+            """Every record of the file, same sequence on every call; raises if a checkpoint tensor would be missing."""
+            names_done = set()
+            for f in files:
+                d = torch.load(f, weights_only=False)
+                for r in d["records"]:
+                    names_done.add(getattr(r, "name", None))
+                    yield r
+                del d
+            for r in ends["records"]:
+                names_done.add(getattr(r, "name", None))
+                yield r
+            if ends_too and a.table != "exact":
+                for k in tables:
+                    names_done.add(k)
+                    yield torch.load(work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt",
+                                     weights_only=False)
+            yield from exact_records(names_done)
+
+        def main_records(file_names_fn):
+            """--write-procs > 1: records_out() without the work-directory files (WritePool handles file sources)."""
+            yield from ends["records"]
+            names_done = set(file_names_fn()) | {getattr(r, "name", None) for r in ends["records"]} | (
+                set(tables) if tparts else set())
+            yield from exact_records(names_done)
+
+        def exact_records(names_done):
+            # Every checkpoint tensor is accounted for: quantised (records), or exact by its role
+            for k in sorted(arch.ck.map):
+                role, kind = st.classify(k)
+                if a.mtp == "omit" and role in ("mtp", "mtp_experts", "mtp_fc"):
+                    continue   # --mtp omit: all mtp.* tensors omitted (external drafter; 0 MTP tensors written)
+                if a.vision == "omit" and role == "vision":
+                    continue   # --vision omit: all vision-tower tensors omitted (text-only file)
+                if a.mtp == "asshipped" and role in ("mtp", "mtp_experts", "mtp_fc"):
+                    kind = "exact"   # --mtp asshipped: the MTP block as shipped (per-expert tensors too)
+                if role == "table":
+                    kind = a.table
+                if role_choice.get(role) == "exact" or k in prot_exact or f"{k}.weight" in prot_exact:
+                    kind = "exact"   # --role-code ROLE=exact / --protect: tensor as shipped (not rounded in layers)
+                if partial:   # a layer set: exact tensors of those layers (+ with --with-ends everything outside them)
+                    mm = st.layer_re.match(k)
+                    outside = not mm or (a.with_ends and role in ("table", "table_const"))
+                    if outside and not a.with_ends:
+                        continue
+                    if not outside and (int(mm.group(1)) not in todo or kind != "exact"):
+                        continue
+                if kind == "exact":
+                    if k in names_done:
+                        continue
+                    names_done.add(k)
+                    if role == "vision" and a.vision != "exact":
+                        yield vision_record(k, arch.ck.get(k), a.vision)
+                    else:
+                        yield ExactTensor(name=k, tensor=arch.ck.get(k), role="mtp" if role == "mtp_experts" else role)
+                elif role in ("experts", "mtp_experts"):
+                    continue    # fused / per-expert source tensors: stored per expert, gate and up stacked
+                elif (k not in names_done
+                      and not (not k.endswith(".weight") and f"{k}.weight" in names_done)
+                      and not (role == "head" and arch.tied)):
+                    raise RuntimeError(f"checkpoint tensor {k} (role {role}, kind {kind}) was not written")
+
+        # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
+        # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
+        w = DirectWriter(out, file_names, reuse=a.write_reuse, verify_prepacked=verify_prepacked)
+        t_w = time.time()
+        if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
+            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+            a.write_procs = min(12, ncores // 2)
+            a.write_procs, a.write_threads = (a.write_procs, 2) if a.write_procs > 1 else (1, 1)
+        wstats = None
+        if a.write_procs == 1:
+            for r in records_out():
+                w.plan(r)
+            log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
+            copy_source_files(a.model, folder, src_files)
+            try:
+                w.begin(meta)
+                for r in records_out():
+                    w.put(r)
+                w.finish()
+            finally:
+                w.abort()
+        else:
+            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+            if a.write_procs * a.write_threads > ncores:
+                raise SystemExit(f"--write-procs {a.write_procs} x --write-threads {a.write_threads} > the {ncores} cores "
+                                 f"this process may use")
+            try:
+                with WritePool(w, files + tparts, a.write_procs, a.write_threads) as pool:
+                    pool.plan(main_records)
+                    log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
+                        f"processes x {a.write_threads} threads)")
+                    log(f"write pool {pool.summary('plan')}")
+                    copy_source_files(a.model, folder, src_files)
+                    w.begin(meta)
+                    pool.put(main_records)
+                    log(f"write pool {pool.summary('put')}")
+                    wstats = pool.stats
+                w.finish()
+            finally:
+                w.abort()
+    clock.progress(complete=not partial)
+    if on_done is not None:
+        on_done()
+    if w.reuse is not None:
+        pooled = sum(s.get("reused", 0) for s in (wstats if a.write_procs > 1 else {}).get("put", []))
+        log(f"write reuse: {w.reuse.hits} records ({w.reuse.bytes / 1e9:.3f} GB) copied from {w.reuse.ref} in this "
+            f"process; {pooled} in the pool processes")
+    log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+    log(clock.summary())
+    atomic_write_json(work / "run.json", dict(
+        converter=converter_version(), deploy=deploy_record(), host=platform.node(),
+        gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
+        write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
+        write_pool=wstats if a.write_procs > 1 else None,
+        paths=dict(model=a.model, text=a.text, text_legacy=a.text_legacy, coverage=a.coverage, hout=a.hout or
+                   (str(work / "hout") if hsrc is not None and not a.hout_legacy else a.hout_legacy), out=str(out),
+                   work=str(work), transient=str(tdir)),
+        clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
+        capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
+    _cleanup_work_after_verify(out, folder, work, tdir, keep_work=(a.keep_work or partial or a.save_orig or a.fingerprint),
+                               log=log)
+
+
+def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,
+                               keep_work: bool = False, log=print) -> bool:
+    """Verify final model.fitq is readable and complete, then remove the work directory unless keep_work is True.
+    Never removes work if verification fails, if work contains folder, or if keep_work is True. Returns True if removed."""
+    if keep_work:
+        return False
+    if not out.is_file() or out.stat().st_size < 16:
+        raise RuntimeError(f"{out}: post-write verification failed (missing or truncated); work dir {work} retained")
+    with fitq_read(out) as verified:
+        if not verified.tensors:
+            raise RuntimeError(f"{out}: post-write verification failed (0 tensors); work dir {work} retained")
+    wres, fres = work.resolve(), folder.resolve()
+    if wres == fres or fres.is_relative_to(wres):
+        log(f"work dir {work} overlaps output {folder}; retained")
+        return False
+    shutil.rmtree(work)
+    if tdir is not None and tdir.resolve() != wres and tdir.resolve() != fres and not fres.is_relative_to(tdir.resolve()):
+        for sub in ("streams", "capture"):
+            if (tdir / sub).is_dir():
+                shutil.rmtree(tdir / sub, ignore_errors=True)
+        if tdir.is_dir() and not any(tdir.iterdir()):
+            tdir.rmdir()
+    log(f"cleaned up verified work dir {work} (pass --keep-work to retain)")
+    return True
