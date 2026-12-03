@@ -246,7 +246,8 @@ FITQ is completely engine-agnostic — nothing in the container format, header s
 ## Licences
 
 - **Specification (`FORMAT.md`) and test vectors (`vectors/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
-- **Converter package (`fitq/`), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
+- **Converter package (`fitq/` code and CUDA encoders), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
+- **Bundled default calibration and evaluation corpora (`fitq/text/default_*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
 
 ---
 

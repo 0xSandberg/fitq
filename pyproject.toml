@@ -50,7 +50,7 @@ include = [
 "fitq.format" = ["models/*.json", "specs/*.json"]
 "fitq.convert" = ["enc/*.cu", "enc/*.cuh"]
 "fitq.budget" = ["presets/*.json"]
-"fitq.text" = ["*.jsonl.gz", "*.json"]
+"fitq.text" = ["*.jsonl.gz", "*.json", "*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
