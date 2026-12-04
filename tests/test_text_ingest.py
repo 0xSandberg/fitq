@@ -399,9 +399,11 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     assert msgs_out[1]["role"] == "assistant"
     assert msgs_out[1]["reasoning_content"] == "Need to call get_weather."
     assert msgs_out[1]["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert msgs_out[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Sydney"}
     assert msgs_out[2]["name"] == "get_weather"
     assert msgs_out[2]["tool_call_id"] == "call_1"
     assert ingest._has_reasoning_trace(msgs_out) is True
+    assert ingest._has_reasoning_trace([{"role": "assistant", "content": "<|begin_of_thought|>step 1<|end_of_thought|>42"}]) is True
     # Fallback plain tokenizer still preserves tool_calls JSON instead of blank assistant turn
     rendered_fb = ingest._render_record_text(tc_rec, _PlainTok())
     assert "get_weather" in rendered_fb

@@ -231,9 +231,38 @@ def _has_reasoning_trace(msgs: list[dict[str, Any]]) -> bool:
             if isinstance(rc, str) and rc.strip():
                 return True
         content = str(m.get("content", ""))
-        if "<think>" in content or "</think>" in content:
+        if (
+            "<think>" in content
+            or "</think>" in content
+            or "<|begin_of_thought|>" in content
+            or "<|end_of_thought|>" in content
+        ):
             return True
     return False
+
+
+def _normalize_tool_calls(tc: list[Any]) -> list[Any]:
+    """Parse JSON-string ``function.arguments`` into dicts when valid JSON objects so strict HF Jinja templates render cleanly."""
+    out: list[Any] = []
+    for item in tc:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        item_c = dict(item)
+        fn = item_c.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+            raw_args = fn["arguments"].strip()
+            if raw_args.startswith("{"):
+                try:
+                    parsed = json.loads(raw_args)
+                    if isinstance(parsed, dict):
+                        fn_c = dict(fn)
+                        fn_c["arguments"] = parsed
+                        item_c["function"] = fn_c
+                except json.JSONDecodeError:
+                    pass
+        out.append(item_c)
+    return out
 
 
 def _merge_leading_system_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -401,7 +430,7 @@ def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, Any]] | None
                 if rc_s is not None:
                     entry["reasoning_content"] = rc_s
                 if has_tc:
-                    entry["tool_calls"] = tc
+                    entry["tool_calls"] = _normalize_tool_calls(tc)
                 if has_fc:
                     entry["function_call"] = fc
                 for meta_k in ("name", "tool_call_id"):
@@ -430,7 +459,7 @@ def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, Any]] | None
                 if rc_s is not None:
                     entry["reasoning_content"] = rc_s
                 if has_tc:
-                    entry["tool_calls"] = tc
+                    entry["tool_calls"] = _normalize_tool_calls(tc)
                 norm.append(entry)
         if norm:
             return norm, ""
