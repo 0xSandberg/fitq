@@ -439,7 +439,7 @@ FITQ Held-Out Evaluation Report
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
 | `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
 | `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
-| `--mtp` | `omit` | Built-in Multi-Token Prediction (MTP) drafting block: `omit` \| `keep` |
+| `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
 | `--calib-rows` / `--seq-len` | `auto` / `2048` | Packed calibration shape (`auto` = `128` dense `fast`/`standard` & MoE base, `256` dense `max`) |
 | `--coverage-rows` | `auto` | Extra MoE coverage pool rows (`auto` scales from expert count, `top_k`, and hidden size) |
 | `--allow-lowbit` | off | Required to place `> 1B` weights at `2.0` or `2.5` bits |
@@ -474,6 +474,6 @@ FITQ Held-Out Evaluation Report
 | **`plain8` / `int8row` / `exact`** | Higher-precision storage kinds used for sensitive tensors: `plain8` (rotated 8-bit matrices like `lm_head`), `int8row` (8-bit per-row tables like token embeddings and vision projections), and `exact` (unmodified norms, routers, and tiny gates). |
 | **Coverage pool (`--coverage auto`)** | Extra calibration rows streamed automatically on MoE models so rarely-routed experts see enough tokens to get reliable statistics. |
 | **TP-safe (`--tp-safe N`)** | Caps Hadamard rotation block sizes on column-sharded projections so splitting a model across `N` GPUs with tensor parallelism (`--tp N`) never cuts through a rotation block. |
-| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--mtp omit` drops it when using a standalone drafter; `--mtp keep` quantizes and includes it). |
+| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--mtp keep` quantizes and includes it by default; `--mtp omit` optionally drops it when using a standalone drafter). |
 | **PLE / Engram tables** | Large n-gram embedding lookup tables used by certain architectures (such as Qwen3.8-Flash-Next and DeepSeek-V4.1) that live in host RAM rather than GPU VRAM. |
 | **High-confidence token flips** | In `fitq eval`, how often the quantized model picks a different top token when the original BF16 model was `≥ 90%` confident. |

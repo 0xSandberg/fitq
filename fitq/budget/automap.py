@@ -52,7 +52,7 @@ ALLOCATION_SOURCE_FAST = "heuristic_no_sensitivity"
 ALLOCATION_SOURCE_SENS = "sensitivity_measured"
 ALLOCATION_SOURCE = ALLOCATION_SOURCE_FAST
 VALID_VISION = ("omit", "int8", "exact")
-VALID_MTP = ("omit", "keep")
+VALID_MTP = ("keep", "omit")
 VALID_ALLOC = ("fast", "sensitivity")
 
 # Mapping between automap widthmap spellings and fitq.budget.solve / damage.ORDER spellings
@@ -1609,7 +1609,7 @@ def generate(
     drafter: str | float | None = "none",
     include_vision_vram: bool = False,
     vision: str = "int8",
-    mtp: str = "omit",
+    mtp: str = "keep",
     prefer_speed: bool = False,
     tp_safe: int | None = None,
     alloc: str = "fast",

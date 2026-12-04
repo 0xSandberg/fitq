@@ -86,8 +86,8 @@ def add_targeting_arguments(
                        help="Count vision-tower weights inside GPU VRAM budget (default: text-only GPU VRAM)")
     g_adv.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",
                        help="Vision-tower weights on VLMs: omit | int8 (default, int8row) | exact")
-    g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="omit",
-                       help="Built-in MTP drafting block: omit (default) | keep (packed4)")
+    g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="keep",
+                       help="Built-in MTP drafting block: keep (default, packed4) | omit")
     g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
                        help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",

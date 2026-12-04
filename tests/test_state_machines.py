@@ -585,4 +585,34 @@ def test_hout_shard_cleanup_after_verified_merge_and_preserved_on_failure(tmp_pa
     assert sh1_noman.is_dir()
 
 
+def test_mtp_defaults_to_keep_and_omit_is_optional():
+    """fitq plan / fitq quantize keep built-in MTP heads by default (--mtp keep -> packed4);
+    --mtp omit is an explicit opt-in."""
+    import inspect
+    from fitq import plan, quantize
+    from fitq.budget import automap
+
+    p_plan = plan.parser()
+    a_default = p_plan.parse_args(["--model", "/tmp/m", "--bpw", "4.0"])
+    assert a_default.mtp == "keep"
+    assert plan.parse_targeting_options(a_default)["mtp"] == "keep"
+
+    a_omit = p_plan.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--mtp", "omit"])
+    assert a_omit.mtp == "omit"
+    assert plan.parse_targeting_options(a_omit)["mtp"] == "omit"
+
+    p_q = quantize.parser()
+    q_default = p_q.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--out", "/tmp/o"])
+    assert q_default.mtp == "keep"
+    assert quantize._MTP_TO_DRIVER[q_default.mtp] == "packed4"
+
+    q_omit = p_q.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--out", "/tmp/o", "--mtp", "omit"])
+    assert q_omit.mtp == "omit"
+    assert quantize._MTP_TO_DRIVER[q_omit.mtp] == "omit"
+
+    sig = inspect.signature(automap.generate)
+    assert sig.parameters["mtp"].default == "keep"
+
+
+
 
