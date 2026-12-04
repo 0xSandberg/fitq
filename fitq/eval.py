@@ -70,6 +70,7 @@ from fitq.text.ingest import (
 ACTIVATION_ROUTES = ("a8", "a16")
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
 LOW_DOMAIN_TOKENS = 8192
+DEFAULT_TEACHER_NOISE_ROWS = 12
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
     ("2K-8K", 2048, 8192),
@@ -1412,6 +1413,45 @@ def _position_buckets(pred_len: int) -> list[tuple[str, int, int]]:
     return out
 
 
+def _select_teacher_noise_indices(
+    n_rows: int,
+    row_categories: list[str] | None,
+    max_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
+) -> list[int]:
+    """Deterministically pick up to ``max_rows`` row indices balanced round-robin across domains."""
+    cap = min(max(0, int(max_rows)), int(n_rows))
+    if cap <= 0:
+        return []
+    if not isinstance(row_categories, list) or len(row_categories) < n_rows:
+        return list(range(cap))
+    by_cat: dict[str, list[int]] = {}
+    for i in range(n_rows):
+        by_cat.setdefault(str(row_categories[i]), []).append(i)
+    cats = sorted(by_cat.keys())
+    pos = {c: 0 for c in cats}
+    chosen: list[int] = []
+    while len(chosen) < cap:
+        progressed = False
+        for c in cats:
+            if len(chosen) >= cap:
+                break
+            p = pos[c]
+            if p < len(by_cat[c]):
+                chosen.append(by_cat[c][p])
+                pos[c] = p + 1
+                progressed = True
+        if not progressed:
+            break
+    chosen.sort()
+    return chosen
+
+
+def _safe_kl_ratio(kl_quant: float, kl_floor: float) -> float | None:
+    if not (math.isfinite(kl_quant) and math.isfinite(kl_floor)) or kl_floor < 1e-6:
+        return None
+    return round(float(kl_quant) / float(kl_floor), 3)
+
+
 @torch.no_grad()
 def evaluate_checkpoint(
     orig_model: str | Path,
@@ -1430,6 +1470,8 @@ def evaluate_checkpoint(
     model_settings: str | Path | None = None,
     trust_remote_code: bool = False,
     tokenizer: Any = None,
+    teacher_noise: bool = True,
+    teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
     quiet: bool = False,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
@@ -1549,6 +1591,20 @@ def evaluate_checkpoint(
                 orig_h = orig_h.to(dev)
                 quant_h = quant_h.to(dev)
 
+        # Optional (opt-out) teacher BF16 self-noise floor: runs unquantized orig at bs=1 on a stratified
+        # subset while each orig layer is already resident (zero extra disk reads), measuring orig(bs=1) vs orig(eff_bs).
+        noise_idx: list[int] = []
+        noise_h: torch.Tensor | None = None
+        noise_ids: torch.Tensor | None = None
+        if bool(teacher_noise) and dtype == "bf16" and int(ids.shape[0]) >= 2 and eff_bs >= 2 and int(teacher_noise_rows) > 0:
+            noise_idx = _select_teacher_noise_indices(
+                int(ids.shape[0]), text_info.get("row_categories"), max_rows=int(teacher_noise_rows)
+            )
+            if noise_idx:
+                noise_idx_t = torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)
+                noise_h = orig_h.index_select(0, noise_idx_t).clone()
+                noise_ids = ids[noise_idx].contiguous()
+
         # 2. Decoder trunk (layer-by-layer; prefetches next uncached layer & caches repeated physical layers on looped models)
         seen_phys: set[int] = set()
         rem_uses = Counter(phys_l for phys_l, _ in schedule)
@@ -1590,6 +1646,10 @@ def evaluate_checkpoint(
                     orig_h = _run_batched_layer(
                         arch, orig_layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
                     )
+                    if noise_h is not None and noise_ids is not None:
+                        noise_h = _run_batched_layer(
+                            arch, orig_layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
+                        )
                     if keep_after:
                         orig_layer.to("cpu")
                     else:
@@ -1621,6 +1681,10 @@ def evaluate_checkpoint(
                 orig_h = _run_batched_layer(
                     arch, layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
                 )
+                if noise_h is not None and noise_ids is not None:
+                    noise_h = _run_batched_layer(
+                        arch, layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
+                    )
                 lbytes = _module_bytes(layer) if keep_after and max_cache_bytes > 0 else 0
                 will_cache = keep_after and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
                 if will_cache:
@@ -1760,6 +1824,70 @@ def evaluate_checkpoint(
             nll_o_2d[r0:r1][bm_2d] = torch.cat(b_no).detach().cpu().numpy().astype(np.float64)
             nll_q_2d[r0:r1][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
 
+        # Optional teacher BF16 noise-floor scoring: orig(bs=1) vs orig(eff_bs) on noise_idx
+        tn_kl_2d: np.ndarray | None = None
+        tn_top1_2d: np.ndarray | None = None
+        tn_top5_2d: np.ndarray | None = None
+        tn_hcm_2d: np.ndarray | None = None
+        tn_hcf_2d: np.ndarray | None = None
+        tn_no_2d: np.ndarray | None = None
+        tn_nq_2d: np.ndarray | None = None
+        tn_mask_np: np.ndarray | None = None
+        if noise_h is not None and noise_idx:
+            n_sub = len(noise_idx)
+            tn_mask = score_mask[noise_idx]
+            tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
+            if bool(tn_mask_np.any()):
+                tn_kl_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
+                tn_top1_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
+                tn_top5_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
+                tn_hcm_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
+                tn_hcf_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
+                tn_no_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
+                tn_nq_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
+                orig_idx_t = torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)
+                orig_sub_h = orig_h.index_select(0, orig_idx_t)
+                for r0 in range(0, n_sub, eff_bs):
+                    r1 = min(n_sub, r0 + eff_bs)
+                    b_mask_1d = tn_mask[r0:r1].reshape(-1)
+                    active_idx = torch.nonzero(b_mask_1d, as_tuple=False).squeeze(-1)
+                    if active_idx.numel() == 0:
+                        continue
+                    ref_f = arch.final(noise_h[r0:r1])[:, :pred_len, :]
+                    cmp_f = arch.final(orig_sub_h[r0:r1])[:, :pred_len, :]
+                    ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
+                    cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
+                    tgt_flat = ids[noise_idx[r0:r1], 1:].reshape(-1)
+                    ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
+                    cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
+                    tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
+                    total_b = int(ref_act.shape[0])
+                    b_kl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], []
+                    b_ok = torch.tensor(True, device=dev)
+                    for c0 in range(0, total_b, logit_chunk):
+                        c1 = min(total_b, c0 + logit_chunk)
+                        ol = arch.logits(ref_act[c0:c1], orig_head).float()
+                        ql = arch.logits(cmp_act[c0:c1], orig_head).float()
+                        kt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
+                        b_kl.append(kt)
+                        b_t1.append(t1)
+                        b_t5.append(t5)
+                        b_hm.append(hm)
+                        b_hf.append(hf)
+                        b_no.append(no)
+                        b_nq.append(nq)
+                        b_ok = b_ok & cok
+                    if not bool(b_ok.item()):
+                        raise EvalError("Non-finite or invalid negative KL divergence encountered in teacher noise-floor evaluation")
+                    bm_2d = tn_mask_np[r0:r1]
+                    tn_kl_2d[r0:r1][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
+                    tn_top1_2d[r0:r1][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
+                    tn_top5_2d[r0:r1][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
+                    tn_hcm_2d[r0:r1][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
+                    tn_hcf_2d[r0:r1][bm_2d] = torch.cat(b_hf).detach().cpu().numpy().astype(np.bool_)
+                    tn_no_2d[r0:r1][bm_2d] = torch.cat(b_no).detach().cpu().numpy().astype(np.float64)
+                    tn_nq_2d[r0:r1][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
+
     overall = _summarize_token_slice(
         kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d, mask=score_mask_np
     )
@@ -1790,6 +1918,45 @@ def evaluate_checkpoint(
                 dm["rows"] = int(idx.size)
                 dm["low_sample_warning"] = bool(dm["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
                 by_domain[cat] = dm
+
+    # Summarize teacher BF16 noise floor (overall + per-domain when applicable)
+    teacher_noise_report: dict | None = None
+    if tn_kl_2d is not None and tn_mask_np is not None and bool(tn_mask_np.any()):
+        assert tn_top1_2d is not None and tn_top5_2d is not None and tn_hcm_2d is not None
+        assert tn_hcf_2d is not None and tn_no_2d is not None and tn_nq_2d is not None
+        tn_sum = _summarize_token_slice(
+            tn_kl_2d, tn_top1_2d, tn_top5_2d, tn_hcm_2d, tn_hcf_2d, tn_no_2d, tn_nq_2d, mask=tn_mask_np
+        )
+        # Also compute quant KL on the exact same noise_idx subset for an exact apples-to-apples ratio!
+        q_sub_mask = score_mask_np[noise_idx]
+        q_sub_kl = float((kl_2d[noise_idx] * q_sub_mask).sum() / max(1, int(q_sub_mask.sum())))
+        teacher_noise_report = {
+            "method": "orig_bf16_bs1_vs_batch",
+            "ref_batch_size": 1,
+            "cmp_batch_size": int(eff_bs),
+            "rows": len(noise_idx),
+            **tn_sum,
+            "quant_kl_on_subset": q_sub_kl,
+            "quant_to_floor_kl_ratio": _safe_kl_ratio(overall["kl_mean"], tn_sum["kl_mean"]),
+            "subset_quant_to_floor_kl_ratio": _safe_kl_ratio(q_sub_kl, tn_sum["kl_mean"]),
+        }
+        if by_domain is not None and isinstance(row_cats, list):
+            tn_cats = [row_cats[i] for i in noise_idx]
+            tn_by_dom: dict[str, dict] = {}
+            for cat in sorted(by_domain):
+                sub_i = np.array([j for j, c in enumerate(tn_cats) if c == cat], dtype=np.int64)
+                if sub_i.size == 0 or not bool(tn_mask_np[sub_i].any()):
+                    continue
+                tdm = _summarize_token_slice(
+                    tn_kl_2d[sub_i], tn_top1_2d[sub_i], tn_top5_2d[sub_i],
+                    tn_hcm_2d[sub_i], tn_hcf_2d[sub_i], tn_no_2d[sub_i], tn_nq_2d[sub_i],
+                    mask=tn_mask_np[sub_i],
+                )
+                tdm["rows"] = int(sub_i.size)
+                tdm["quant_to_floor_kl_ratio"] = _safe_kl_ratio(by_domain[cat]["kl_mean"], tdm["kl_mean"])
+                tn_by_dom[cat] = tdm
+            if tn_by_dom:
+                teacher_noise_report["by_domain"] = tn_by_dom
 
     # Optional long-context position breakdown when sequence length > 2048
     by_position: dict[str, dict] | None = None
@@ -1832,6 +1999,8 @@ def evaluate_checkpoint(
         "metrics": overall,
         "elapsed_s": round(time.time() - t0, 2),
     }
+    if teacher_noise_report is not None:
+        report["teacher_noise_floor"] = teacher_noise_report
     if eval_warnings:
         report["warnings"] = eval_warnings
     if by_domain is not None:
@@ -1863,6 +2032,15 @@ def format_eval_report(r: dict) -> str:
         "-" * 72,
         f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
     ]
+    tn = r.get("teacher_noise_floor")
+    if isinstance(tn, dict):
+        ratio_val = tn.get("quant_to_floor_kl_ratio")
+        ratio_s = f", quant/floor={ratio_val:.2f}x" if isinstance(ratio_val, (int, float)) else ""
+        lines.append(
+            f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
+            f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
+            f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
+        )
     if "row_kl_median" in m and "row_kl_max" in m:
         lines.append(
             f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok"
@@ -1874,16 +2052,35 @@ def format_eval_report(r: dict) -> str:
     ])
     by_domain = r.get("by_domain")
     if by_domain:
+        tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
+        has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
         lines.append("-" * 72)
         lines.append("  By Domain:")
-        lines.append(f"  {'Domain':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}")
+        if has_tn_dom:
+            lines.append(
+                f"  {'Domain':<14s} {'Tokens':>8s} {'KL mean':>10s} {'BF16 floor':>15s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}"
+            )
+        else:
+            lines.append(f"  {'Domain':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}")
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
-            lines.append(
-                f"  {cat:<16s} {dm['tokens_evaluated']:>9,d} {dm['kl_mean']:>10.6f} "
-                f"{dm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {dm['rel_delta_ppl_pct']:>+7.2f}%"
-            )
+            if has_tn_dom:
+                td = tn_dom.get(cat)  # type: ignore[union-attr]
+                if isinstance(td, dict):
+                    rv = td.get("quant_to_floor_kl_ratio")
+                    fl_s = f"{td['kl_mean']:.4f} ({rv:.1f}x)" if isinstance(rv, (int, float)) else f"{td['kl_mean']:.4f}"
+                else:
+                    fl_s = "-"
+                lines.append(
+                    f"  {cat:<14s} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>10.6f} {fl_s:>15s} "
+                    f"{dm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {dm['rel_delta_ppl_pct']:>+7.2f}%"
+                )
+            else:
+                lines.append(
+                    f"  {cat:<16s} {dm['tokens_evaluated']:>9,d} {dm['kl_mean']:>10.6f} "
+                    f"{dm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {dm['rel_delta_ppl_pct']:>+7.2f}%"
+                )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)
         if low_domains:
@@ -1956,6 +2153,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="a8",
         help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)",
     )
+    p.add_argument(
+        "--no-teacher-noise",
+        action="store_true",
+        help=(
+            "Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset). "
+            "Enabled by default in bf16 mode so users can compare quantization KL against the teacher's own batching jitter."
+        ),
+    )
+    p.add_argument(
+        "--teacher-noise-rows",
+        type=int,
+        default=DEFAULT_TEACHER_NOISE_ROWS,
+        help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})",
+    )
     p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, cuda:0, or cpu")
     p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
@@ -2000,6 +2211,8 @@ def main(argv: list[str] | None = None) -> int:
             dtype=a.dtype,
             model_settings=a.model_settings,
             trust_remote_code=a.trust_remote_code,
+            teacher_noise=not bool(a.no_teacher_noise),
+            teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:

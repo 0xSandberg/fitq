@@ -804,3 +804,70 @@ def test_eval_user_defined_txt_multiturn_strip_and_prepacked_warning(tmp_path: P
     assert rep_w["unpacked_single_doc"] is False
     assert any("pre-packed token tensor" in w for w in rep_w.get("warnings", []))
     assert "WARNING:" in format_eval_report(rep_w)
+
+
+def test_eval_teacher_noise_floor_default_opt_out_and_stratification(tmp_path: Path):
+    """Opt-out teacher BF16 noise floor runs by default in bf16 (bs>=2), stratifies across domains, and skips on opt-out/fp32."""
+    from fitq.eval import _select_teacher_noise_indices, build_parser, evaluate_checkpoint, format_eval_report
+
+    # 1. Stratified index selection balances domains evenly
+    cats = ["code", "code", "code", "chat", "chat", "chat", "math", "math"]
+    picked = _select_teacher_noise_indices(len(cats), cats, max_rows=6)
+    assert len(picked) == 6
+    picked_cats = [cats[i] for i in picked]
+    assert picked_cats.count("code") == 2 and picked_cats.count("chat") == 2 and picked_cats.count("math") == 2
+
+    # 2. CLI parser defaults to opt-out (no_teacher_noise=False) and exposes --no-teacher-noise
+    p = build_parser()
+    a_def = p.parse_args(["--orig", "m", "--quant", "q"])
+    assert a_def.no_teacher_noise is False
+    a_off = p.parse_args(["--orig", "m", "--quant", "q", "--no-teacher-noise"])
+    assert a_off.no_teacher_noise is True
+
+    # 3. End-to-end bf16 run on tiny Qwen3 with 2 domains: teacher_noise_floor populated by default, omitted on opt-out or fp32
+    orig_dir = tmp_path / "tiny_qwen3_tn"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=53)
+    q_p8 = tmp_path / "fitq_tn_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+
+    tok = _ByteChatTok()
+    j_p = tmp_path / "two_dom.jsonl"
+    recs = [
+        {"category": "code", "text": f"def fn_{i}(x): return x + {i} " * 4} for i in range(4)
+    ] + [
+        {"category": "chat", "messages": [{"role": "user", "content": f"Hi {i}"}, {"role": "assistant", "content": f"Reply number {i} here."}]}
+        for i in range(4)
+    ]
+    j_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    rep_on = evaluate_checkpoint(
+        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4, quiet=True,
+    )
+    assert "teacher_noise_floor" in rep_on
+    tn = rep_on["teacher_noise_floor"]
+    assert tn["method"] == "orig_bf16_bs1_vs_batch"
+    assert tn["ref_batch_size"] == 1
+    assert tn["cmp_batch_size"] == 4
+    assert tn["rows"] == 4
+    assert tn["tokens_evaluated"] > 0
+    assert math.isfinite(tn["kl_mean"]) and tn["kl_mean"] >= 0.0
+    assert "by_domain" in tn and sorted(tn["by_domain"].keys()) == ["chat", "code"]
+    txt_on = format_eval_report(rep_on)
+    assert "Teacher BF16 floor:" in txt_on
+    assert "BF16 floor" in txt_on
+
+    # Opt-out cleanly omits teacher_noise_floor
+    rep_off = evaluate_checkpoint(
+        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
+    )
+    assert "teacher_noise_floor" not in rep_off
+    assert "Teacher BF16 floor:" not in format_eval_report(rep_off)
+
+    # fp32 skips BF16 teacher noise floor cleanly
+    rep_fp32 = evaluate_checkpoint(
+        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
+        device="cpu", dtype="fp32", tokenizer=tok, teacher_noise=True, quiet=True,
+    )
+    assert "teacher_noise_floor" not in rep_fp32
