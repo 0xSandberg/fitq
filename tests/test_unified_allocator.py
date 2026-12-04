@@ -763,3 +763,46 @@ def test_unified_rules_single_source_of_truth():
     assert auto_sensitivity.WIDTH_ORDER is rules.WIDTH_ORDER
     assert rules.PROTECT_DEFAULTS["tensor_frac"] == 1e-4
     assert rules.PROTECT_DEFAULTS["role_frac"] == 1e-3
+
+
+def test_plan_allow_lowbit_matches_quantize_default(tmp_path: Path):
+    """fitq plan defaults allow_lowbit=False (matching fitq quantize) and exposes --allow-lowbit explicitly."""
+    from fitq import plan as fitq_plan
+
+    mdir = tmp_path / "model"
+    _make_dense_headers(mdir, n_layers=6, D=1024, I=3072, V=32768)
+
+    # Skew sensitivity 1000x between L0/L1 and L3/L4 so allow_lowbit=True would drop cold layers to 2/2.5-bit.
+    sdir = tmp_path / "sens"
+    sdir.mkdir()
+    units = {}
+    for L in range(6):
+        scale = 1.0 if L <= 1 else (0.0005 if L in (3, 4) else 0.05)
+        for grp in ("attn_qkv", "attn_o", "mlp_in", "mlp_out"):
+            units[f"L{L}.{grp}"] = {
+                "2": scale * 1.0,
+                "2.5": scale * 0.5,
+                "3": scale * 0.25,
+                "3.5": scale * 0.12,
+                "4": scale * 0.06,
+                "t5": scale * 0.015,
+                "t6": scale * 0.004,
+                "8": scale * 0.0005,
+            }
+    (sdir / "sensitivity.json").write_text(json.dumps({"units": units}), encoding="utf-8")
+
+    # Default fitq plan (no --allow-lowbit): zero 2/2.5-bit weights at 4.5 bpw
+    a_def = fitq_plan.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
+    ])
+    p_def = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_def))
+    assert p_def["summary"]["lowbit_params"] == 0
+    assert "t2" not in p_def["summary"]["code_shares"]
+    assert "t2p5" not in p_def["summary"]["code_shares"]
+
+    # Explicit --allow-lowbit: unlocks 2/2.5-bit on ultra-cold layers
+    a_lb = fitq_plan.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir), "--allow-lowbit",
+    ])
+    p_lb = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_lb))
+    assert p_lb["summary"]["lowbit_params"] > 0

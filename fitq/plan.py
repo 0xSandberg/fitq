@@ -142,6 +142,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "sensitivity": a.sensitivity,
         "quality": a.quality,
         "model_settings": a.model_settings,
+        "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
     }
 
 
@@ -303,6 +304,7 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
             sensitivity_dir=opts["sensitivity"],
             model_settings=opts["model_settings"],
             quality=opts["quality"],
+            allow_lowbit=bool(opts.get("allow_lowbit", False)),
         )
     except (automap.AutoMapError, ValueError) as e:
         raise PlanError(str(e)) from None
@@ -381,6 +383,7 @@ def parser() -> argparse.ArgumentParser:
     g_opt = p.add_argument_group("Options")
     g_adv = p.add_argument_group("Advanced")
     add_targeting_arguments(p, hw_group=g_hw, opt_group=g_opt, adv_group=g_adv)
+    g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_opt.add_argument("--write-map", default=None, metavar="FILE", help="Optional path to write the planned qf-widthmap/1 JSON")
     g_opt.add_argument("--json", action="store_true", dest="as_json", help="Emit full plan as JSON")
     return p
