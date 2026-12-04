@@ -145,3 +145,179 @@ def test_read_jsonl_and_hf_domain_specs(tmp_path: Path):
     ]
     assert all(ingest.is_hf_dataset_spec(src) for _, src in specs)
     assert not ingest.is_hf_dataset_spec("data/heldout.jsonl")
+
+
+class _AsciiTok:
+    eos_token_id = 2
+    vocab_size = 256
+
+    def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+        return [10 + (ord(c) % 200) for c in s]
+
+
+def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
+    import torch
+
+    tok = _AsciiTok()
+    # Mix of 4 long single-char docs (each 40 tokens >= seq_len=32) and 4 short docs (each 10 tokens < 32)
+    mixed_p = tmp_path / "mixed_len.jsonl"
+    records = [
+        {"text": "A" * 40},
+        {"text": "B" * 40},
+        {"text": "C" * 40},
+        {"text": "D" * 40},
+        {"text": "w" * 10},
+        {"text": "x" * 10},
+        {"text": "y" * 10},
+        {"text": "z" * 10},
+    ]
+    mixed_p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    # 1. prefer_unbroken=True (default): all 4 rows must be pure single-document unbroken rows (zero EOS stitching!)
+    out_unb = tmp_path / "out_unbroken"
+    res = ingest.ingest_calibration_text(
+        [str(mixed_p)],
+        tmp_path,
+        out_unb,
+        rows=4,
+        seq_len=32,
+        tokenizer=tok,
+        prefer_unbroken=True,
+        no_stitch=False,
+    )
+    ids = torch.load(Path(res["dir"]) / "tokens.pt", weights_only=True)
+    assert ids.shape == (4, 32)
+    assert res["manifest"]["prefer_unbroken"] is True
+    assert res["manifest"]["no_stitch"] is False
+    for r in range(4):
+        uniq = set(ids[r].tolist())
+        assert tok.eos_token_id not in uniq, f"row {r} stitched across EOS boundary: {uniq}"
+        assert len(uniq) == 1, f"row {r} mixed tokens from multiple documents: {uniq}"
+
+    # 2. no_stitch=True on short-only corpus MUST refuse (never silently concatenate unrelated short docs!)
+    short_p = tmp_path / "short_only.jsonl"
+    short_p.write_text(
+        "\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ingest.IngestError, match="no_stitch=True"):
+        ingest.ingest_calibration_text(
+            [str(short_p)],
+            tmp_path,
+            tmp_path / "out_nostitch_fail",
+            rows=2,
+            seq_len=32,
+            tokenizer=tok,
+            no_stitch=True,
+        )
+
+    # 3. prefer_unbroken=True with no_stitch=False still falls back to stitching when all docs < seq_len
+    res_fb = ingest.ingest_calibration_text(
+        [str(short_p)],
+        tmp_path,
+        tmp_path / "out_fallback",
+        rows=2,
+        seq_len=32,
+        tokenizer=tok,
+        prefer_unbroken=True,
+        no_stitch=False,
+    )
+    ids_fb = torch.load(Path(res_fb["dir"]) / "tokens.pt", weights_only=True)
+    assert ids_fb.shape == (2, 32)
+    assert tok.eos_token_id in ids_fb.tolist()[0]
+
+
+class _ThinkingAwareTok:
+    """Stub tokenizer simulating a thinking-capable chat_template with an enable_thinking switch."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        msgs,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = True,
+    ) -> str:
+        self.calls.append(
+            {
+                "roles": [m["role"] for m in msgs],
+                "add_generation_prompt": add_generation_prompt,
+                "enable_thinking": enable_thinking,
+            }
+        )
+        parts = []
+        if enable_thinking and (not msgs or msgs[0]["role"] != "system"):
+            parts.append("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+        for m in msgs:
+            role = m["role"]
+            content = m["content"]
+            if role == "assistant":
+                rc = m.get("reasoning_content", "")
+                if rc:
+                    parts.append(f"<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{content}<|im_end|>\n")
+                else:
+                    parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n\n{content}<|im_end|>\n")
+            else:
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            if enable_thinking:
+                parts.append("<|im_start|>assistant\n<think>\n")
+            else:
+                parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts)
+
+
+def test_chat_template_enable_thinking_matches_reasoning_presence():
+    tok = _ThinkingAwareTok()
+
+    # 1. Non-reasoning messages MUST pass enable_thinking=False (no high-effort reasoning system prompt injected!)
+    plain_chat = {
+        "messages": [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "4"},
+        ]
+    }
+    rendered_plain = ingest._render_record_text(plain_chat, tok)
+    assert tok.calls[-1]["enable_thinking"] is False
+    assert "Reasoning effort" not in rendered_plain
+    assert rendered_plain.count("<|im_start|>system") == 0
+
+    # 2. Record with reasoning_content MUST preserve reasoning_content and keep enable_thinking=True
+    rc_chat = {
+        "messages": [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "reasoning_content": "Two plus two equals four.", "content": "4"},
+        ]
+    }
+    rendered_rc = ingest._render_record_text(rc_chat, tok)
+    assert tok.calls[-1]["enable_thinking"] is True
+    assert "Reasoning effort" in rendered_rc
+    assert "Two plus two equals four." in rendered_rc
+
+    # 3. Record with inline <think> tag MUST keep enable_thinking=True
+    tag_chat = {
+        "messages": [
+            {"role": "user", "content": "What is 3+3?"},
+            {"role": "assistant", "content": "<think>3+3=6</think>6"},
+        ]
+    }
+    rendered_tag = ingest._render_record_text(tag_chat, tok)
+    assert tok.calls[-1]["enable_thinking"] is True
+    assert "<think>3+3=6</think>6" in rendered_tag
+
+    # 4. Duplicate leading system messages are merged cleanly into a single system turn
+    dup_sys = {
+        "messages": [
+            {"role": "system", "content": "Rule A."},
+            {"role": "system", "content": "Rule B."},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ]
+    }
+    rendered_sys = ingest._render_record_text(dup_sys, tok)
+    assert tok.calls[-1]["enable_thinking"] is False
+    assert tok.calls[-1]["roles"] == ["system", "user", "assistant"]
+    assert rendered_sys.count("<|im_start|>system") == 1
+    assert "Rule A.\n\nRule B." in rendered_sys

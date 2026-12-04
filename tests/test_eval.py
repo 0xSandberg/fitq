@@ -438,3 +438,278 @@ def test_eval_a8_vs_a16_rotated_weights_and_planted_fault(tmp_path: Path):
         orig_dir, q_bad, [str(tok_path)], rows=4, seq_len=32, activation="a8", device="cpu", dtype="fp32", quiet=True
     )
     assert rep_bad["metrics"]["kl_mean"] > rep_a8["metrics"]["kl_mean"] * 10.0
+
+
+class _ByteChatTok:
+    """Deterministic byte-level ChatML stub tokenizer (vocab <= 256, eos=2) with enable_thinking support."""
+
+    eos_token_id = 2
+    vocab_size = 256
+
+    def __init__(self) -> None:
+        self.template_calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        msgs,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = True,
+    ) -> str:
+        self.template_calls.append(
+            {"add_generation_prompt": add_generation_prompt, "enable_thinking": enable_thinking}
+        )
+        parts: list[str] = []
+        if enable_thinking and (not msgs or msgs[0]["role"] != "system"):
+            parts.append("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+        for m in msgs:
+            role = m["role"]
+            content = m["content"]
+            if role == "assistant":
+                rc = m.get("reasoning_content", "")
+                if rc:
+                    parts.append(f"<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{content}<|im_end|>\n")
+                else:
+                    parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n\n{content}<|im_end|>\n")
+            else:
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            if enable_thinking:
+                parts.append("<|im_start|>assistant\n<think>\n")
+            else:
+                parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts)
+
+    def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(c) for c in s]
+
+
+def test_eval_unpacked_single_doc_no_cross_doc_stitching(tmp_path: Path):
+    """Two short JSONL docs MUST NEVER be concatenated into the same eval row; right-padding is masked out."""
+    from fitq.eval import _load_eval_tokens
+
+    tok = _ByteChatTok()
+    jsonl_p = tmp_path / "two_short.jsonl"
+    jsonl_p.write_text(
+        json.dumps({"text": "A" * 16}) + "\n" + json.dumps({"text": "B" * 24}) + "\n",
+        encoding="utf-8",
+    )
+
+    ids, valid_mask, score_mask, info = _load_eval_tokens(
+        [str(jsonl_p)],
+        tmp_path,
+        max_rows=8,
+        seq_len=64,
+        score_tokens="auto",
+        tokenizer=tok,
+    )
+    assert ids.shape == (2, 24)
+    assert valid_mask.shape == (2, 23)
+    assert score_mask.shape == (2, 23)
+    assert torch.equal(valid_mask, score_mask)
+    assert info["unpacked_single_doc"] is True
+    assert info["score_tokens_mode"] == "auto"
+    assert info["scored_tokens"] == 15 + 23
+    assert info["total_valid_tokens"] == 15 + 23
+
+    tok_a, tok_b = ord("A"), ord("B")
+    seen_docs: set[int] = set()
+    for r in range(2):
+        row = ids[r].tolist()
+        vm = valid_mask[r].tolist()
+        n_valid = sum(1 for x in vm if x)
+        real_toks = set(row[: n_valid + 1])
+        pad_toks = row[n_valid + 1 :]
+        assert len(real_toks) == 1, f"row {r} mixed multiple documents: {real_toks}"
+        doc_tok = next(iter(real_toks))
+        assert doc_tok in (tok_a, tok_b)
+        seen_docs.add(doc_tok)
+        if doc_tok == tok_a:
+            assert n_valid == 15
+            assert pad_toks == [tok.eos_token_id] * 8
+            assert not any(vm[15:])
+        else:
+            assert n_valid == 23
+            assert pad_toks == []
+            assert all(vm)
+    assert seen_docs == {tok_a, tok_b}
+
+
+def test_eval_assistant_masking_planted_faults_and_e2e(tmp_path: Path):
+    """Assistant-only masking isolates RL-masked prompt/pad errors while catching assistant errors."""
+    import numpy as np
+    from fitq.eval import (
+        EvalError,
+        _compute_logit_tensors,
+        _load_eval_tokens,
+        _summarize_token_slice,
+        evaluate_checkpoint,
+        format_eval_report,
+    )
+
+    tok = _ByteChatTok()
+    jsonl_p = tmp_path / "chat_and_prose.jsonl"
+    chat_rec = {
+        "category": "chat",
+        "messages": [
+            {"role": "system", "content": "SSSSSS"},
+            {"role": "user", "content": "UUUUUUUU"},
+            {"role": "assistant", "content": "XXXXXX"},
+            {"role": "user", "content": "VVVVVV"},
+            {"role": "assistant", "content": "YYYYYY"},
+        ],
+    }
+    prose_rec = {"category": "prose", "text": "PPPPPPPPPPPPPPPPPPPP"}
+    jsonl_p.write_text(json.dumps(chat_rec) + "\n" + json.dumps(prose_rec) + "\n", encoding="utf-8")
+
+    # 1. auto mode: chat row scores ONLY assistant response tokens; prose row scores all valid tokens
+    ids_auto, vmask_auto, smask_auto, info_auto = _load_eval_tokens(
+        [str(jsonl_p)], tmp_path, max_rows=8, seq_len=256, score_tokens="auto", tokenizer=tok
+    )
+    assert info_auto["unpacked_single_doc"] is True
+    assert info_auto["score_tokens_mode"] == "auto"
+    assert info_auto["rows"] == 2
+    assert info_auto["scored_tokens"] < info_auto["total_valid_tokens"]
+    assert all(c["enable_thinking"] is False for c in tok.template_calls)
+
+    chat_r = info_auto["row_categories"].index("chat")
+    prose_r = info_auto["row_categories"].index("prose")
+    # Every scored target on the chat row must be inside assistant turns (never 'S', 'U', 'V', or pad!)
+    chat_scored_targets = [
+        int(ids_auto[chat_r, p + 1]) for p in range(ids_auto.shape[1] - 1) if bool(smask_auto[chat_r, p])
+    ]
+    assert ord("X") in chat_scored_targets
+    assert ord("Y") in chat_scored_targets
+    assert ord("S") not in chat_scored_targets
+    assert ord("U") not in chat_scored_targets
+    assert ord("V") not in chat_scored_targets
+    assert tok.eos_token_id not in chat_scored_targets
+    # Prose row: all valid predictions are scored, right-padding is excluded
+    assert torch.equal(smask_auto[prose_r], vmask_auto[prose_r])
+    assert int(smask_auto[prose_r].sum().item()) == 19
+    assert not bool(vmask_auto[prose_r, 19:].any())
+
+    # 2. assistant mode: keeps ONLY chat row and scores ONLY assistant tokens
+    ids_asst, vmask_asst, smask_asst, info_asst = _load_eval_tokens(
+        [str(jsonl_p)], tmp_path, max_rows=8, seq_len=256, score_tokens="assistant", tokenizer=tok
+    )
+    assert info_asst["rows"] == 1
+    assert info_asst["row_categories"] == ["chat"]
+    assert info_asst["scored_tokens"] == int(smask_auto[chat_r].sum().item())
+    assert info_asst["scored_tokens"] < info_asst["total_valid_tokens"]
+
+    # 3. all mode: keeps both rows and scores ALL valid non-padding tokens
+    ids_all, vmask_all, smask_all, info_all = _load_eval_tokens(
+        [str(jsonl_p)], tmp_path, max_rows=8, seq_len=256, score_tokens="all", tokenizer=tok
+    )
+    assert info_all["rows"] == 2
+    assert torch.equal(smask_all, vmask_all)
+    assert info_all["scored_tokens"] == info_all["total_valid_tokens"]
+
+    # 4. Planted-fault isolation on masked logit evaluation (pad vs. user-prompt vs. assistant)
+    n_rows, s_len = ids_auto.shape
+    pred_len = s_len - 1
+    V = 256
+    base_logits = torch.full((n_rows, pred_len, V), -10.0, dtype=torch.float32)
+    base_logits[:, :, 7] = 10.0  # confident prediction on token 7
+    targets = ids_auto[:, 1:]
+
+    def _score_with_mask(q_logits: torch.Tensor, mask_2d: torch.Tensor) -> dict:
+        m_flat = mask_2d.reshape(-1)
+        kt, t1, t5, hm, hf, no, nq, ok = _compute_logit_tensors(
+            base_logits.reshape(-1, V), q_logits.reshape(-1, V), targets.reshape(-1), mask=m_flat
+        )
+        assert bool(ok.item())
+        return _summarize_token_slice(
+            kt.numpy(), t1.numpy(), t5.numpy(), hm.numpy(), hf.numpy(), no.numpy(), nq.numpy(),
+            mask=m_flat.numpy().astype(np.bool_),
+        )
+
+    # 4a. Planted huge error on PADDED positions -> ZERO effect on BOTH auto and all!
+    q_pad_err = base_logits.clone()
+    pad_positions = ~vmask_auto
+    assert bool(pad_positions.any())
+    q_pad_err[pad_positions, 7] = -20.0
+    q_pad_err[pad_positions, 9] = 20.0
+    m_pad_auto = _score_with_mask(q_pad_err, smask_auto)
+    m_pad_all = _score_with_mask(q_pad_err, vmask_auto)
+    assert m_pad_auto["kl_mean"] == pytest.approx(0.0, abs=1e-7)
+    assert m_pad_auto["top1_match"] == pytest.approx(1.0)
+    assert m_pad_all["kl_mean"] == pytest.approx(0.0, abs=1e-7)
+    assert m_pad_all["top1_match"] == pytest.approx(1.0)
+
+    # 4b. Planted huge error on RL-masked SYSTEM/USER PROMPT positions -> auto stays 0.0, all GOES RED!
+    q_prompt_err = base_logits.clone()
+    prompt_positions = vmask_auto & (~smask_auto)
+    assert bool(prompt_positions.any())
+    q_prompt_err[prompt_positions, 7] = -20.0
+    q_prompt_err[prompt_positions, 9] = 20.0
+    m_pr_auto = _score_with_mask(q_prompt_err, smask_auto)
+    m_pr_all = _score_with_mask(q_prompt_err, vmask_auto)
+    assert m_pr_auto["kl_mean"] == pytest.approx(0.0, abs=1e-7)
+    assert m_pr_auto["top1_match"] == pytest.approx(1.0)
+    assert m_pr_auto["hc_flips"] == 0
+    assert m_pr_all["kl_mean"] > 1.0
+    assert m_pr_all["top1_match"] < 1.0
+    assert m_pr_all["hc_flips"] == int(prompt_positions.sum().item())
+
+    # 4c. Planted huge error on an ASSISTANT token -> BOTH auto AND all GO RED!
+    q_asst_err = base_logits.clone()
+    asst_idx = torch.nonzero(smask_auto[chat_r], as_tuple=False).squeeze(-1)
+    assert asst_idx.numel() > 0
+    pos_hit = int(asst_idx[0].item())
+    q_asst_err[chat_r, pos_hit, 7] = -20.0
+    q_asst_err[chat_r, pos_hit, 9] = 20.0
+    m_as_auto = _score_with_mask(q_asst_err, smask_auto)
+    m_as_all = _score_with_mask(q_asst_err, vmask_auto)
+    assert m_as_auto["kl_mean"] > 0.1
+    assert m_as_auto["hc_flips"] == 1
+    assert m_as_all["kl_mean"] > 0.05
+    assert m_as_all["hc_flips"] == 1
+
+    # 5. End-to-end evaluate_checkpoint on tiny Qwen3 with JSONL chat+prose file
+    orig_dir = tmp_path / "tiny_qwen3_chat"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=31)
+    q_exact = tmp_path / "fitq_chat_exact"
+    _write_fitq_from_sd(q_exact, orig_dir, sd, quantize_linears=False)
+    q_p8 = tmp_path / "fitq_chat_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+
+    rep_auto = evaluate_checkpoint(
+        orig_dir, q_exact, [str(jsonl_p)], rows=4, seq_len=128, score_tokens="auto",
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_auto["score_tokens_mode"] == "auto"
+    assert rep_auto["unpacked_single_doc"] is True
+    assert rep_auto["scored_tokens"] == rep_auto["tokens_evaluated"]
+    assert rep_auto["scored_tokens"] < rep_auto["total_valid_tokens"]
+    assert rep_auto["metrics"]["kl_mean"] == pytest.approx(0.0, abs=1e-6)
+    txt_auto = format_eval_report(rep_auto)
+    assert "unpacked single-doc" in txt_auto
+    assert "mode=auto" in txt_auto
+
+    rep_p8_asst = evaluate_checkpoint(
+        orig_dir, q_p8, [str(jsonl_p)], rows=4, seq_len=128, score_tokens="assistant",
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_p8_asst["score_tokens_mode"] == "assistant"
+    assert rep_p8_asst["text"]["rows"] == 1
+    assert rep_p8_asst["scored_tokens"] < rep_p8_asst["total_valid_tokens"]
+    assert 0.0 < rep_p8_asst["metrics"]["kl_mean"] < 0.05
+
+    rep_p8_all = evaluate_checkpoint(
+        orig_dir, q_p8, [str(jsonl_p)], rows=4, seq_len=128, score_tokens="all",
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_p8_all["score_tokens_mode"] == "all"
+    assert rep_p8_all["scored_tokens"] == rep_p8_all["total_valid_tokens"]
+    assert rep_p8_all["scored_tokens"] > rep_auto["scored_tokens"]
+
+    # 6. Refusal check: --score-tokens assistant on bare .pt tensor MUST refuse cleanly
+    bare_pt = tmp_path / "bare.pt"
+    torch.save(torch.randint(0, 256, (2, 16), dtype=torch.int64), bare_pt)
+    with pytest.raises(EvalError, match="--score-tokens assistant"):
+        evaluate_checkpoint(
+            orig_dir, q_exact, [str(bare_pt)], rows=2, seq_len=16, score_tokens="assistant",
+            device="cpu", dtype="fp32", quiet=True,
+        )

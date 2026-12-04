@@ -221,18 +221,100 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _render_chat_messages(msgs: list[dict[str, str]], tok: Any) -> str:
-    """Format normalized chat messages using the model's chat template when available."""
-    if not msgs:
-        return ""
-    if hasattr(tok, "apply_chat_template"):
+def _has_reasoning_trace(msgs: list[dict[str, str]]) -> bool:
+    """Return True when any assistant turn carries an explicit reasoning trace (``reasoning_content`` or ``<think>``)."""
+    for m in msgs:
+        if str(m.get("role", "")).strip().lower() != "assistant":
+            continue
+        rc = m.get("reasoning_content")
+        if isinstance(rc, str) and rc.strip():
+            return True
+        content = str(m.get("content", ""))
+        if "<think>" in content or "</think>" in content:
+            return True
+    return False
+
+
+def _merge_leading_system_messages(msgs: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Collapse consecutive leading ``system`` messages into one so templates never emit duplicate system blocks."""
+    if len(msgs) <= 1 or str(msgs[0].get("role", "")).strip().lower() != "system":
+        return msgs
+    i = 0
+    sys_parts: list[str] = []
+    while i < len(msgs) and str(msgs[i].get("role", "")).strip().lower() == "system":
+        part = str(msgs[i].get("content", "")).strip()
+        if part:
+            sys_parts.append(part)
+        i += 1
+    if i <= 1:
+        return msgs
+    merged = [{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []
+    merged.extend(msgs[i:])
+    return merged
+
+
+def _apply_chat_template_safe(
+    tok: Any,
+    msgs: list[dict[str, str]],
+    *,
+    add_generation_prompt: bool = False,
+    enable_thinking: bool = False,
+) -> str | None:
+    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` when accepted, else clean fallback."""
+    if not hasattr(tok, "apply_chat_template"):
+        return None
+    norm = _merge_leading_system_messages(msgs)
+    try:
+        rendered = tok.apply_chat_template(
+            norm,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+        if isinstance(rendered, str) and rendered.strip():
+            return rendered
+    except TypeError:
         try:
-            rendered = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            rendered = tok.apply_chat_template(
+                norm,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+            )
             if isinstance(rendered, str) and rendered.strip():
                 return rendered
         except Exception:
-            pass
-    return "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _render_chat_messages(
+    msgs: list[dict[str, str]],
+    tok: Any,
+    *,
+    add_generation_prompt: bool = False,
+    enable_thinking: bool | None = None,
+) -> str:
+    """Format normalized chat messages using the model's chat template when available.
+
+    Disables thinking mode (``enable_thinking=False``) for records without an explicit reasoning trace
+    (no ``reasoning_content`` and no ``<think>`` tag in assistant turns) so thinking-capable templates do
+    not inject high-effort reasoning system prompts before non-reasoning replies.
+    """
+    if not msgs:
+        return ""
+    norm = _merge_leading_system_messages(msgs)
+    want_thinking = _has_reasoning_trace(norm) if enable_thinking is None else bool(enable_thinking)
+    rendered = _apply_chat_template_safe(
+        tok,
+        norm,
+        add_generation_prompt=add_generation_prompt,
+        enable_thinking=want_thinking,
+    )
+    if rendered is not None:
+        return rendered
+    return "\n".join(f"{m['role']}: {m['content']}" for m in norm)
 
 
 def _extract_message_content(raw: Any) -> str:
@@ -252,36 +334,28 @@ def _extract_message_content(raw: Any) -> str:
     return ""
 
 
-def _render_record_text(obj: dict, tok: Any) -> str:
-    """Extract plain text from a JSONL / Hugging Face record.
+def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, str]] | None, str]:
+    """Extract normalized ``(chat_messages, plain_text)`` from a JSONL / Hugging Face record.
 
-    Supports common public schemas:
-      - ``text``, ``content``
-      - ``prompt`` + ``completion`` (raw concatenation) or ``prompt`` + ``response`` / ``code`` (chat turn)
-      - ``messages`` (OpenAI / Hugging Face chat format)
-      - ``conversations`` (ShareGPT ``from``/``value`` or ``role``/``content`` chat format)
-      - ``instruction`` (+ optional ``input``) + ``output`` (Alpaca format)
-      - ``question`` + ``answer`` (QA / math datasets such as GSM8K)
-      - ``problem`` + ``solution`` (math / reasoning datasets)
-      - ``code`` (standalone code field)
+    Returns ``(msgs, "")`` for structured chat/turn schemas (``messages``, ``conversations``,
+    ``prompt``+``response``/``code``, ``instruction``+``output``, ``question``+``answer``,
+    ``problem``+``solution``), ``(None, text)`` for plain-text schemas (``text``, ``content``,
+    ``prompt``+``completion``, ``code``), or ``(None, "")`` when empty/unrecognized.
     """
     if isinstance(obj.get("text"), str) and obj["text"].strip():
-        return obj["text"]
+        return None, obj["text"]
     if isinstance(obj.get("content"), str) and obj["content"].strip():
-        return obj["content"]
+        return None, obj["content"]
     if isinstance(obj.get("prompt"), str) and isinstance(obj.get("completion"), str):
         combined = obj["prompt"] + obj["completion"]
         if combined.strip():
-            return combined
+            return None, combined
     if isinstance(obj.get("prompt"), str) and isinstance(obj.get("response"), str):
         if obj["prompt"].strip() and obj["response"].strip():
-            return _render_chat_messages(
-                [
-                    {"role": "user", "content": obj["prompt"].strip()},
-                    {"role": "assistant", "content": obj["response"].strip()},
-                ],
-                tok,
-            )
+            return [
+                {"role": "user", "content": obj["prompt"].strip()},
+                {"role": "assistant", "content": obj["response"].strip()},
+            ], ""
 
     msgs = obj.get("messages")
     if isinstance(msgs, list) and msgs:
@@ -290,10 +364,18 @@ def _render_record_text(obj: dict, tok: Any) -> str:
             if not isinstance(m, dict):
                 continue
             content_s = _extract_message_content(m.get("content"))
-            if content_s.strip():
-                norm.append({"role": str(m.get("role") or "user").strip() or "user", "content": content_s})
+            rc = m.get("reasoning_content")
+            rc_s = rc if isinstance(rc, str) and rc.strip() else None
+            if content_s.strip() or rc_s is not None:
+                entry: dict[str, str] = {
+                    "role": str(m.get("role") or "user").strip() or "user",
+                    "content": content_s,
+                }
+                if rc_s is not None:
+                    entry["reasoning_content"] = rc_s
+                norm.append(entry)
         if norm:
-            return _render_chat_messages(norm, tok)
+            return norm, ""
 
     convs = obj.get("conversations")
     if isinstance(convs, list) and convs:
@@ -307,7 +389,7 @@ def _render_record_text(obj: dict, tok: Any) -> str:
             if isinstance(val, str) and val.strip():
                 norm.append({"role": role, "content": val.strip()})
         if norm:
-            return _render_chat_messages(norm, tok)
+            return norm, ""
 
     if isinstance(obj.get("instruction"), str) and isinstance(obj.get("output"), str):
         instr = obj["instruction"].strip()
@@ -315,24 +397,37 @@ def _render_record_text(obj: dict, tok: Any) -> str:
         if instr and out:
             inp = obj.get("input")
             user_text = f"{instr}\n\n{inp.strip()}" if isinstance(inp, str) and inp.strip() else instr
-            return _render_chat_messages(
-                [{"role": "user", "content": user_text}, {"role": "assistant", "content": out}],
-                tok,
-            )
+            return [{"role": "user", "content": user_text}, {"role": "assistant", "content": out}], ""
 
     for q_key, a_key in (("question", "answer"), ("problem", "solution"), ("prompt", "code")):
         if isinstance(obj.get(q_key), str) and isinstance(obj.get(a_key), str):
             q_val = obj[q_key].strip()
             a_val = obj[a_key].strip()
             if q_val and a_val:
-                return _render_chat_messages(
-                    [{"role": "user", "content": q_val}, {"role": "assistant", "content": a_val}],
-                    tok,
-                )
+                return [{"role": "user", "content": q_val}, {"role": "assistant", "content": a_val}], ""
 
     if isinstance(obj.get("code"), str) and obj["code"].strip():
-        return obj["code"]
-    return ""
+        return None, obj["code"]
+    return None, ""
+
+
+def _render_record_text(obj: dict, tok: Any) -> str:
+    """Extract plain text from a JSONL / Hugging Face record.
+
+    Supports common public schemas:
+      - ``text``, ``content``
+      - ``prompt`` + ``completion`` (raw concatenation) or ``prompt`` + ``response`` / ``code`` (chat turn)
+      - ``messages`` (OpenAI / Hugging Face chat format)
+      - ``conversations`` (ShareGPT ``from``/``value`` or ``role``/``content`` chat format)
+      - ``instruction`` (+ optional ``input``) + ``output`` (Alpaca format)
+      - ``question`` + ``answer`` (QA / math datasets such as GSM8K)
+      - ``problem`` + ``solution`` (math / reasoning datasets)
+      - ``code`` (standalone code field)
+    """
+    msgs, plain = _extract_record_chat_or_text(obj)
+    if msgs is not None:
+        return _render_chat_messages(msgs, tok)
+    return plain
 
 
 def _read_jsonl_file(
@@ -485,6 +580,114 @@ def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict
     return src_meta, plan_items
 
 
+def _read_jsonl_structured(
+    path: Path,
+    default_cat: str,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, list[dict[str, str]] | None, str]]:
+    """Read a JSONL/JSONL.GZ file into ``[(category, chat_messages_or_None, plain_text), ...]``."""
+    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+    seen_chars = 0
+    with _open_text_auto(path) as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise IngestError(f"{path}:{lineno}: invalid JSON ({e})") from None
+            if not isinstance(obj, dict):
+                raise IngestError(f"{path}:{lineno}: expected JSON object")
+            if explicit_cat:
+                cat = default_cat
+            else:
+                cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
+            msgs, plain = _extract_record_chat_or_text(obj)
+            if msgs is not None:
+                docs.append((cat, msgs, ""))
+                seen_chars += sum(len(m["content"]) for m in msgs)
+            elif plain.strip():
+                docs.append((cat, None, plain))
+                seen_chars += len(plain)
+            if max_chars is not None and seen_chars >= max_chars:
+                break
+    return docs
+
+
+def _load_hf_structured(
+    spec: str,
+    default_cat: str,
+    max_docs: int = 8192,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, list[dict[str, str]] | None, str]]:
+    ds_name = spec[3:] if spec.startswith("hf:") else spec
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError as e:
+        raise IngestError(
+            f"HuggingFace dataset {ds_name!r} requires the 'datasets' package (pip install datasets)"
+        ) from e
+    parts = ds_name.split(":", 2)
+    name = parts[0]
+    subset = (parts[1] or None) if len(parts) >= 2 else None
+    split = (parts[2] or "train") if len(parts) == 3 else "train"
+    try:
+        ds = load_dataset(name, subset, split=split, streaming=True)
+    except Exception as e:
+        raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
+    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+    seen_chars = 0
+    for idx, row in enumerate(ds):
+        if idx >= max_docs:
+            break
+        if isinstance(row, dict):
+            if explicit_cat:
+                cat = default_cat
+            else:
+                cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
+            msgs, plain = _extract_record_chat_or_text(row)
+            if msgs is not None:
+                docs.append((cat, msgs, ""))
+                seen_chars += sum(len(m["content"]) for m in msgs)
+            elif plain.strip():
+                docs.append((cat, None, plain))
+                seen_chars += len(plain)
+            if max_chars is not None and seen_chars >= max_chars:
+                break
+    if not docs:
+        raise IngestError(
+            f"HuggingFace dataset {ds_name!r} yielded 0 non-empty text records "
+            "(supported columns: text, content, code, messages, conversations, "
+            "prompt+completion/response/code, instruction+output, question+answer, problem+solution)"
+        )
+    return docs
+
+
+def _load_plan_structured_documents(
+    plan_items: list[tuple[str, str, Path | str, bool]],
+    *,
+    max_chars_per_source: int | None = None,
+) -> list[tuple[str, list[dict[str, str]] | None, str]]:
+    """Load all plan items preserving structured chat turns vs. plain text per document."""
+    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+    for kind, cat, target, explicit in plan_items:
+        if kind == "jsonl":
+            docs.extend(_read_jsonl_structured(Path(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
+        elif kind == "txt":
+            for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
+                docs.append((c, None, txt))
+        elif kind == "hf_dataset":
+            docs.extend(_load_hf_structured(str(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
+    if not docs:
+        raise IngestError("text sources contained 0 non-empty documents")
+    return docs
+
+
 def _load_plan_documents(
     plan_items: list[tuple[str, str, Path | str, bool]],
     tok: Any,
@@ -566,33 +769,79 @@ def _pack_category_rows(
     *,
     max_rows: int | None = None,
     batch_size: int = 64,
+    prefer_unbroken: bool = True,
+    no_stitch: bool = False,
 ) -> list[list[int]]:
     """Deterministically tokenize (in batches) and pack documents of one category into fixed ``seq_len`` token rows.
 
-    When ``max_rows`` is set, stops tokenizing as soon as ``max_rows * seq_len`` tokens have been collected
-    (100% bit-identical to tokenizing the entire shuffled stream and slicing ``[:max_rows]``!).
+    When ``no_stitch=True``, never concatenates unrelated documents across boundaries; only single documents
+    with ``len(ids) >= seq_len`` contribute unbroken ``seq_len`` chunks.
+    When ``prefer_unbroken=True`` (default, with ``no_stitch=False``), prefers unbroken single-document chunks
+    first and only falls back to EOS-separated stream stitching when fewer than ``max_rows`` unbroken rows exist.
     """
     order = list(range(len(texts)))
     rng.shuffle(order)
-    need_tokens = (int(max_rows) * int(seq_len)) if (max_rows is not None and max_rows > 0) else None
-    stream: list[int] = []
     step = max(1, int(batch_size))
+    cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
+    need_tokens = (cap * int(seq_len)) if cap is not None else None
+
+    if not prefer_unbroken and not no_stitch:
+        stream: list[int] = []
+        for off in range(0, len(order), step):
+            batch_texts = [texts[idx] for idx in order[off : off + step]]
+            for ids in _encode_batch(tok, batch_texts):
+                if not ids:
+                    continue
+                stream.extend(ids)
+                stream.append(eos_id)
+                if need_tokens is not None and len(stream) >= need_tokens:
+                    break
+            if need_tokens is not None and len(stream) >= need_tokens:
+                break
+        rows: list[list[int]] = []
+        limit = len(stream) - seq_len + 1
+        for off in range(0, limit, seq_len):
+            rows.append(stream[off: off + seq_len])
+            if cap is not None and len(rows) >= cap:
+                break
+        return rows
+
+    unbroken: list[list[int]] = []
+    fallback_stream: list[int] = []
     for off in range(0, len(order), step):
         batch_texts = [texts[idx] for idx in order[off : off + step]]
         for ids in _encode_batch(tok, batch_texts):
             if not ids:
                 continue
-            stream.extend(ids)
-            stream.append(eos_id)
-            if need_tokens is not None and len(stream) >= need_tokens:
-                break
-        if need_tokens is not None and len(stream) >= need_tokens:
+            n_tok = len(ids)
+            if n_tok >= seq_len:
+                n_full = n_tok // seq_len
+                for k in range(n_full):
+                    unbroken.append(ids[k * seq_len : (k + 1) * seq_len])
+                    if cap is not None and len(unbroken) >= cap:
+                        break
+                if cap is not None and len(unbroken) >= cap:
+                    break
+                if not no_stitch:
+                    rem_tok = ids[n_full * seq_len :]
+                    if rem_tok and (need_tokens is None or len(fallback_stream) < need_tokens):
+                        fallback_stream.extend(rem_tok)
+                        fallback_stream.append(eos_id)
+            elif not no_stitch:
+                if need_tokens is None or len(fallback_stream) < need_tokens:
+                    fallback_stream.extend(ids)
+                    fallback_stream.append(eos_id)
+        if cap is not None and len(unbroken) >= cap:
             break
-    rows: list[list[int]] = []
-    limit = len(stream) - seq_len + 1
+
+    if no_stitch or (cap is not None and len(unbroken) >= cap):
+        return unbroken[:cap] if cap is not None else unbroken
+
+    rows = list(unbroken)
+    limit = len(fallback_stream) - seq_len + 1
     for off in range(0, limit, seq_len):
-        rows.append(stream[off: off + seq_len])
-        if max_rows is not None and len(rows) >= max_rows:
+        rows.append(fallback_stream[off: off + seq_len])
+        if cap is not None and len(rows) >= cap:
             break
     return rows
 
@@ -674,6 +923,8 @@ def ingest_calibration_text(
     seed: int = 0,
     tokenizer: Any = None,
     trust_remote_code: bool = False,
+    prefer_unbroken: bool = True,
+    no_stitch: bool = False,
 ) -> dict:
     """Ingest calibration text into ``out_dir/tokens.pt`` + ``out_dir/manifest.json`` (deterministic & resumable).
 
@@ -716,6 +967,8 @@ def ingest_calibration_text(
         "seq_len": int(seq_len),
         "domain_weights": weights,
         "seed": int(seed),
+        "prefer_unbroken": bool(prefer_unbroken),
+        "no_stitch": bool(no_stitch),
     }
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -751,7 +1004,16 @@ def ingest_calibration_text(
         else:
             share = float(cat_chars[cat]) / float(tot_chars)
             cap_c = min(want_total, max(1, int(math.ceil(want_total * share * 1.5)) + 16))
-        cat_rows = _pack_category_rows(by_cat[cat], tok, seq_len, eos_id, rng, max_rows=cap_c)
+        cat_rows = _pack_category_rows(
+            by_cat[cat],
+            tok,
+            seq_len,
+            eos_id,
+            rng,
+            max_rows=cap_c,
+            prefer_unbroken=prefer_unbroken,
+            no_stitch=no_stitch,
+        )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
         if cat_rows:
@@ -760,6 +1022,11 @@ def ingest_calibration_text(
     avail = {c: len(rs) for c, rs in packed_by_cat.items()}
     total_avail = sum(avail.values())
     if total_avail == 0:
+        if no_stitch:
+            raise IngestError(
+                f"no_stitch=True produced 0 single-document rows of length >= {seq_len} tokens; "
+                "provide longer single documents, lower seq_len, or disable no_stitch"
+            )
         raise IngestError(
             f"tokenized text produced 0 full rows of length {seq_len} tokens; provide more calibration text or lower seq_len"
         )
@@ -804,6 +1071,8 @@ def ingest_calibration_text(
         "extra_coverage_rows": len(selected_extra),
         "seq_len": int(seq_len),
         "seed": int(seed),
+        "prefer_unbroken": bool(prefer_unbroken),
+        "no_stitch": bool(no_stitch),
         "categories": cat_counts,
         "row_categories": row_categories,
         "domain_weights": weights,

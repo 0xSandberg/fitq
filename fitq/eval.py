@@ -24,11 +24,12 @@ import inspect
 import json
 import math
 import os
+import random
 import sys
-import tempfile
 import time
 import types
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -52,13 +53,21 @@ from fitq.text.ingest import (
     DEFAULT_EVAL_DOMAIN_WEIGHTS,
     IngestError,
     _allocate_counts,
+    _apply_chat_template_safe,
+    _encode_tokens,
+    _fingerprint_sources,
+    _has_reasoning_trace,
+    _load_plan_structured_documents,
+    _load_tokenizer,
+    _merge_leading_system_messages,
+    _render_chat_messages,
     default_eval_source,
-    ingest_calibration_text,
     parse_domain_weights,
     parse_text_specs,
 )
 
 ACTIVATION_ROUTES = ("a8", "a16")
+SCORE_TOKEN_MODES = ("auto", "assistant", "all")
 LOW_DOMAIN_TOKENS = 8192
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
@@ -105,6 +114,136 @@ def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
         torch.cuda.empty_cache()
 
 
+def _common_prefix_len_str(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _common_prefix_len_ids(a: list[int], b: list[int]) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _find_assistant_token_spans(
+    msgs: list[dict[str, str]],
+    tok: Any,
+    full_str: str,
+    full_ids: list[int],
+    *,
+    enable_thinking: bool | None = None,
+) -> list[tuple[int, int]]:
+    """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``.
+
+    Aligns against ``apply_chat_template(..., add_generation_prompt=True, enable_thinking=...)``
+    when available, with content-anchor fallback for thinking templates or custom/stub tokenizers.
+    """
+    norm_msgs = _merge_leading_system_messages(msgs)
+    want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
+    char_spans: list[tuple[int, int]] = []
+    n_full = len(full_str)
+    cursor = 0
+
+    for i, msg in enumerate(norm_msgs):
+        if str(msg.get("role", "")).strip().lower() != "assistant":
+            continue
+        content = str(msg.get("content", ""))
+        content_s = content.strip()
+        rc = str(msg.get("reasoning_content", ""))
+        rc_s = rc.strip()
+        if not content_s and not rc_s:
+            continue
+        anchor = rc if rc_s else content
+        anchor_s = rc_s if rc_s else content_s
+
+        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking) if i > 0 else ""
+        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking)
+
+        c_start: int | None = None
+        c_end: int | None = None
+
+        if after_str and full_str.startswith(after_str) and after_str.startswith(before_str):
+            c_end = len(after_str)
+            gen_str = (
+                _apply_chat_template_safe(
+                    tok,
+                    norm_msgs[:i],
+                    add_generation_prompt=True,
+                    enable_thinking=want_thinking,
+                )
+                if i > 0
+                else None
+            )
+            if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
+                c_start = len(gen_str)
+            else:
+                idx = after_str.find(anchor, len(before_str))
+                if idx < 0 and anchor_s != anchor:
+                    idx = after_str.find(anchor_s, len(before_str))
+                if idx >= len(before_str):
+                    c_start = idx
+                elif gen_str is not None:
+                    lcp = _common_prefix_len_str(gen_str, after_str)
+                    if len(before_str) < lcp < c_end:
+                        c_start = lcp
+                if c_start is None:
+                    c_start = len(before_str)
+        else:
+            idx = full_str.find(anchor, cursor)
+            found_len = len(anchor)
+            if idx < 0 and anchor_s != anchor:
+                idx = full_str.find(anchor_s, cursor)
+                found_len = len(anchor_s)
+            if idx >= 0:
+                c_start = idx
+                end_pos = idx + found_len
+                if rc_s and content_s:
+                    c_idx = full_str.find(content_s, end_pos)
+                    if c_idx >= end_pos:
+                        end_pos = c_idx + len(content_s)
+                c_end = min(n_full, end_pos)
+
+        if c_start is not None and c_end is not None and c_end > c_start:
+            char_spans.append((c_start, c_end))
+            cursor = max(cursor, c_end)
+
+    tok_spans: list[tuple[int, int]] = []
+    n_ids = len(full_ids)
+    for c_start, c_end in char_spans:
+        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
+        t_start = _common_prefix_len_ids(full_ids, p_start)
+        if c_end >= n_full:
+            t_end = n_ids
+        else:
+            p_end = _encode_tokens(tok, full_str[:c_end])
+            t_end = _common_prefix_len_ids(full_ids, p_end)
+            if t_end <= t_start:
+                t_end = min(n_ids, len(p_end))
+        if t_end > t_start:
+            tok_spans.append((t_start, t_end))
+    return tok_spans
+
+
+def _resolve_pad_token_id(tok: Any) -> int:
+    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
+        raw = getattr(tok, attr, None)
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if raw is not None:
+            try:
+                val = int(raw)
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
 def _load_eval_tokens(
     text_specs: list[str],
     model_dir: Path,
@@ -112,19 +251,38 @@ def _load_eval_tokens(
     max_rows: int,
     seq_len: int,
     domain_weights: str | dict[str, float] | None = None,
+    score_tokens: str = "auto",
     trust_remote_code: bool = False,
-) -> tuple[torch.Tensor, dict]:
-    """Load or pack held-out evaluation token IDs of shape [rows, seq_len] (int64)."""
+    tokenizer: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+    """Load held-out evaluation token IDs ``[rows, seq_len]`` plus ``(valid_mask, score_mask, info)``.
+
+    For JSONL / chat / text / HF dataset inputs, each row contains at most ONE single document
+    (never concatenating unrelated documents across boundaries) with right-padding excluded via
+    ``valid_mask`` and optional assistant-turn selection via ``score_mask``.
+    Bare ``.pt`` tensors and pre-packed directories remain backward-compatible (all tokens scored).
+    """
     if not text_specs:
         raise EvalError(
             "No held-out evaluation text specified. Pass --text FILE.jsonl, --text packed_dir/, "
             "or --text hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
         )
+    if int(max_rows) < 1:
+        raise EvalError(f"--rows must be >= 1, got {max_rows}")
+    if int(seq_len) < 2:
+        raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {seq_len}")
+    score_mode = str(score_tokens).strip().lower()
+    if score_mode not in SCORE_TOKEN_MODES:
+        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
 
-    # Fast path: single bare .pt token tensor or packed calibration/eval directory
+    # Fast path: single bare .pt token tensor or pre-packed calibration/eval directory
     if len(text_specs) == 1:
         p = Path(text_specs[0])
         if p.is_file() and p.suffix == ".pt":
+            if score_mode == "assistant":
+                raise EvalError(
+                    f"--score-tokens assistant cannot be used with a bare token tensor ({p}) that has no chat turn metadata"
+                )
             ids = torch.load(p, weights_only=True)
             if not isinstance(ids, torch.Tensor) or ids.dim() != 2:
                 raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
@@ -133,8 +291,22 @@ def _load_eval_tokens(
             ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
             if domain_weights is not None:
                 raise EvalError(f"--domain-weights cannot be used with a bare token tensor ({p}) that has no domain tags")
-            return _trim_tokens(ids, max_rows=max_rows, seq_len=seq_len, source=str(p), sha256=sha, ids_sha256=ids_sha)
+            trimmed, info = _trim_tokens(
+                ids,
+                max_rows=max_rows,
+                seq_len=seq_len,
+                source=str(p),
+                sha256=sha,
+                ids_sha256=ids_sha,
+                score_tokens_mode=score_mode,
+            )
+            full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
+            return trimmed, full_mask, full_mask.clone(), info
         if p.is_dir() and (p / "tokens.pt").is_file():
+            if score_mode == "assistant":
+                raise EvalError(
+                    f"--score-tokens assistant cannot be used with pre-packed directory ({p}) that has no chat turn metadata"
+                )
             tok_file = p / "tokens.pt"
             ids = torch.load(tok_file, weights_only=True).to(torch.int64).contiguous()
             sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
@@ -169,7 +341,7 @@ def _load_eval_tokens(
                 picked.sort()
                 ids = ids[picked].contiguous()
                 row_cats = [row_cats[i] for i in picked]
-            return _trim_tokens(
+            trimmed, info = _trim_tokens(
                 ids,
                 max_rows=max_rows,
                 seq_len=seq_len,
@@ -177,51 +349,201 @@ def _load_eval_tokens(
                 sha256=sha,
                 ids_sha256=ids_sha,
                 row_categories=row_cats,
+                score_tokens_mode=score_mode,
             )
+            full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
+            return trimmed, full_mask, full_mask.clone(), info
 
     # Auto-balance rows evenly across categories when >= 2 explicitly named domains are passed (never dropping unnamed sources!)
+    try:
+        parsed = parse_text_specs(text_specs)
+    except IngestError as e:
+        raise EvalError(f"Failed to parse evaluation text specs: {e}") from None
+
     eff_weights = domain_weights
     if eff_weights is None:
-        try:
-            parsed = parse_text_specs(text_specs)
-            named = list(dict.fromkeys(cat for cat, _ in parsed if cat is not None))
-            if len(named) >= 2:
-                all_cats = list(dict.fromkeys((cat or "general") for cat, _ in parsed))
-                eff_weights = {c: 1.0 for c in all_cats}
-        except IngestError:
-            pass
+        named = list(dict.fromkeys(cat for cat, _ in parsed if cat is not None))
+        if len(named) >= 2:
+            all_cats = list(dict.fromkeys((cat or "general") for cat, _ in parsed))
+            eff_weights = {c: 1.0 for c in all_cats}
 
-    # General path: .jsonl, .txt, directory of files, or hf:dataset[:config[:split]]
-    with tempfile.TemporaryDirectory(prefix="fitq-eval-text-") as td:
-        out_dir = Path(td) / "packed"
-        try:
-            res = ingest_calibration_text(
-                text_specs,
-                model_dir,
-                out_dir,
-                rows=max_rows,
-                seq_len=seq_len,
-                domain_weights=eff_weights,
-                trust_remote_code=trust_remote_code,
-            )
-        except IngestError as e:
-            raise EvalError(f"Failed to ingest evaluation text: {e}") from None
-        tok_file = Path(res["dir"]) / "tokens.pt"
-        ids = torch.load(tok_file, weights_only=True).to(torch.int64).contiguous()
-        sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
-        ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
-        man = res.get("manifest") or {}
-        rc = man.get("row_categories")
-        row_cats = [str(c) for c in rc] if isinstance(rc, list) and len(rc) >= int(ids.shape[0]) else None
-        return _trim_tokens(
-            ids,
-            max_rows=max_rows,
-            seq_len=seq_len,
-            source=", ".join(text_specs),
-            sha256=sha,
-            ids_sha256=ids_sha,
-            row_categories=row_cats,
+    try:
+        weights = parse_domain_weights(eff_weights)
+        src_meta, plan_items = _fingerprint_sources(parsed)
+        tok = tokenizer if tokenizer is not None else _load_tokenizer(model_dir, trust_remote_code=trust_remote_code)
+        max_chars_src = max(64 << 20, int(max_rows) * int(seq_len) * 16)
+        docs = _load_plan_structured_documents(plan_items, max_chars_per_source=max_chars_src)
+    except IngestError as e:
+        raise EvalError(f"Failed to ingest evaluation text: {e}") from None
+
+    pad_id = _resolve_pad_token_id(tok)
+
+    # Group single documents by category; NEVER concatenate unrelated documents into the same eval row.
+    by_cat: dict[str, list[tuple[list[dict[str, str]] | None, str]]] = {}
+    for cat, msgs, plain in docs:
+        by_cat.setdefault(cat, []).append((msgs, plain))
+
+    cat_chars: dict[str, int] = {}
+    for cat, items in by_cat.items():
+        cat_chars[cat] = sum(
+            sum(len(m["content"]) for m in msgs) if msgs is not None else len(plain)
+            for msgs, plain in items
         )
+    tot_chars = max(1, sum(cat_chars.values()))
+    rng = random.Random(0)
+
+    rows_by_cat: dict[str, list[tuple[list[int], list[tuple[int, int]], bool, bool]]] = {}
+    any_capped_unweighted = False
+    skipped_no_asst = 0
+
+    for cat in sorted(by_cat):
+        cat_docs = by_cat[cat]
+        if len(by_cat) == 1 or weights is not None:
+            cap_c = int(max_rows)
+        else:
+            share = float(cat_chars[cat]) / float(tot_chars)
+            cap_c = min(int(max_rows), max(1, int(math.ceil(int(max_rows) * share * 1.5)) + 16))
+        order = list(range(len(cat_docs)))
+        rng.shuffle(order)
+        picked_cat: list[tuple[list[int], list[tuple[int, int]], bool, bool]] = []
+        for idx in order:
+            msgs, plain = cat_docs[idx]
+            if msgs is not None:
+                want_thinking = _has_reasoning_trace(msgs)
+                full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking)
+                full_ids = _encode_tokens(tok, full_str)
+                has_asst_role = any(str(m.get("role", "")).strip().lower() == "assistant" for m in msgs)
+                asst_tok_spans = (
+                    _find_assistant_token_spans(msgs, tok, full_str, full_ids, enable_thinking=want_thinking)
+                    if (has_asst_role and score_mode != "all")
+                    else []
+                )
+                is_chat = True
+            else:
+                full_ids = _encode_tokens(tok, plain)
+                has_asst_role = False
+                asst_tok_spans = []
+                is_chat = False
+
+            doc_ids = full_ids[: int(seq_len)]
+            doc_len = len(doc_ids)
+            if doc_len < 2:
+                continue
+
+            asst_pred_spans: list[tuple[int, int]] = []
+            for ts, te in asst_tok_spans:
+                ps = max(0, ts - 1)
+                pe = min(doc_len - 1, te - 1)
+                if pe > ps:
+                    asst_pred_spans.append((ps, pe))
+
+            if score_mode == "all":
+                scored_spans = [(0, doc_len - 1)]
+                asst_masked = False
+            elif score_mode == "assistant":
+                if not asst_pred_spans:
+                    skipped_no_asst += 1
+                    continue
+                scored_spans = asst_pred_spans
+                asst_masked = True
+            else:  # auto
+                if is_chat and has_asst_role:
+                    if not asst_pred_spans:
+                        skipped_no_asst += 1
+                        continue
+                    scored_spans = asst_pred_spans
+                    asst_masked = True
+                else:
+                    scored_spans = [(0, doc_len - 1)]
+                    asst_masked = False
+
+            picked_cat.append((doc_ids, scored_spans, is_chat, asst_masked))
+            if len(picked_cat) >= cap_c:
+                break
+
+        if weights is None and len(by_cat) > 1 and len(picked_cat) >= cap_c:
+            any_capped_unweighted = True
+        if picked_cat:
+            rows_by_cat[cat] = picked_cat
+
+    avail = {c: len(rs) for c, rs in rows_by_cat.items()}
+    total_avail = sum(avail.values())
+    if total_avail == 0:
+        if score_mode == "assistant" or skipped_no_asst > 0:
+            raise EvalError(
+                f"Evaluation text produced 0 scoreable documents under --score-tokens {score_mode} "
+                f"within --seq-len {seq_len} ({skipped_no_asst} chat document(s) had no assistant tokens within seq_len); "
+                "increase --seq-len or pass --score-tokens all."
+            )
+        raise EvalError(f"Evaluation text sources produced 0 valid documents with >= 2 tokens")
+
+    eff_alloc_weights = weights
+    if eff_alloc_weights is None and any_capped_unweighted:
+        c_sum = float(sum(cat_chars[c] for c in avail))
+        eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
+
+    try:
+        take = _allocate_counts(avail, min(int(max_rows), total_avail), eff_alloc_weights)
+    except IngestError as e:
+        raise EvalError(str(e)) from None
+
+    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool]] = []
+    for cat in sorted(take):
+        for doc_ids, scored_spans, is_chat, asst_masked in rows_by_cat[cat][: take[cat]]:
+            selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked))
+    rng.shuffle(selected)
+
+    r = len(selected)
+    s = min(int(seq_len), max(len(item[1]) for item in selected))
+    ids = torch.full((r, s), pad_id, dtype=torch.int64)
+    valid_mask = torch.zeros((r, s - 1), dtype=torch.bool)
+    score_mask = torch.zeros((r, s - 1), dtype=torch.bool)
+    row_cats: list[str] = []
+    n_chat_rows = 0
+    n_asst_masked_rows = 0
+
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked) in enumerate(selected):
+        dlen = len(doc_ids)
+        ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
+        valid_mask[row_i, : dlen - 1] = True
+        for ps, pe in scored_spans:
+            score_mask[row_i, ps:pe] = True
+        row_cats.append(cat)
+        if is_chat:
+            n_chat_rows += 1
+        if asst_masked:
+            n_asst_masked_rows += 1
+
+    if len(src_meta) == 1 and isinstance(src_meta[0].get("sha256"), str):
+        sha = str(src_meta[0]["sha256"])
+    else:
+        sha = hashlib.sha256(json.dumps(src_meta, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    scored_n = int(score_mask.sum().item())
+    valid_n = int(valid_mask.sum().item())
+
+    counts: dict[str, int] = {}
+    for c in row_cats:
+        counts[c] = counts.get(c, 0) + 1
+
+    info: dict = {
+        "source": ", ".join(text_specs),
+        "rows": r,
+        "seq_len": s,
+        "tokens_evaluated": scored_n,
+        "scored_tokens": scored_n,
+        "total_valid_tokens": valid_n,
+        "score_tokens_mode": score_mode,
+        "unpacked_single_doc": True,
+        "chat_rows": n_chat_rows,
+        "assistant_masked_rows": n_asst_masked_rows,
+        "sha256": sha,
+        "ids_sha256": ids_sha,
+        "trimmed_ids_sha256": ids_sha,
+        "row_categories": row_cats,
+        "domains": dict(sorted(counts.items())),
+    }
+    return ids, valid_mask, score_mask, info
 
 
 def _trim_tokens(
@@ -233,6 +555,7 @@ def _trim_tokens(
     sha256: str,
     ids_sha256: str | None = None,
     row_categories: list[str] | None = None,
+    score_tokens_mode: str = "auto",
 ) -> tuple[torch.Tensor, dict]:
     if ids.dim() != 2 or ids.shape[0] < 1 or ids.shape[1] < 2:
         raise EvalError(
@@ -244,11 +567,16 @@ def _trim_tokens(
         raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {s}")
     trimmed = ids[:r, :s].contiguous()
     trimmed_ids_sha = hashlib.sha256(trimmed.numpy().tobytes()).hexdigest()
+    n_tok = r * (s - 1)
     info: dict = {
         "source": source,
         "rows": r,
         "seq_len": s,
-        "tokens_evaluated": r * (s - 1),
+        "tokens_evaluated": n_tok,
+        "scored_tokens": n_tok,
+        "total_valid_tokens": n_tok,
+        "score_tokens_mode": score_tokens_mode,
+        "unpacked_single_doc": False,
         "sha256": sha256,
         "ids_sha256": ids_sha256 or trimmed_ids_sha,
         "trimmed_ids_sha256": trimmed_ids_sha,
@@ -786,21 +1114,39 @@ def _compute_logit_tensors(
     quant_logits: torch.Tensor,
     target_ids: torch.Tensor,
     *,
+    mask: torch.Tensor | None = None,
     hc_threshold: float = 0.90,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute per-token metric tensors on-device (zero per-chunk GPU->CPU syncs)."""
+    """Compute per-token metric tensors on-device (zero per-chunk GPU->CPU syncs).
+
+    When ``mask`` (1D bool ``[T]``) is provided, masked-out positions (``False``) are zeroed and
+    excluded from finiteness/non-negativity checks so padded or non-scored tokens cannot corrupt metrics.
+    """
     if orig_logits.shape != quant_logits.shape:
         raise EvalError(f"Logit shape mismatch: orig {tuple(orig_logits.shape)} != quant {tuple(quant_logits.shape)}")
     if orig_logits.dim() != 2 or orig_logits.shape[0] == 0:
         raise EvalError(f"Expected non-empty 2D logits [T, V], got {tuple(orig_logits.shape)}")
 
-    fin_ok = torch.isfinite(orig_logits).all() & torch.isfinite(quant_logits).all()
+    m_dev: torch.Tensor | None = None
+    if mask is not None:
+        m_dev = mask.to(device=orig_logits.device, dtype=torch.bool).reshape(-1)
+        if m_dev.shape[0] != orig_logits.shape[0]:
+            raise EvalError(f"Mask length {m_dev.shape[0]} != logit rows {orig_logits.shape[0]}")
+
+    if m_dev is not None:
+        fin_row = torch.isfinite(orig_logits).all(dim=-1) & torch.isfinite(quant_logits).all(dim=-1)
+        fin_ok = torch.where(m_dev, fin_row, torch.ones_like(fin_row)).all()
+    else:
+        fin_ok = torch.isfinite(orig_logits).all() & torch.isfinite(quant_logits).all()
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
 
     kl_raw = (p * (log_p - log_q)).sum(dim=-1)
-    neg_ok = kl_raw.min() >= -1e-3
+    if m_dev is not None:
+        neg_ok = torch.where(m_dev, kl_raw >= -1e-3, torch.ones_like(m_dev)).all()
+    else:
+        neg_ok = kl_raw.min() >= -1e-3
     kl_tok = kl_raw.clamp_min(0.0)
 
     orig_top1_val, orig_top1_idx = p.max(dim=-1)
@@ -817,6 +1163,17 @@ def _compute_logit_tensors(
     targets = target_ids.to(device=log_p.device, dtype=torch.long)
     nll_orig_tok = -log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     nll_quant_tok = -log_q.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+
+    if m_dev is not None:
+        z_f = torch.zeros_like(kl_tok)
+        kl_tok = torch.where(m_dev, kl_tok, z_f)
+        top1_hit_tok = top1_hit_tok & m_dev
+        top5_hit_tok = top5_hit_tok & m_dev
+        hc_mask = hc_mask & m_dev
+        hc_flip_tok = hc_flip_tok & m_dev
+        nll_orig_tok = torch.where(m_dev, nll_orig_tok, z_f)
+        nll_quant_tok = torch.where(m_dev, nll_quant_tok, z_f)
+
     return kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, (fin_ok & neg_ok)
 
 
@@ -884,10 +1241,27 @@ def _summarize_token_slice(
     nll_orig: np.ndarray,
     nll_quant: np.ndarray,
     *,
+    mask: np.ndarray | None = None,
     hc_threshold: float = 0.90,
 ) -> dict:
     """Summarize exact distribution metrics over any 1D or 2D slice of per-token arrays."""
-    kl_flat = kl.reshape(-1)
+    if mask is not None:
+        m_flat = mask.reshape(-1).astype(np.bool_, copy=False)
+        kl_flat = kl.reshape(-1)[m_flat]
+        top1_flat = top1.reshape(-1)[m_flat]
+        top5_flat = top5.reshape(-1)[m_flat]
+        hc_mask_flat = hc_mask.reshape(-1)[m_flat]
+        hc_flip_flat = hc_flip.reshape(-1)[m_flat]
+        nll_o_flat = nll_orig.reshape(-1)[m_flat]
+        nll_q_flat = nll_quant.reshape(-1)[m_flat]
+    else:
+        kl_flat = kl.reshape(-1)
+        top1_flat = top1.reshape(-1)
+        top5_flat = top5.reshape(-1)
+        hc_mask_flat = hc_mask.reshape(-1)
+        hc_flip_flat = hc_flip.reshape(-1)
+        nll_o_flat = nll_orig.reshape(-1)
+        nll_q_flat = nll_quant.reshape(-1)
     n_tokens = int(kl_flat.size)
     if n_tokens <= 0:
         raise EvalError("Zero tokens evaluated in metric slice")
@@ -895,12 +1269,12 @@ def _summarize_token_slice(
     kl_p95 = float(np.percentile(kl_flat, 95))
     kl_p99 = float(np.percentile(kl_flat, 99))
     kl_max = float(kl_flat.max())
-    top1_hits = int(top1.reshape(-1).sum())
-    top5_hits = int(top5.reshape(-1).sum())
-    hc_total = int(hc_mask.reshape(-1).sum())
-    hc_flips = int(hc_flip.reshape(-1).sum())
-    nll_o_sum = float(nll_orig.reshape(-1).sum())
-    nll_q_sum = float(nll_quant.reshape(-1).sum())
+    top1_hits = int(top1_flat.sum())
+    top5_hits = int(top5_flat.sum())
+    hc_total = int(hc_mask_flat.sum())
+    hc_flips = int(hc_flip_flat.sum())
+    nll_o_sum = float(nll_o_flat.sum())
+    nll_q_sum = float(nll_q_flat.sum())
     ppl_orig = float(math.exp(min(nll_o_sum / n_tokens, 80.0)))
     ppl_quant = float(math.exp(min(nll_q_sum / n_tokens, 80.0)))
     for name, val in (
@@ -955,11 +1329,13 @@ def evaluate_checkpoint(
     batch_size: int | None = None,
     logit_chunk: int = 256,
     domain_weights: str | dict[str, float] | None = None,
+    score_tokens: str = "auto",
     activation: str = "a8",
     device: str = "auto",
     dtype: str = "bf16",
     model_settings: str | Path | None = None,
     trust_remote_code: bool = False,
+    tokenizer: Any = None,
     quiet: bool = False,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
@@ -967,6 +1343,9 @@ def evaluate_checkpoint(
     activation = str(activation).strip().lower()
     if activation not in ACTIVATION_ROUTES:
         raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
+    score_mode = str(score_tokens).strip().lower()
+    if score_mode not in SCORE_TOKEN_MODES:
+        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
     if trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
 
@@ -983,13 +1362,15 @@ def evaluate_checkpoint(
     dev = torch.device(dev_str)
     dt = torch.bfloat16 if dtype == "bf16" else torch.float32
 
-    ids, text_info = _load_eval_tokens(
+    ids, valid_mask, score_mask, text_info = _load_eval_tokens(
         text_specs,
         orig_dir,
         max_rows=rows,
         seq_len=seq_len,
         domain_weights=domain_weights,
+        score_tokens=score_mode,
         trust_remote_code=trust_remote_code,
+        tokenizer=tokenizer,
     )
     eff_bs = _effective_batch_size(batch_size, int(ids.shape[1]), device=dev)
 
@@ -1000,10 +1381,13 @@ def evaluate_checkpoint(
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
     if not quiet:
+        doc_tag = "unpacked-single-doc" if text_info.get("unpacked_single_doc") else "prepacked"
         print(
             f"[fitq eval] orig={orig_dir.name} quant={quant_path.name} "
             f"rows={text_info['rows']} seq_len={text_info['seq_len']} batch_size={eff_bs} "
-            f"tokens={text_info['tokens_evaluated']:,} activation={activation} device={dev_str} dtype={dtype}",
+            f"scored={text_info['scored_tokens']:,}/{text_info['total_valid_tokens']:,} "
+            f"score_tokens={text_info['score_tokens_mode']} ({doc_tag}) "
+            f"activation={activation} device={dev_str} dtype={dtype}",
             flush=True,
         )
 
@@ -1205,35 +1589,46 @@ def evaluate_checkpoint(
                 "(likely checkpoint / architecture mismatch)."
             )
 
-        kl_chunks: list[np.ndarray] = []
-        top1_chunks: list[np.ndarray] = []
-        top5_chunks: list[np.ndarray] = []
-        hc_mask_chunks: list[np.ndarray] = []
-        hc_flip_chunks: list[np.ndarray] = []
-        nll_o_chunks: list[np.ndarray] = []
-        nll_q_chunks: list[np.ndarray] = []
-
         n_rows, s_len = int(ids.shape[0]), int(ids.shape[1])
         pred_len = s_len - 1
+        score_mask_np = score_mask.cpu().numpy().astype(np.bool_)
+        if not bool(score_mask_np.any()):
+            raise EvalError("Zero scored tokens evaluated")
+
+        kl_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
+        top1_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
+        top5_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
+        hc_mask_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
+        hc_flip_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
+        nll_o_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
+        nll_q_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
+
         for r0 in range(0, n_rows, eff_bs):
             r1 = min(n_rows, r0 + eff_bs)
+            b_mask_1d = score_mask[r0:r1].reshape(-1)
+            active_idx = torch.nonzero(b_mask_1d, as_tuple=False).squeeze(-1)
+            if active_idx.numel() == 0:
+                continue
             oh_f = arch.final(orig_h[r0:r1])[:, :pred_len, :]
             qh_f = arch.final(quant_h[r0:r1])[:, :pred_len, :]
             oh_flat = oh_f.reshape(-1, oh_f.shape[-1])
             qh_flat = qh_f.reshape(-1, qh_f.shape[-1])
             tgt_flat = ids[r0:r1, 1:].reshape(-1)
-            total_b = oh_flat.shape[0]
+            oh_act = oh_flat.index_select(0, active_idx.to(device=oh_flat.device))
+            qh_act = qh_flat.index_select(0, active_idx.to(device=qh_flat.device))
+            tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
+            total_b = int(oh_act.shape[0])
             b_kl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], []
             b_ok = torch.tensor(True, device=dev)
             for c0 in range(0, total_b, logit_chunk):
                 c1 = min(total_b, c0 + logit_chunk)
-                ol = arch.logits(oh_flat[c0:c1], orig_head).float()
+                ol = arch.logits(oh_act[c0:c1], orig_head).float()
                 if head_u is not None:
-                    a_h, sc_h = quantize_activation_a8(qh_flat[c0:c1], head_u)
+                    a_h, sc_h = quantize_activation_a8(qh_act[c0:c1], head_u)
                     ql = arch.logits(a_h * sc_h, quant_head).float()
                 else:
-                    ql = arch.logits(qh_flat[c0:c1], quant_head).float()
-                kt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_flat[c0:c1])
+                    ql = arch.logits(qh_act[c0:c1], quant_head).float()
+                kt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
                 b_kl.append(kt)
                 b_t1.append(t1)
                 b_t5.append(t5)
@@ -1244,28 +1639,22 @@ def evaluate_checkpoint(
                 b_ok = b_ok & cok
             if not bool(b_ok.item()):
                 raise EvalError("Non-finite or invalid negative KL divergence encountered in logit evaluation")
-            kl_chunks.append(torch.cat(b_kl).detach().cpu().numpy().astype(np.float64))
-            top1_chunks.append(torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_))
-            top5_chunks.append(torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_))
-            hc_mask_chunks.append(torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_))
-            hc_flip_chunks.append(torch.cat(b_hf).detach().cpu().numpy().astype(np.bool_))
-            nll_o_chunks.append(torch.cat(b_no).detach().cpu().numpy().astype(np.float64))
-            nll_q_chunks.append(torch.cat(b_nq).detach().cpu().numpy().astype(np.float64))
+            bm_2d = score_mask_np[r0:r1]
+            kl_2d[r0:r1][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
+            top1_2d[r0:r1][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
+            top5_2d[r0:r1][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
+            hc_mask_2d[r0:r1][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
+            hc_flip_2d[r0:r1][bm_2d] = torch.cat(b_hf).detach().cpu().numpy().astype(np.bool_)
+            nll_o_2d[r0:r1][bm_2d] = torch.cat(b_no).detach().cpu().numpy().astype(np.float64)
+            nll_q_2d[r0:r1][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
 
-    if not kl_chunks:
-        raise EvalError("Zero tokens evaluated")
-
-    kl_2d = np.concatenate(kl_chunks).reshape(n_rows, pred_len)
-    top1_2d = np.concatenate(top1_chunks).reshape(n_rows, pred_len)
-    top5_2d = np.concatenate(top5_chunks).reshape(n_rows, pred_len)
-    hc_mask_2d = np.concatenate(hc_mask_chunks).reshape(n_rows, pred_len)
-    hc_flip_2d = np.concatenate(hc_flip_chunks).reshape(n_rows, pred_len)
-    nll_o_2d = np.concatenate(nll_o_chunks).reshape(n_rows, pred_len)
-    nll_q_2d = np.concatenate(nll_q_chunks).reshape(n_rows, pred_len)
-
-    overall = _summarize_token_slice(kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d)
+    overall = _summarize_token_slice(
+        kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d, mask=score_mask_np
+    )
     n_tokens = overall.pop("tokens_evaluated")
-    row_means = kl_2d.mean(axis=1)
+    row_counts = score_mask_np.sum(axis=1)
+    active_rows = row_counts > 0
+    row_means = (kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
     overall["row_kl_min"] = float(row_means.min())
     overall["row_kl_median"] = float(np.median(row_means))
     overall["row_kl_max"] = float(row_means.max())
@@ -1279,9 +1668,12 @@ def evaluate_checkpoint(
             by_domain = {}
             for cat in unique_cats:
                 idx = np.array([i for i, c in enumerate(row_cats) if c == cat], dtype=np.int64)
+                if not bool(score_mask_np[idx].any()):
+                    continue
                 dm = _summarize_token_slice(
                     kl_2d[idx], top1_2d[idx], top5_2d[idx], hc_mask_2d[idx], hc_flip_2d[idx],
                     nll_o_2d[idx], nll_q_2d[idx],
+                    mask=score_mask_np[idx],
                 )
                 dm["rows"] = int(idx.size)
                 dm["low_sample_warning"] = bool(dm["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
@@ -1293,10 +1685,14 @@ def evaluate_checkpoint(
     if buckets:
         by_position = {}
         for label, lo, hi in buckets:
+            sub_mask = score_mask_np[:, lo:hi]
+            if not bool(sub_mask.any()):
+                continue
             pm = _summarize_token_slice(
                 kl_2d[:, lo:hi], top1_2d[:, lo:hi], top5_2d[:, lo:hi],
                 hc_mask_2d[:, lo:hi], hc_flip_2d[:, lo:hi],
                 nll_o_2d[:, lo:hi], nll_q_2d[:, lo:hi],
+                mask=sub_mask,
             )
             pm["pos_start"] = lo
             pm["pos_end"] = hi
@@ -1312,6 +1708,10 @@ def evaluate_checkpoint(
         "activation_route": activation,
         "a8_matrices": a8_matrices,
         "batch_size": eff_bs,
+        "score_tokens_mode": str(text_info["score_tokens_mode"]),
+        "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
+        "scored_tokens": int(n_tokens),
+        "total_valid_tokens": int(text_info["total_valid_tokens"]),
         "text": text_report,
         "in_sample_warning": in_sample_warning,
         "layers_evaluated": len(schedule),
@@ -1334,12 +1734,18 @@ def format_eval_report(r: dict) -> str:
     act = str(r.get("activation_route", "a16")).upper()
     a8_n = int(r.get("a8_matrices", 0))
     act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
+    score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
+    unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))
+    scored_n = int(r.get("scored_tokens", r.get("tokens_evaluated", 0)))
+    valid_n = int(r.get("total_valid_tokens", scored_n))
+    doc_mode = "unpacked single-doc" if unpacked else "pre-packed"
     lines = [
         "FITQ Held-Out Evaluation Report",
         "=" * 72,
         f"  Original model:     {r['orig_model']}",
         f"  Quantized model:    {r['quant_model']}",
-        f"  Evaluation text:    {r['text']['source']} ({r['text']['rows']} rows x {r['text']['seq_len']} tok = {r['tokens_evaluated']:,} predictions)",
+        f"  Evaluation text:    {r['text']['source']} ({r['text']['rows']} rows x {r['text']['seq_len']} tok, {doc_mode})",
+        f"  Token scoring:      mode={score_mode}, scored={scored_n:,} / {valid_n:,} valid predictions",
         f"  Activation route:   {act_str}",
         f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
         "-" * 72,
@@ -1411,8 +1817,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SPEC",
         help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance",
     )
-    p.add_argument("--rows", type=int, default=32, help="Number of packed evaluation rows (default: 32)")
-    p.add_argument("--seq-len", type=int, default=2048, help="Sequence length per row (default: 2048)")
+    p.add_argument("--rows", type=int, default=32, help="Number of evaluation rows / documents (default: 32)")
+    p.add_argument("--seq-len", type=int, default=2048, help="Maximum sequence length per row (default: 2048)")
+    p.add_argument(
+        "--score-tokens",
+        choices=list(SCORE_TOKEN_MODES),
+        default="auto",
+        help=(
+            "Which tokens to score: auto (default: assistant response tokens on chat/messages records, "
+            "all valid tokens on raw text records), assistant (assistant response tokens only), "
+            "or all (all valid non-padding tokens)"
+        ),
+    )
     p.add_argument(
         "--batch-size",
         type=int,
@@ -1464,6 +1880,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=a.batch_size,
             logit_chunk=a.logit_chunk,
             domain_weights=eff_domain_weights,
+            score_tokens=a.score_tokens,
             activation=a.activation,
             device=a.device,
             dtype=a.dtype,
