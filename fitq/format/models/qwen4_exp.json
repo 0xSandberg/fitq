@@ -1,10 +1,11 @@
 {
  "format": "fitq-model/1",
  "name": "qwen4_exp",
- "describes": "Qwen3.8-Flash-Next (qwen4_exp): 4-stream gated residual, linear attention + indexed attention, n-gram table, 512 routed experts + shared expert, drafting block",
+ "describes": "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 MoE (qwen4_moe): 4-stream gated residual, linear attention + QSA full/indexed attention, n-gram PLE table, routed + shared experts, drafting block",
  "match": {
   "model_type": [
-   "qwen4_exp"
+   "qwen4_exp",
+   "qwen4_moe"
   ]
  },
  "prefix": "model.language_model.",
@@ -272,7 +273,8 @@
   "text_config": "text_config",
   "layer_types": {
    "linear_attention": null,
-   "indexed_attention": null
+   "indexed_attention": null,
+   "full_attention": null
   },
   "moe": true,
   "experts": {

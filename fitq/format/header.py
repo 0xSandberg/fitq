@@ -116,7 +116,7 @@ SOURCE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "toke
                 "tokenizer.model", "spiece.model", "tekken.json", "tiktoken.model",
                 "chat_template.jinja", "chat_template.json", "added_tokens.json",
                 "special_tokens_map.json", "vocab.json", "merges.txt",
-                "preprocessor_config.json", "video_preprocessor_config.json", "LICENSE")
+                "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json", "LICENSE")
 
 
 SOURCE_REQUIRED = ("config.json",)
@@ -150,6 +150,21 @@ def _file_entry(p: Path) -> dict:
     return {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
 
 
+def _has_auto_map(model_dir: Path) -> bool:
+    """True when any source JSON config declares a HuggingFace ``auto_map`` (custom tokenizer/processor code)."""
+    for name in ("tokenizer_config.json", "processor_config.json", "config.json"):
+        p = model_dir / name
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("auto_map"), dict) and doc["auto_map"]:
+            return True
+    return False
+
+
 def source_files_meta(model_dir) -> dict:
     """meta.source_files of a source model directory."""
     d = Path(model_dir)
@@ -160,7 +175,12 @@ def source_files_meta(model_dir) -> dict:
         raise HxFormatError(
             f"{d}: no tokenizer file found (expected at least one of {list(SOURCE_TOKENIZER_ANY)})"
         )
-    return {n: _file_entry(d / n) for n in SOURCE_FILES if (d / n).is_file()}
+    out = {n: _file_entry(d / n) for n in SOURCE_FILES if (d / n).is_file()}
+    if _has_auto_map(d):
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix == ".py" and re.fullmatch(r"[A-Za-z0-9_.\-]+", p.name) and p.name not in out:
+                out[p.name] = _file_entry(p)
+    return out
 
 
 def copy_source_files(model_dir, folder, entries: dict) -> None:

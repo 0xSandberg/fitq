@@ -992,6 +992,49 @@ def test_eval_effective_batch_size_scaling(monkeypatch):
     assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 4
 
 
+def test_qwen4_moe_settings_and_automap_source_files(tmp_path):
+    """qwen4_moe matches qwen4_exp settings (with full_attention) and copies custom auto_map .py files."""
+    from fitq.convert.settings import for_model
+    from fitq.format.header import source_files_meta
+
+    cfg = {
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": False,
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "ple_layer_ids": [2],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (tmp_path / "tiktoken.model").write_bytes(b"fake-tiktoken")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenization_qwen4.py").write_text("# stub tokenizer\n", encoding="utf-8")
+    (tmp_path / "encoding_qwen4.py").write_text("# stub encoding\n", encoding="utf-8")
+    (tmp_path / "processor_config.json").write_text("{}", encoding="utf-8")
+
+    st = for_model(tmp_path)
+    assert st.name == "qwen4_exp"
+    assert "qwen4_moe" in st.model_types
+    assert "full_attention" in st.arch["layer_types"]
+    assert st.classify("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight") == ("indexer", "packed")
+
+    sf = source_files_meta(tmp_path)
+    assert "tiktoken.model" in sf
+    assert "processor_config.json" in sf
+    assert "tokenization_qwen4.py" in sf
+    assert "encoding_qwen4.py" in sf
+
+
+
 
 
 

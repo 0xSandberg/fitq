@@ -304,22 +304,42 @@ def attention_forward(self, hidden_states, position_embeddings, attention_mask=N
 # ----------------------------------------------------------------------------------------------------------------------
 # the family
 # ----------------------------------------------------------------------------------------------------------------------
+def _load_qwen4_config(path):
+    """Load config via AutoConfig, with fallback to Qwen4ExpConfig for qwen4_moe on transformers < 5.26."""
+    import json
+    from transformers import AutoConfig
+    try:
+        cfg = AutoConfig.from_pretrained(path)
+        return cfg, cfg.model_type
+    except (KeyError, ValueError):
+        raw = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        orig_type = raw.get("model_type")
+        if orig_type != "qwen4_moe":
+            raise
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+        patched = copy.deepcopy(raw)
+        patched["model_type"] = "qwen4_exp"
+        if isinstance(patched.get("text_config"), dict) and patched["text_config"].get("model_type") == "qwen4_moe_text":
+            patched["text_config"]["model_type"] = "qwen4_exp_text"
+        if isinstance(patched.get("vision_config"), dict) and patched["vision_config"].get("model_type") == "qwen4_moe_vision":
+            patched["vision_config"]["model_type"] = "qwen4_exp_vision"
+        return Qwen4ExpConfig(**patched), orig_type
+
+
 @register_family("qwen4x")
 class Qwen4ExpArch(Qwen35Arch):
-    """Qwen3.8-Flash-Next text model (+ MTP), one decoder layer at a time (names and classes from the model settings;
-    architecture.no_grad_linears: the linears that reach the loss only through the indexer's top-k, a bool mask, have
-    no gradient and no output statistics: the converter rounds them one-sided whatever the recipe)."""
+    """Qwen3.8-Flash-Next / Qwen4 MoE text model (+ MTP), one decoder layer at a time (names and classes from the model
+    settings; architecture.no_grad_linears: the linears that reach the loss only through the indexer's top-k, a bool
+    mask, have no gradient and no output statistics: the converter rounds them one-sided whatever the recipe)."""
 
     def __init__(self, path, device="cuda", dtype=torch.bfloat16, settings=None):   # noqa: D401 (own config)
         from pathlib import Path
 
-        from transformers import AutoConfig
         self.path = Path(path)
         self.dev, self.dtype = device, dtype
         self.st = st = settings or for_model(path)
         self.ck = Checkpoint(path)
-        cfg = AutoConfig.from_pretrained(path)
-        self.model_type = cfg.model_type
+        cfg, self.model_type = _load_qwen4_config(self.path)
         if self.model_type not in st.model_types or st.arch["code_path"] != "qwen4x":
             raise ValueError(f"{path}: model_type {self.model_type!r} with settings {st.name} (code path "
                              f"{st.arch['code_path']}) is not a Qwen4ExpArch model")
