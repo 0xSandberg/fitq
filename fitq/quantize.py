@@ -967,6 +967,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hout_rows = pre_base
         elif pre_total is not None:
             hout_rows = pre_total
+        # Surface any recorded cross-document stitching in a prebuilt calibration manifest.
+        try:
+            _pm = json.loads((effective_text_dir / "manifest.json").read_text(encoding="utf-8"))
+            _b_st = int(_pm.get("base_stitched_rows") or 0)
+            if _b_st > 0:
+                print(
+                    f"[fitq quantize] WARNING: prebuilt calibration dir {effective_text_dir} contains "
+                    f"{_b_st}/{_pm.get('base_rows', _pm.get('rows', '?'))} stitched base row(s) across document "
+                    f"boundaries; on hybrid linear-attention/SSM models, prefer unbroken single-document rows >= {eff_seq_len} tokens.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception:
+            pass
     else:
         effective_text_dir = work_dir / "calib"
         hout_rows = eff_calib_rows
@@ -993,6 +1007,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "extra_coverage_rows": eff_extra_cov,
             "seq_len": eff_seq_len,
             "domain_weights": eff_domain_weights,
+            "no_stitch": bool(getattr(a, "no_stitch", False)),
             "trust_remote_code": bool(getattr(a, "trust_remote_code", False)),
         }
         stages.append({
@@ -1404,6 +1419,9 @@ def parser() -> argparse.ArgumentParser:
     g_exec.add_argument("--seq-len", type=int, default=2048, help="Sequence length per packed calibration row (default: 2048)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
+    g_exec.add_argument("--no-stitch", action="store_true",
+                        help="Refuse to concatenate short documents across row boundaries during text ingestion "
+                             "(recommended for hybrid linear-attention/SSM models)")
     g_exec.add_argument("--dry-run", action="store_true", help="Validate inputs and print the stage plan JSON without running")
 
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
@@ -1435,10 +1453,27 @@ def _run_ingest_stage(stage: dict) -> int:
             extra_coverage_rows=cfg["extra_coverage_rows"],
             seq_len=cfg["seq_len"],
             domain_weights=cfg["domain_weights"],
+            no_stitch=bool(cfg.get("no_stitch", False)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),
         )
         man = res["manifest"]
-        print(f"[fitq quantize] ingested {man['rows']}x{man['seq_len']} calibration rows -> {res['dir']}", flush=True)
+        unb = int(man.get("unbroken_rows", man["rows"]))
+        st = int(man.get("stitched_rows", 0))
+        base_st = int(man.get("base_stitched_rows", 0))
+        print(
+            f"[fitq quantize] ingested {man['rows']}x{man['seq_len']} calibration rows "
+            f"(unbroken={unb}, stitched={st}) -> {res['dir']}",
+            flush=True,
+        )
+        if st > 0:
+            print(
+                f"[fitq quantize] WARNING: calibration text had too few single documents >= {man['seq_len']} tokens "
+                f"and stitched {st}/{man['rows']} row(s) across EOS boundaries (base_stitched={base_st}/{man['base_rows']}). "
+                f"On hybrid linear-attention/SSM models (e.g. DeltaNet/Mamba), cross-document stitching can degrade "
+                f"calibration quality — provide longer documents >= {man['seq_len']} tokens, lower --seq-len, or pass --no-stitch.",
+                file=sys.stderr,
+                flush=True,
+            )
         return 0
     except text_ingest.IngestError as e:
         print(f"fitq quantize: text ingest failed: {e}", file=sys.stderr)

@@ -321,3 +321,129 @@ def test_chat_template_enable_thinking_matches_reasoning_presence():
     assert tok.calls[-1]["roles"] == ["system", "user", "assistant"]
     assert rendered_sys.count("<|im_start|>system") == 1
     assert "Rule A.\n\nRule B." in rendered_sys
+
+
+def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tmp_path: Path, capsys):
+    """User-supplied .txt, tool-call JSONL, mixed-length docs, and quantize --no-stitch all avoid stitching & drop bugs."""
+    import torch
+    from fitq import quantize
+    from fitq.budget import auto_sensitivity
+
+    tok = _AsciiTok()
+
+    # 1. User .txt with many paragraph breaks (\n\n): MUST stay continuous & unbroken (no paragraph shattering/shuffling!)
+    txt_p = tmp_path / "book.txt"
+    paras = [f"{chr(65 + i) * 18}" for i in range(12)]  # 12 paragraphs separated by \n\n (total > 230 chars)
+    txt_p.write_text("\n\n".join(paras), encoding="utf-8")
+    res_txt = ingest.ingest_calibration_text(
+        [str(txt_p)],
+        tmp_path,
+        tmp_path / "out_txt",
+        rows=4,
+        seq_len=32,
+        tokenizer=tok,
+        no_stitch=True,
+    )
+    man_txt = res_txt["manifest"]
+    assert man_txt["rows"] == 4
+    assert man_txt["unbroken_rows"] == 4
+    assert man_txt["stitched_rows"] == 0
+    assert man_txt["base_unbroken_rows"] == 4
+    assert man_txt["base_stitched_rows"] == 0
+    assert man_txt["row_is_unbroken"] == [True, True, True, True]
+    ids_txt = torch.load(Path(res_txt["dir"]) / "tokens.pt", weights_only=True)
+    assert tok.eos_token_id not in set(ids_txt.flatten().tolist())
+
+    # 2. Document-diverse unbroken packing: 1 giant doc + 3 normal docs with rows=4 -> ALL 4 distinct docs represented!
+    div_p = tmp_path / "diverse.jsonl"
+    div_records = [
+        {"text": "G" * 200},  # 6 windows of 32
+        {"text": "X" * 40},
+        {"text": "Y" * 40},
+        {"text": "Z" * 40},
+    ]
+    div_p.write_text("\n".join(json.dumps(r) for r in div_records) + "\n", encoding="utf-8")
+    res_div = ingest.ingest_calibration_text(
+        [str(div_p)],
+        tmp_path,
+        tmp_path / "out_div",
+        rows=4,
+        seq_len=32,
+        tokenizer=tok,
+        no_stitch=True,
+    )
+    ids_div = torch.load(Path(res_div["dir"]) / "tokens.pt", weights_only=True)
+    row_tok_sets = [set(ids_div[r].tolist()) for r in range(4)]
+    assert all(len(s) == 1 for s in row_tok_sets)
+    represented = {next(iter(s)) for s in row_tok_sets}
+    assert represented == {10 + (ord(c) % 200) for c in "GXYZ"}
+
+    # 3. User JSONL with tool_calls (empty assistant content), thinking alias, and both text + messages fields
+    tc_rec = {
+        "text": "preview text that must not shadow structured messages",
+        "messages": [
+            {"role": "user", "content": "Check Sydney weather"},
+            {
+                "role": "assistant",
+                "content": "",
+                "thinking": "Need to call get_weather.",
+                "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Sydney"}'}}],
+            },
+            {"role": "tool", "name": "get_weather", "tool_call_id": "call_1", "content": "22C sunny"},
+            {"role": "assistant", "content": "It is 22C and sunny in Sydney."},
+        ],
+    }
+    msgs_out, plain_out = ingest._extract_record_chat_or_text(tc_rec)
+    assert plain_out == ""
+    assert msgs_out is not None and len(msgs_out) == 4
+    assert msgs_out[1]["role"] == "assistant"
+    assert msgs_out[1]["reasoning_content"] == "Need to call get_weather."
+    assert msgs_out[1]["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert msgs_out[2]["name"] == "get_weather"
+    assert msgs_out[2]["tool_call_id"] == "call_1"
+    assert ingest._has_reasoning_trace(msgs_out) is True
+    # Fallback plain tokenizer still preserves tool_calls JSON instead of blank assistant turn
+    rendered_fb = ingest._render_record_text(tc_rec, _PlainTok())
+    assert "get_weather" in rendered_fb
+    assert "Need to call get_weather." in rendered_fb
+
+    # 4. auto_sensitivity prioritizes unbroken rows ahead of stitched rows within each domain
+    chosen = auto_sensitivity._stratified_row_indices(
+        ["chat", "chat", "code", "code"],
+        max_rows=2,
+        is_unbroken=[False, True, False, True],
+    )
+    assert chosen == [1, 3]
+
+    # 5. quantize _run_ingest_stage warns on stderr when user text forces stitching, and refuses under --no-stitch
+    short_p = tmp_path / "short_user.jsonl"
+    short_p.write_text("\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n", encoding="utf-8")
+    stage_warn = {
+        "config": {
+            "specs": [str(short_p)],
+            "model": str(tmp_path),
+            "out": str(tmp_path / "q_warn_out"),
+            "rows": 2,
+            "extra_coverage_rows": 0,
+            "seq_len": 32,
+            "domain_weights": None,
+            "no_stitch": False,
+            "trust_remote_code": False,
+        }
+    }
+    # Monkeypatch _load_tokenizer cleanly by passing tokenizer via direct call check + stage check via stub
+    orig_load = ingest._load_tokenizer
+    ingest._load_tokenizer = lambda *a, **kw: tok  # type: ignore[assignment]
+    try:
+        rc_w = quantize._run_ingest_stage(stage_warn)
+        err_w = capsys.readouterr().err
+        assert rc_w == 0
+        assert "WARNING:" in err_w and "stitched" in err_w
+
+        stage_refuse = {"config": {**stage_warn["config"], "out": str(tmp_path / "q_ref_out"), "no_stitch": True}}
+        rc_r = quantize._run_ingest_stage(stage_refuse)
+        err_r = capsys.readouterr().err
+        assert rc_r == 2
+        assert "no_stitch=True" in err_r
+    finally:
+        ingest._load_tokenizer = orig_load  # type: ignore[assignment]

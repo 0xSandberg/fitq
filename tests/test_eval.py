@@ -713,3 +713,94 @@ def test_eval_assistant_masking_planted_faults_and_e2e(tmp_path: Path):
             orig_dir, q_exact, [str(bare_pt)], rows=2, seq_len=16, score_tokens="assistant",
             device="cpu", dtype="fp32", quiet=True,
         )
+
+
+class _HistoryStrippingThinkingTok(_ByteChatTok):
+    """Simulates Qwen3/Qwen4 chat_template that strips <think>/reasoning_content from historical assistant turns."""
+
+    def apply_chat_template(
+        self,
+        msgs,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = True,
+    ) -> str:
+        last_asst = max((i for i, m in enumerate(msgs) if m["role"] == "assistant"), default=-1)
+        parts: list[str] = []
+        if enable_thinking and (not msgs or msgs[0]["role"] != "system"):
+            parts.append("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+        for i, m in enumerate(msgs):
+            role = m["role"]
+            content = m["content"]
+            if role == "assistant":
+                rc = m.get("reasoning_content", "")
+                if rc and i == last_asst:
+                    parts.append(f"<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{content}<|im_end|>\n")
+                else:
+                    # Historical turn strips <think> / reasoning_content!
+                    parts.append(f"<|im_start|>assistant\n{content}<|im_end|>\n")
+            else:
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n<think>\n" if enable_thinking else "<|im_start|>assistant\n")
+        return "".join(parts)
+
+
+def test_eval_user_defined_txt_multiturn_strip_and_prepacked_warning(tmp_path: Path):
+    """User .txt windowing, multi-turn history-stripped thinking spans, short repeated reply guard, and pre-packed warning."""
+    from fitq.eval import _load_eval_tokens, evaluate_checkpoint, format_eval_report
+
+    # 1. Single continuous user .txt file with paragraph breaks -> yields multiple unbroken contiguous windows!
+    tok = _ByteChatTok()
+    txt_p = tmp_path / "article.txt"
+    txt_p.write_text("\n\n".join(chr(65 + i) * 20 for i in range(10)), encoding="utf-8")
+    ids_t, vm_t, sm_t, info_t = _load_eval_tokens(
+        [str(txt_p)], tmp_path, max_rows=4, seq_len=32, score_tokens="auto", tokenizer=tok
+    )
+    assert ids_t.shape == (4, 32)
+    assert info_t["unpacked_single_doc"] is True
+    assert torch.equal(vm_t, sm_t)
+    assert tok.eos_token_id not in set(ids_t.flatten().tolist())
+
+    # 2. Multi-turn chat where template strips reasoning from turn 1 AND user prompt contains the exact reply string "YES"!
+    strip_tok = _HistoryStrippingThinkingTok()
+    mt_p = tmp_path / "multiturn_think.jsonl"
+    mt_rec = {
+        "messages": [
+            {"role": "user", "content": "Reply with YES only."},
+            {"role": "assistant", "reasoning_content": "Thinking about turn one.", "content": "YES"},
+            {"role": "user", "content": "Now reply with DONE."},
+            {"role": "assistant", "reasoning_content": "Thinking about turn two.", "content": "DONE"},
+        ]
+    }
+    mt_p.write_text(json.dumps(mt_rec) + "\n", encoding="utf-8")
+    ids_m, vm_m, sm_m, info_m = _load_eval_tokens(
+        [str(mt_p)], tmp_path, max_rows=4, seq_len=512, score_tokens="assistant", tokenizer=strip_tok
+    )
+    assert info_m["rows"] == 1
+    full_chars = "".join(chr(x) for x in ids_m[0].tolist())
+    scored_pos = [p + 1 for p in range(ids_m.shape[1] - 1) if bool(sm_m[0, p])]
+    scored_text = "".join(chr(int(ids_m[0, idx])) for idx in scored_pos)
+    # Turn 1 "YES" (after historical think strip) AND Turn 2 reasoning + "DONE" MUST both be scored!
+    assert "YES" in scored_text
+    assert "Thinking about turn two." in scored_text
+    assert "DONE" in scored_text
+    # Prompt text MUST NEVER be scored (even though "YES" also appears in user turn 1!)
+    assert "Reply with" not in scored_text
+    assert "Now reply" not in scored_text
+    user_yes_idx = full_chars.index("Reply with YES") + len("Reply with ")
+    assert user_yes_idx not in scored_pos
+
+    # 3. Pre-packed .pt tensor emits explicit warning in JSON report & formatted output
+    orig_dir = tmp_path / "tiny_qwen3_warn"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=41)
+    q_exact = tmp_path / "fitq_warn_exact"
+    _write_fitq_from_sd(q_exact, orig_dir, sd, quantize_linears=False)
+    bare_pt = tmp_path / "prepacked.pt"
+    torch.save(torch.randint(0, 256, (2, 16), dtype=torch.int64), bare_pt)
+    rep_w = evaluate_checkpoint(
+        orig_dir, q_exact, [str(bare_pt)], rows=2, seq_len=16, device="cpu", dtype="fp32", quiet=True
+    )
+    assert rep_w["unpacked_single_doc"] is False
+    assert any("pre-packed token tensor" in w for w in rep_w.get("warnings", []))
+    assert "WARNING:" in format_eval_report(rep_w)

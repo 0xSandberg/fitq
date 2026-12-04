@@ -60,6 +60,7 @@ from fitq.text.ingest import (
     _load_plan_structured_documents,
     _load_tokenizer,
     _merge_leading_system_messages,
+    _message_char_len,
     _render_chat_messages,
     default_eval_source,
     parse_domain_weights,
@@ -130,8 +131,26 @@ def _common_prefix_len_ids(a: list[int], b: list[int]) -> int:
     return i
 
 
+def _tool_call_anchor(msg: dict[str, Any]) -> str:
+    """Extract a short literal anchor string from OpenAI/HF ``tool_calls`` or ``function_call`` for fallback span alignment."""
+    tc = msg.get("tool_calls")
+    if isinstance(tc, list):
+        for item in tc:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+                return fn["name"].strip()
+            if isinstance(item.get("name"), str) and item["name"].strip():
+                return item["name"].strip()
+    fc = msg.get("function_call")
+    if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"].strip():
+        return fc["name"].strip()
+    return ""
+
+
 def _find_assistant_token_spans(
-    msgs: list[dict[str, str]],
+    msgs: list[dict[str, Any]],
     tok: Any,
     full_str: str,
     full_ids: list[int],
@@ -141,7 +160,9 @@ def _find_assistant_token_spans(
     """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``.
 
     Aligns against ``apply_chat_template(..., add_generation_prompt=True, enable_thinking=...)``
-    when available, with content-anchor fallback for thinking templates or custom/stub tokenizers.
+    when available, with turn-ordered cursor advancement and content/reasoning/tool-call fallback
+    for thinking templates (including templates that strip reasoning from historical turns) or
+    custom/stub tokenizers.
     """
     norm_msgs = _merge_leading_system_messages(msgs)
     want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
@@ -150,16 +171,28 @@ def _find_assistant_token_spans(
     cursor = 0
 
     for i, msg in enumerate(norm_msgs):
-        if str(msg.get("role", "")).strip().lower() != "assistant":
+        role = str(msg.get("role", "")).strip().lower()
+        if role != "assistant":
+            # Advance cursor past non-assistant turns so short assistant replies (e.g. "YES")
+            # can never accidentally match identical text inside a preceding user/system prompt.
+            non_asst = str(msg.get("content", "")).strip()
+            if non_asst:
+                pos_na = full_str.find(non_asst, cursor)
+                if pos_na >= 0:
+                    cursor = pos_na + len(non_asst)
             continue
         content = str(msg.get("content", ""))
         content_s = content.strip()
         rc = str(msg.get("reasoning_content", ""))
         rc_s = rc.strip()
-        if not content_s and not rc_s:
+        tc_anchor = _tool_call_anchor(msg)
+        has_tc = bool(msg.get("tool_calls") or msg.get("function_call"))
+        if not content_s and not rc_s and not has_tc:
             continue
-        anchor = rc if rc_s else content
-        anchor_s = rc_s if rc_s else content_s
+
+        # Candidate anchors in display order: reasoning (if retained by template), content, tool_call name.
+        anchor = rc if rc_s else (content if content_s else tc_anchor)
+        anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
 
         before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking) if i > 0 else ""
         after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking)
@@ -182,9 +215,11 @@ def _find_assistant_token_spans(
             if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
                 c_start = len(gen_str)
             else:
-                idx = after_str.find(anchor, len(before_str))
-                if idx < 0 and anchor_s != anchor:
+                idx = after_str.find(anchor, len(before_str)) if anchor else -1
+                if idx < 0 and anchor_s and anchor_s != anchor:
                     idx = after_str.find(anchor_s, len(before_str))
+                if idx < 0 and content_s and content_s != anchor_s:
+                    idx = after_str.find(content_s, len(before_str))
                 if idx >= len(before_str):
                     c_start = idx
                 elif gen_str is not None:
@@ -194,19 +229,53 @@ def _find_assistant_token_spans(
                 if c_start is None:
                     c_start = len(before_str)
         else:
-            idx = full_str.find(anchor, cursor)
-            found_len = len(anchor)
-            if idx < 0 and anchor_s != anchor:
-                idx = full_str.find(anchor_s, cursor)
-                found_len = len(anchor_s)
-            if idx >= 0:
-                c_start = idx
-                end_pos = idx + found_len
-                if rc_s and content_s:
-                    c_idx = full_str.find(content_s, end_pos)
-                    if c_idx >= end_pos:
-                        end_pos = c_idx + len(content_s)
-                c_end = min(n_full, end_pos)
+            # Fallback when template alters earlier turns in multi-turn conversations (e.g. stripping
+            # <think>/reasoning_content from historical assistant turns).
+            # Bound search before the next non-assistant turn's content when visible to avoid skipping a turn.
+            next_bound = n_full
+            for j in range(i + 1, len(norm_msgs)):
+                nxt_txt = str(norm_msgs[j].get("content", "")).strip()
+                if nxt_txt:
+                    nb = full_str.find(nxt_txt, cursor)
+                    if nb >= 0:
+                        next_bound = nb
+                        break
+
+            def _find_in_window(needle: str, start_at: int) -> int:
+                if not needle:
+                    return -1
+                return full_str.find(needle, start_at, next_bound)
+
+            rc_idx = _find_in_window(rc, cursor) if rc_s else -1
+            if rc_idx < 0 and rc_s and rc_s != rc:
+                rc_idx = _find_in_window(rc_s, cursor)
+
+            c_idx = -1
+            c_len = 0
+            if content_s:
+                search_from = (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor
+                c_idx = _find_in_window(content, search_from)
+                c_len = len(content)
+                if c_idx < 0 and content_s != content:
+                    c_idx = _find_in_window(content_s, search_from)
+                    c_len = len(content_s)
+
+            tc_idx = -1
+            if tc_anchor:
+                search_from = max(cursor, (c_idx + c_len) if c_idx >= 0 else (rc_idx + len(rc_s) if rc_idx >= 0 else cursor))
+                tc_idx = _find_in_window(tc_anchor, search_from)
+
+            starts = [p for p in (rc_idx, c_idx, tc_idx) if p >= 0]
+            if starts:
+                c_start = min(starts)
+                end_candidates = []
+                if rc_idx >= 0:
+                    end_candidates.append(rc_idx + len(rc_s))
+                if c_idx >= 0:
+                    end_candidates.append(c_idx + c_len)
+                if tc_idx >= 0:
+                    end_candidates.append(min(next_bound, tc_idx + len(tc_anchor)))
+                c_end = min(n_full, max(end_candidates))
 
         if c_start is not None and c_end is not None and c_end > c_start:
             char_spans.append((c_start, c_end))
@@ -379,14 +448,14 @@ def _load_eval_tokens(
     pad_id = _resolve_pad_token_id(tok)
 
     # Group single documents by category; NEVER concatenate unrelated documents into the same eval row.
-    by_cat: dict[str, list[tuple[list[dict[str, str]] | None, str]]] = {}
+    by_cat: dict[str, list[tuple[list[dict[str, Any]] | None, str]]] = {}
     for cat, msgs, plain in docs:
         by_cat.setdefault(cat, []).append((msgs, plain))
 
     cat_chars: dict[str, int] = {}
     for cat, items in by_cat.items():
         cat_chars[cat] = sum(
-            sum(len(m["content"]) for m in msgs) if msgs is not None else len(plain)
+            sum(_message_char_len(m) for m in msgs) if msgs is not None else len(plain)
             for msgs, plain in items
         )
     tot_chars = max(1, sum(cat_chars.values()))
@@ -406,6 +475,7 @@ def _load_eval_tokens(
         order = list(range(len(cat_docs)))
         rng.shuffle(order)
         picked_cat: list[tuple[list[int], list[tuple[int, int]], bool, bool]] = []
+        extra_raw_windows: list[list[list[int]]] = []
         for idx in order:
             msgs, plain = cat_docs[idx]
             if msgs is not None:
@@ -458,8 +528,31 @@ def _load_eval_tokens(
                     asst_masked = False
 
             picked_cat.append((doc_ids, scored_spans, is_chat, asst_masked))
+            # For long continuous raw text documents (e.g., a single user .txt book/article), collect
+            # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
+            # the file has fewer distinct docs than requested rows.
+            if not is_chat and len(full_ids) >= 2 * int(seq_len):
+                n_full_w = len(full_ids) // int(seq_len)
+                extra_raw_windows.append(
+                    [full_ids[k * int(seq_len) : (k + 1) * int(seq_len)] for k in range(1, n_full_w)]
+                )
             if len(picked_cat) >= cap_c:
                 break
+
+        if len(picked_cat) < cap_c and extra_raw_windows:
+            round_idx = 0
+            while len(picked_cat) < cap_c:
+                progressed = False
+                for wins in extra_raw_windows:
+                    if round_idx < len(wins):
+                        w_ids = wins[round_idx]
+                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False))
+                        progressed = True
+                        if len(picked_cat) >= cap_c:
+                            break
+                if not progressed:
+                    break
+                round_idx += 1
 
         if weights is None and len(by_cat) > 1 and len(picked_cat) >= cap_c:
             any_capped_unweighted = True
@@ -537,6 +630,7 @@ def _load_eval_tokens(
         "unpacked_single_doc": True,
         "chat_rows": n_chat_rows,
         "assistant_masked_rows": n_asst_masked_rows,
+        "skipped_no_asst_docs": int(skipped_no_asst),
         "sha256": sha,
         "ids_sha256": ids_sha,
         "trimmed_ids_sha256": ids_sha,
@@ -1395,6 +1489,24 @@ def evaluate_checkpoint(
     a8_matrices = 0
     skipped_tables: list[str] = []
     eval_warnings: list[str] = []
+    if not text_info.get("unpacked_single_doc", False):
+        msg = (
+            "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
+            "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
+            "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
+        )
+        eval_warnings.append(msg)
+        if not quiet:
+            print(f"WARNING: {msg}", file=sys.stderr)
+    skipped_na = int(text_info.get("skipped_no_asst_docs") or 0)
+    if skipped_na > 0:
+        msg = (
+            f"Skipped {skipped_na} chat document(s) whose prompt exceeded --seq-len {seq_len} "
+            "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
+        )
+        eval_warnings.append(msg)
+        if not quiet:
+            print(f"WARNING: {msg}", file=sys.stderr)
     with HxFile(quant_path, device=dev) as hx:
         in_sample_warning = _check_calib_overlap(
             quant_path,
@@ -1793,6 +1905,8 @@ def format_eval_report(r: dict) -> str:
     lines.append("=" * 72)
     if r.get("in_sample_warning"):
         lines.append("  WARNING: evaluation text SHA-256 matches calibration text (in-sample, not held-out).")
+    for w in r.get("warnings") or ():
+        lines.append(f"  WARNING: {w}")
     return "\n".join(lines)
 
 

@@ -221,21 +221,22 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _has_reasoning_trace(msgs: list[dict[str, str]]) -> bool:
+def _has_reasoning_trace(msgs: list[dict[str, Any]]) -> bool:
     """Return True when any assistant turn carries an explicit reasoning trace (``reasoning_content`` or ``<think>``)."""
     for m in msgs:
         if str(m.get("role", "")).strip().lower() != "assistant":
             continue
-        rc = m.get("reasoning_content")
-        if isinstance(rc, str) and rc.strip():
-            return True
+        for rk in ("reasoning_content", "thinking", "reasoning"):
+            rc = m.get(rk)
+            if isinstance(rc, str) and rc.strip():
+                return True
         content = str(m.get("content", ""))
         if "<think>" in content or "</think>" in content:
             return True
     return False
 
 
-def _merge_leading_system_messages(msgs: list[dict[str, str]]) -> list[dict[str, str]]:
+def _merge_leading_system_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse consecutive leading ``system`` messages into one so templates never emit duplicate system blocks."""
     if len(msgs) <= 1 or str(msgs[0].get("role", "")).strip().lower() != "system":
         return msgs
@@ -248,14 +249,14 @@ def _merge_leading_system_messages(msgs: list[dict[str, str]]) -> list[dict[str,
         i += 1
     if i <= 1:
         return msgs
-    merged = [{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []
+    merged: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []
     merged.extend(msgs[i:])
     return merged
 
 
 def _apply_chat_template_safe(
     tok: Any,
-    msgs: list[dict[str, str]],
+    msgs: list[dict[str, Any]],
     *,
     add_generation_prompt: bool = False,
     enable_thinking: bool = False,
@@ -290,7 +291,7 @@ def _apply_chat_template_safe(
 
 
 def _render_chat_messages(
-    msgs: list[dict[str, str]],
+    msgs: list[dict[str, Any]],
     tok: Any,
     *,
     add_generation_prompt: bool = False,
@@ -314,7 +315,19 @@ def _render_chat_messages(
     )
     if rendered is not None:
         return rendered
-    return "\n".join(f"{m['role']}: {m['content']}" for m in norm)
+    lines: list[str] = []
+    for m in norm:
+        body = str(m.get("content", ""))
+        rc = m.get("reasoning_content")
+        if isinstance(rc, str) and rc.strip():
+            body = f"<think>\n{rc.strip()}\n</think>\n{body}" if body.strip() else f"<think>\n{rc.strip()}\n</think>"
+        tc = m.get("tool_calls") or m.get("function_call")
+        if tc and not body.strip():
+            body = json.dumps(tc, ensure_ascii=False, sort_keys=True)
+        elif tc:
+            body = f"{body}\n{json.dumps(tc, ensure_ascii=False, sort_keys=True)}"
+        lines.append(f"{m['role']}: {body}")
+    return "\n".join(lines)
 
 
 def _extract_message_content(raw: Any) -> str:
@@ -334,14 +347,94 @@ def _extract_message_content(raw: Any) -> str:
     return ""
 
 
-def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, str]] | None, str]:
+def _extract_reasoning_text(m: dict[str, Any]) -> str | None:
+    """Extract non-empty reasoning text from OpenAI/HF chat turn keys (reasoning_content / thinking / reasoning)."""
+    for key in ("reasoning_content", "thinking", "reasoning"):
+        val = m.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
+def _message_char_len(m: dict[str, Any]) -> int:
+    n = len(str(m.get("content", "")))
+    rc = m.get("reasoning_content")
+    if isinstance(rc, str):
+        n += len(rc)
+    tc = m.get("tool_calls") or m.get("function_call")
+    if tc:
+        try:
+            n += len(json.dumps(tc, ensure_ascii=False))
+        except Exception:
+            n += 32
+    return n
+
+
+def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, Any]] | None, str]:
     """Extract normalized ``(chat_messages, plain_text)`` from a JSONL / Hugging Face record.
 
+    Structured chat schemas (``messages``, ``conversations``) are checked BEFORE generic ``text``/``content``
+    so user/HF chat datasets that also carry a summary ``text`` field still receive proper chat-template
+    formatting and assistant-turn evaluation masking.
     Returns ``(msgs, "")`` for structured chat/turn schemas (``messages``, ``conversations``,
     ``prompt``+``response``/``code``, ``instruction``+``output``, ``question``+``answer``,
     ``problem``+``solution``), ``(None, text)`` for plain-text schemas (``text``, ``content``,
     ``prompt``+``completion``, ``code``), or ``(None, "")`` when empty/unrecognized.
     """
+    msgs = obj.get("messages")
+    if isinstance(msgs, list) and msgs:
+        norm: list[dict[str, Any]] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            content_s = _extract_message_content(m.get("content"))
+            rc_s = _extract_reasoning_text(m)
+            tc = m.get("tool_calls")
+            has_tc = isinstance(tc, list) and len(tc) > 0
+            fc = m.get("function_call")
+            has_fc = isinstance(fc, dict) and len(fc) > 0
+            if content_s.strip() or rc_s is not None or has_tc or has_fc:
+                entry: dict[str, Any] = {
+                    "role": str(m.get("role") or "user").strip() or "user",
+                    "content": content_s,
+                }
+                if rc_s is not None:
+                    entry["reasoning_content"] = rc_s
+                if has_tc:
+                    entry["tool_calls"] = tc
+                if has_fc:
+                    entry["function_call"] = fc
+                for meta_k in ("name", "tool_call_id"):
+                    mv = m.get(meta_k)
+                    if isinstance(mv, str) and mv.strip():
+                        entry[meta_k] = mv.strip()
+                norm.append(entry)
+        if norm:
+            return norm, ""
+
+    convs = obj.get("conversations")
+    if isinstance(convs, list) and convs:
+        norm = []
+        for turn in convs:
+            if not isinstance(turn, dict):
+                continue
+            raw_role = str(turn.get("from") or turn.get("role") or "user").strip().lower()
+            role = _SHAREGPT_ROLE_MAP.get(raw_role, raw_role or "user")
+            raw_val = turn.get("value") if turn.get("value") is not None else turn.get("content")
+            val_s = _extract_message_content(raw_val).strip()
+            rc_s = _extract_reasoning_text(turn)
+            tc = turn.get("tool_calls")
+            has_tc = isinstance(tc, list) and len(tc) > 0
+            if val_s or rc_s is not None or has_tc:
+                entry = {"role": role, "content": val_s}
+                if rc_s is not None:
+                    entry["reasoning_content"] = rc_s
+                if has_tc:
+                    entry["tool_calls"] = tc
+                norm.append(entry)
+        if norm:
+            return norm, ""
+
     if isinstance(obj.get("text"), str) and obj["text"].strip():
         return None, obj["text"]
     if isinstance(obj.get("content"), str) and obj["content"].strip():
@@ -356,40 +449,6 @@ def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, str]] | None
                 {"role": "user", "content": obj["prompt"].strip()},
                 {"role": "assistant", "content": obj["response"].strip()},
             ], ""
-
-    msgs = obj.get("messages")
-    if isinstance(msgs, list) and msgs:
-        norm = []
-        for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            content_s = _extract_message_content(m.get("content"))
-            rc = m.get("reasoning_content")
-            rc_s = rc if isinstance(rc, str) and rc.strip() else None
-            if content_s.strip() or rc_s is not None:
-                entry: dict[str, str] = {
-                    "role": str(m.get("role") or "user").strip() or "user",
-                    "content": content_s,
-                }
-                if rc_s is not None:
-                    entry["reasoning_content"] = rc_s
-                norm.append(entry)
-        if norm:
-            return norm, ""
-
-    convs = obj.get("conversations")
-    if isinstance(convs, list) and convs:
-        norm = []
-        for turn in convs:
-            if not isinstance(turn, dict):
-                continue
-            raw_role = str(turn.get("from") or turn.get("role") or "user").strip().lower()
-            role = _SHAREGPT_ROLE_MAP.get(raw_role, raw_role or "user")
-            val = turn.get("value") if isinstance(turn.get("value"), str) else turn.get("content")
-            if isinstance(val, str) and val.strip():
-                norm.append({"role": role, "content": val.strip()})
-        if norm:
-            return norm, ""
 
     if isinstance(obj.get("instruction"), str) and isinstance(obj.get("output"), str):
         instr = obj["instruction"].strip()
@@ -465,6 +524,12 @@ def _read_jsonl_file(
 
 
 def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None) -> list[tuple[str, str]]:
+    """Read a plain or gzipped ``.txt`` file preserving continuous documents intact.
+
+    Splits only on explicit document-break markers (form feed ``\\f`` or ``<|endoftext|>``) when present;
+    never shatters a single continuous document on paragraph breaks (``\\n\\n``) so packing and evaluation
+    slice contiguous, unbroken in-order windows instead of shuffling isolated paragraphs.
+    """
     if max_chars is not None and (path.name.lower().endswith(".gz") or path.stat().st_size > max_chars):
         with _open_text_auto(path, errors="replace") as f:
             raw = f.read(max_chars)
@@ -473,11 +538,12 @@ def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None
             raw = f.read()
     if not raw.strip():
         return []
-    # Split on double newlines when present, else keep whole document stream for chunking
-    chunks = [c.strip() for c in raw.split("\n\n") if c.strip()]
-    if len(chunks) <= 1:
-        chunks = [raw.strip()]
-    return [(default_cat, c) for c in chunks]
+    for sep in ("\f", "<|endoftext|>"):
+        if sep in raw:
+            chunks = [c.strip() for c in raw.split(sep) if c.strip()]
+            if chunks:
+                return [(default_cat, c) for c in chunks]
+    return [(default_cat, raw.strip())]
 
 
 def _load_hf_dataset(
@@ -608,7 +674,7 @@ def _read_jsonl_structured(
             msgs, plain = _extract_record_chat_or_text(obj)
             if msgs is not None:
                 docs.append((cat, msgs, ""))
-                seen_chars += sum(len(m["content"]) for m in msgs)
+                seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append((cat, None, plain))
                 seen_chars += len(plain)
@@ -653,7 +719,7 @@ def _load_hf_structured(
             msgs, plain = _extract_record_chat_or_text(row)
             if msgs is not None:
                 docs.append((cat, msgs, ""))
-                seen_chars += sum(len(m["content"]) for m in msgs)
+                seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append((cat, None, plain))
                 seen_chars += len(plain)
@@ -760,7 +826,7 @@ def _tokenizer_identity(model_path: Path, tok: Any) -> dict:
     }
 
 
-def _pack_category_rows(
+def _pack_category_rows_with_stats(
     texts: list[str],
     tok: Any,
     seq_len: int,
@@ -771,13 +837,18 @@ def _pack_category_rows(
     batch_size: int = 64,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
-) -> list[list[int]]:
+) -> tuple[list[list[int]], int]:
     """Deterministically tokenize (in batches) and pack documents of one category into fixed ``seq_len`` token rows.
+
+    Returns ``(rows, n_unbroken)`` where the first ``n_unbroken`` entries are unbroken single-document windows
+    (zero cross-document concatenation) and any remaining entries are EOS-separated stitched fallback rows.
 
     When ``no_stitch=True``, never concatenates unrelated documents across boundaries; only single documents
     with ``len(ids) >= seq_len`` contribute unbroken ``seq_len`` chunks.
     When ``prefer_unbroken=True`` (default, with ``no_stitch=False``), prefers unbroken single-document chunks
-    first and only falls back to EOS-separated stream stitching when fewer than ``max_rows`` unbroken rows exist.
+    first — taking the first window from each distinct long document before taking additional windows round-robin
+    so a single giant document never crowds out smaller documents — and only falls back to EOS-separated stream
+    stitching when fewer than ``max_rows`` unbroken rows exist.
     """
     order = list(range(len(texts)))
     rng.shuffle(order)
@@ -804,9 +875,10 @@ def _pack_category_rows(
             rows.append(stream[off: off + seq_len])
             if cap is not None and len(rows) >= cap:
                 break
-        return rows
+        return rows, 0
 
-    unbroken: list[list[int]] = []
+    first_unbroken: list[list[int]] = []
+    extra_doc_chunks: list[list[list[int]]] = []
     fallback_stream: list[int] = []
     for off in range(0, len(order), step):
         batch_texts = [texts[idx] for idx in order[off : off + step]]
@@ -815,12 +887,11 @@ def _pack_category_rows(
                 continue
             n_tok = len(ids)
             if n_tok >= seq_len:
+                first_unbroken.append(ids[:seq_len])
                 n_full = n_tok // seq_len
-                for k in range(n_full):
-                    unbroken.append(ids[k * seq_len : (k + 1) * seq_len])
-                    if cap is not None and len(unbroken) >= cap:
-                        break
-                if cap is not None and len(unbroken) >= cap:
+                if n_full > 1:
+                    extra_doc_chunks.append([ids[k * seq_len : (k + 1) * seq_len] for k in range(1, n_full)])
+                if cap is not None and len(first_unbroken) >= cap:
                     break
                 if not no_stitch:
                     rem_tok = ids[n_full * seq_len :]
@@ -831,11 +902,29 @@ def _pack_category_rows(
                 if need_tokens is None or len(fallback_stream) < need_tokens:
                     fallback_stream.extend(ids)
                     fallback_stream.append(eos_id)
-        if cap is not None and len(unbroken) >= cap:
+        if cap is not None and len(first_unbroken) >= cap:
             break
 
-    if no_stitch or (cap is not None and len(unbroken) >= cap):
-        return unbroken[:cap] if cap is not None else unbroken
+    unbroken = list(first_unbroken[:cap] if cap is not None else first_unbroken)
+    if (cap is None or len(unbroken) < cap) and extra_doc_chunks:
+        # Take additional non-overlapping contiguous windows round-robin across long documents.
+        # For a single long .txt file (len(extra_doc_chunks) == 1), this preserves exact sequential order!
+        round_idx = 0
+        while cap is None or len(unbroken) < cap:
+            progressed = False
+            for chunks in extra_doc_chunks:
+                if round_idx < len(chunks):
+                    unbroken.append(chunks[round_idx])
+                    progressed = True
+                    if cap is not None and len(unbroken) >= cap:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+
+    n_unbroken = len(unbroken)
+    if no_stitch or (cap is not None and n_unbroken >= cap):
+        return (unbroken[:cap] if cap is not None else unbroken), min(n_unbroken, cap) if cap is not None else n_unbroken
 
     rows = list(unbroken)
     limit = len(fallback_stream) - seq_len + 1
@@ -843,6 +932,32 @@ def _pack_category_rows(
         rows.append(fallback_stream[off: off + seq_len])
         if cap is not None and len(rows) >= cap:
             break
+    return rows, n_unbroken
+
+
+def _pack_category_rows(
+    texts: list[str],
+    tok: Any,
+    seq_len: int,
+    eos_id: int,
+    rng: random.Random,
+    *,
+    max_rows: int | None = None,
+    batch_size: int = 64,
+    prefer_unbroken: bool = True,
+    no_stitch: bool = False,
+) -> list[list[int]]:
+    rows, _ = _pack_category_rows_with_stats(
+        texts,
+        tok,
+        seq_len,
+        eos_id,
+        rng,
+        max_rows=max_rows,
+        batch_size=batch_size,
+        prefer_unbroken=prefer_unbroken,
+        no_stitch=no_stitch,
+    )
     return rows
 
 
@@ -960,6 +1075,7 @@ def ingest_calibration_text(
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload = {
         "format": INGEST_FORMAT,
+        "packing_v": 2,
         "sources": src_meta,
         "tokenizer": tok_identity,
         "rows": int(rows),
@@ -996,7 +1112,7 @@ def ingest_calibration_text(
     cat_chars = {c: sum(len(t) for t in ts) for c, ts in by_cat.items()}
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(seed)
-    packed_by_cat: dict[str, list[list[int]]] = {}
+    packed_by_cat: dict[str, list[tuple[list[int], bool]]] = {}
     any_capped_unweighted = False
     for cat in sorted(by_cat):
         if len(by_cat) == 1 or weights is not None:
@@ -1004,7 +1120,7 @@ def ingest_calibration_text(
         else:
             share = float(cat_chars[cat]) / float(tot_chars)
             cap_c = min(want_total, max(1, int(math.ceil(want_total * share * 1.5)) + 16))
-        cat_rows = _pack_category_rows(
+        cat_rows, n_unb_c = _pack_category_rows_with_stats(
             by_cat[cat],
             tok,
             seq_len,
@@ -1017,7 +1133,7 @@ def ingest_calibration_text(
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
         if cat_rows:
-            packed_by_cat[cat] = cat_rows
+            packed_by_cat[cat] = [(r, idx < n_unb_c) for idx, r in enumerate(cat_rows)]
 
     avail = {c: len(rs) for c, rs in packed_by_cat.items()}
     total_avail = sum(avail.values())
@@ -1037,24 +1153,31 @@ def ingest_calibration_text(
         eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
     take = _allocate_counts(avail, want_total, eff_alloc_weights)
 
-    selected_base: list[tuple[str, list[int]]] = []
-    selected_extra: list[tuple[str, list[int]]] = []
+    selected_base: list[tuple[str, list[int], bool]] = []
+    selected_extra: list[tuple[str, list[int], bool]] = []
     cat_counts: dict[str, int] = {}
 
-    # Interleave categories deterministically; split base rows vs extra coverage rows cleanly
+    # Interleave categories deterministically; split base rows vs extra coverage rows cleanly.
+    # Because packed_by_cat places unbroken single-doc rows first, base_rows (used for hout + sensitivity)
+    # always receive unbroken rows first before any stitched fallback rows.
     base_quota = _allocate_counts(take, min(int(rows), sum(take.values())), weights)
     for cat in sorted(take):
         n_tot = take[cat]
         n_base = base_quota.get(cat, 0)
         cat_counts[cat] = n_tot
-        selected_base.extend((cat, r) for r in packed_by_cat[cat][:n_base])
-        selected_extra.extend((cat, r) for r in packed_by_cat[cat][n_base:n_tot])
+        selected_base.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][:n_base])
+        selected_extra.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][n_base:n_tot])
 
     rng.shuffle(selected_base)
     rng.shuffle(selected_extra)
     all_tagged = selected_base + selected_extra
-    all_rows = [r for _, r in all_tagged]
-    row_categories = [c for c, _ in all_tagged]
+    all_rows = [r for _, r, _ in all_tagged]
+    row_categories = [c for c, _, _ in all_tagged]
+    row_is_unbroken = [bool(u) for _, _, u in all_tagged]
+    base_unbroken_rows = sum(1 for _, _, u in selected_base if u)
+    base_stitched_rows = len(selected_base) - base_unbroken_rows
+    total_unbroken_rows = sum(1 for u in row_is_unbroken if u)
+    total_stitched_rows = len(row_is_unbroken) - total_unbroken_rows
     import torch
     tensor = torch.tensor(all_rows, dtype=torch.int64).contiguous()
     ids_sha = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
@@ -1069,6 +1192,11 @@ def ingest_calibration_text(
         "rows": int(tensor.shape[0]),
         "base_rows": len(selected_base),
         "extra_coverage_rows": len(selected_extra),
+        "unbroken_rows": int(total_unbroken_rows),
+        "stitched_rows": int(total_stitched_rows),
+        "base_unbroken_rows": int(base_unbroken_rows),
+        "base_stitched_rows": int(base_stitched_rows),
+        "row_is_unbroken": row_is_unbroken,
         "seq_len": int(seq_len),
         "seed": int(seed),
         "prefer_unbroken": bool(prefer_unbroken),

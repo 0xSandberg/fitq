@@ -85,13 +85,25 @@ def _extract_row_domains(man: dict | None, total_rows: int) -> list[str]:
     return ["all"] * total_rows
 
 
-def _stratified_row_indices(domains: list[str], max_rows: int) -> list[int]:
-    """Select up to ``max_rows`` row indices balanced round-robin across all domains."""
+def _stratified_row_indices(
+    domains: list[str],
+    max_rows: int,
+    *,
+    is_unbroken: list[bool] | None = None,
+) -> list[int]:
+    """Select up to ``max_rows`` row indices balanced round-robin across all domains.
+
+    When ``is_unbroken`` metadata is available, prioritizes unbroken single-document rows ahead of
+    stitched rows within each domain so hybrid linear-attention/SSM sensitivity avoids corrupted states.
+    """
     n = len(domains)
     target = min(max(1, int(max_rows)), n)
     by_dom: dict[str, list[int]] = {}
     for idx, dom in enumerate(domains):
         by_dom.setdefault(dom, []).append(idx)
+    if is_unbroken is not None and len(is_unbroken) >= n:
+        for dom, idxs in by_dom.items():
+            by_dom[dom] = [i for i in idxs if is_unbroken[i]] + [i for i in idxs if not is_unbroken[i]]
     dom_order = sorted(by_dom.keys())
     selected: list[int] = []
     pos = {d: 0 for d in dom_order}
@@ -154,7 +166,12 @@ def _load_calib_tokens_stratified(
         n_pool = min(n_pool, int(man["base_rows"]))
 
     all_domains = _extract_row_domains(man, n_pool)
-    chosen = _stratified_row_indices(all_domains, max_rows=max_rows)
+    row_unb: list[bool] | None = None
+    if isinstance(man, dict):
+        raw_unb = man.get("row_is_unbroken")
+        if isinstance(raw_unb, list) and len(raw_unb) >= n_pool:
+            row_unb = [bool(x) for x in raw_unb[:n_pool]]
+    chosen = _stratified_row_indices(all_domains, max_rows=max_rows, is_unbroken=row_unb)
     sel_ids = ids[chosen, : max(2, int(max_tokens))].contiguous()
     sel_domains = [all_domains[i] for i in chosen]
     return sel_ids, sel_domains
