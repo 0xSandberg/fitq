@@ -174,9 +174,9 @@ fitq quantize \
 
 Key options:
 - **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
-- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]`. If omitted, uses the **bundled offline 6-domain calibration corpus** (~5.8M permissive-license tokens across `code`, `tools`, `math`, `multilingual`, `chat`, and `structured` with automatic MoE coverage sizing); supply your own `--text` (or own-model replies) for specialized workloads or heavy reasoning models.
+- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, `tool_calls`, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v2 6-domain calibration corpus** (`3,193` records, `~5.1M–5.8M` permissive-license tokens, `1,053+` unbroken `≥ 2,048`-token documents across `code`, `tools`, `math`, `multilingual`, `chat`, and `structured` with automatic MoE coverage sizing); supply your own `--text` (or own-model replies) for specialized workloads or heavy reasoning models.
 - **Resumable:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts).
-- **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
+- **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
 
 ### 3. Verify integrity, measure held-out quality & convert a drafter
 
@@ -184,9 +184,10 @@ Key options:
 # Verify header signature, per-tensor SHA-256 digests, finite scales, and multi-GPU tensor-parallel alignment
 fitq verify ./Qwen3-8B-FITQ-4.0bpw
 
-# Measure forward KL divergence, top-1/top-5 agreement, and perplexity
-# (omitting --text uses the bundled strictly disjoint 6-domain held-out eval set with a By Domain table;
-#  pass --text ./heldout.jsonl for your own benchmark)
+# Measure forward KL divergence, top-1/top-5 agreement, perplexity, and Teacher BF16 noise floor
+# (evaluates unpacked single documents with assistant-only token masking on chats;
+#  omitting --text uses the bundled strictly disjoint v2 6-domain eval set with a By Domain table;
+#  pass --text ./heldout.jsonl for your own benchmark, or --no-teacher-noise to skip the BF16 floor)
 fitq eval \
   --orig Qwen/Qwen3-8B \
   --quant ./Qwen3-8B-FITQ-4.0bpw \
