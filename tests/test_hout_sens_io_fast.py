@@ -400,8 +400,8 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     res_noskip = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_noskip", device="cpu", max_rows=4, max_tokens=8)
     monkeypatch.setattr(auto_sensitivity._AttnMemo, "__init__", orig_memo_init)
     assert res_noskip["document"] == doc_fast, "attention-skip changed sensitivity.json!"
-    # 4 layers x 2 pure-MLP units (mlp_up = gate+up, mlp_down = down) = 8 attention forward passes skipped!
-    assert attn_noskip[0] - attn_fast[0] == 8, f"expected 8 skipped attn passes, got {attn_noskip[0]} - {attn_fast[0]}"
+    # 4 layers x (2 pure-MLP unit probes + 1 MLP sublayer anchor probe) = 12 attention forward passes skipped!
+    assert attn_noskip[0] - attn_fast[0] == 12, f"expected 12 skipped attn passes, got {attn_noskip[0]} - {attn_fast[0]}"
 
     # 3) Planted control for _AttnMemo: swapped MLP->Attn order must NOT skip (eligible=True, but trace rejects!)
     ArchSwap, attn_swap, _, _, _ = _make_fake_arch(4, swap_order=True)
@@ -462,6 +462,85 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     assert auto_sensitivity._same_device(torch.device("cuda:0"), torch.device("cuda"))
     assert not auto_sensitivity._same_device(torch.device("cuda:0"), torch.device("cuda:1"))
     assert not auto_sensitivity._same_device(torch.device("cpu"), torch.device("cuda:0"))
+
+
+def test_auto_sensitivity_sublayer_isolation_and_direct_kl_cap():
+    """Verify sublayer-separated anchor map KL eliminates cross-sublayer RMS dilution (e.g. 33x GDN spike
+    starving experts), caps chaotic non-additive L0/L1 direct_kl saturation, and closes hybrid anchor gaps."""
+    # 1) Hybrid 40-layer 3:1 GDN:full_attention regime anchor max-gap guard
+    regimes = [f"trunk:{'full_attention' if (l % 4 == 3) else 'linear_attention'}" for l in range(40)]
+    anchors = auto_sensitivity._select_anchor_layers(40, regimes=regimes)
+    fa_anc = sorted(l for l in anchors if l % 4 == 3)
+    assert fa_anc[0] == 3 and fa_anc[-1] == 39
+    max_fa_gap = max(b - a for a, b in zip(fa_anc, fa_anc[1:]))
+    assert max_fa_gap <= 8, f"full_attention anchors have >8 layer blind spot: {fa_anc}"
+
+    # 2) Cross-sublayer 33x RMS dilution immunity + chaotic direct_kl saturation cap
+    n_layers = 6
+    units_meta = []
+    unit_iso = {}
+    layer_iso = {}
+    for l in range(n_layers):
+        units_meta.append({"uid": f"L{l}.linear_attn.in_proj_qkv", "layer": l, "role": "linear_attn"})
+        units_meta.append({"uid": f"L{l}.experts.down", "layer": l, "role": "experts"})
+        units_meta.append({"uid": f"L{l}.experts.gate_up", "layer": l, "role": "experts"})
+        # Plant a 33x linear_attn RMS spike ONLY at L3 while experts have identical iso_sq across L2/L3/L4!
+        la_iso = 3.3e-3 if l == 3 else 1.0e-4
+        ex_iso = 5.0e-5
+        unit_iso[f"L{l}.linear_attn.in_proj_qkv"] = [la_iso, 0.00115]
+        unit_iso[f"L{l}.experts.down"] = [ex_iso, 0.00115]
+        unit_iso[f"L{l}.experts.gate_up"] = [ex_iso, 0.00115]
+        layer_iso[l] = la_iso + 2 * ex_iso
+
+    map_kl = {0: 0.06, 1: 0.05, 5: 0.02}
+    sub_map_kl = {
+        "attn": {0: 0.04, 1: 0.03, 5: 0.01},
+        "mlp": {0: 0.02, 1: 0.02, 5: 0.01},
+    }
+    # Chaotic saturation at L0: every single unit's direct_kl hits 0.05 (sum=0.10 > mlp map_kl 0.02)
+    # Linear regime at L1: direct_kl sums to 0.015 <= mlp map_kl 0.02 (must stay untouched!)
+    direct_kl = {
+        "L0.linear_attn.in_proj_qkv": 0.05,
+        "L0.experts.down": 0.05,
+        "L0.experts.gate_up": 0.05,
+        "L1.linear_attn.in_proj_qkv": 0.025,
+        "L1.experts.down": 0.008,
+        "L1.experts.gate_up": 0.007,
+    }
+
+    # Control (OLD single-gain without sublayer maps): L3 experts get crushed >10x vs L2/L4!
+    doc_old = auto_sensitivity._assemble_sensitivity_doc(
+        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
+        units_meta=units_meta,
+        unit_iso_sq_by_domain={"code": unit_iso},
+        layer_iso_sq_by_domain={"code": layer_iso},
+        layer_map_kl_by_domain={"code": map_kl},
+        direct_unit_kl_by_domain={"code": direct_kl},
+        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
+        sublayer_map_kl_by_domain=None,
+    )
+    assert doc_old["units"]["L3.experts.down"]["t5"] < 0.15 * doc_old["units"]["L2.experts.down"]["t5"]
+
+    # Fixed (with sublayer_map_kl): L3 experts stay smoothly between L2 and L4 (zero 33x dilution)!
+    doc_new = auto_sensitivity._assemble_sensitivity_doc(
+        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
+        units_meta=units_meta,
+        unit_iso_sq_by_domain={"code": unit_iso},
+        layer_iso_sq_by_domain={"code": layer_iso},
+        layer_map_kl_by_domain={"code": map_kl},
+        direct_unit_kl_by_domain={"code": direct_kl},
+        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
+        sublayer_map_kl_by_domain={"code": sub_map_kl},
+    )
+    assert doc_new["method"] == "rotated_standin_kl_fp32_submapinterp"
+    l2_e = doc_new["units"]["L2.experts.down"]["t5"]
+    l3_e = doc_new["units"]["L3.experts.down"]["t5"]
+    l4_e = doc_new["units"]["L4.experts.down"]["t5"]
+    assert l4_e <= l3_e <= l2_e, f"L3 expert should interpolate smoothly between L2 and L4: {l2_e}, {l3_e}, {l4_e}"
+    # Chaotic L0 direct_kl capped to mlp sublayer map_kl (0.02 total -> 0.01 each), while linear L1 stays exact!
+    assert abs(doc_new["units"]["L0.experts.down"]["t5"] + doc_new["units"]["L0.experts.gate_up"]["t5"] - 0.02) < 1e-6
+    assert abs(doc_new["units"]["L1.experts.down"]["t5"] - 0.008) < 1e-6
+    assert abs(doc_new["units"]["L1.experts.gate_up"]["t5"] - 0.007) < 1e-6
 
 
 # ------------------------------------------------------------------------------------------------- T1.3a: container.py

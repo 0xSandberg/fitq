@@ -627,6 +627,28 @@ def _token_mean_kl(logits_ref: torch.Tensor, logits_q: torch.Tensor) -> float:
     return sum(vals) / float(max(1, len(vals)))
 
 
+_MLP_SUBLAYER_ROLES: frozenset[str] = frozenset({"experts", "mlp", "shared"})
+
+
+def _sublayer_of_role(role: str | None) -> str:
+    """Partition transformer layer units into independent residual sublayers ('mlp' vs 'attn').
+
+    Pre-norm attention/linear-attention and MLP/MoE blocks sit behind distinct LayerNorms / HC mixers.
+    Measuring anchor map KL separately per sublayer prevents a local RMS spike in one sublayer (for
+    example a Gated DeltaNet projection) from diluting the layer gain of the other sublayer's experts.
+    """
+    return "mlp" if (role in _MLP_SUBLAYER_ROLES) else "attn"
+
+
+def _sublayer_of_uid(uid: str, role: str | None = None) -> str:
+    if role:
+        return _sublayer_of_role(role)
+    lo = str(uid).lower()
+    if any(tok in lo for tok in (".experts", ".mlp", ".shared", ".gate_proj", ".up_proj", ".down_proj", ".w1", ".w2", ".w3")):
+        return "mlp"
+    return "attn"
+
+
 def _select_anchor_layers(
     n_layers: int,
     loop_passes: dict[int, int] | None = None,
@@ -637,8 +659,9 @@ def _select_anchor_layers(
     Always includes ``0``, ``1`` (isolating L0's boundary spike from L2..L3), ``n_layers - 1``,
     loop boundary layers ``{ls-1, ls, le-1, le}``, and for every ``(loop_regime, layer_type)``
     regime: earliest and latest layer when ``>= 2``, first interior layer after L0 when the regime
-    starts at L0 and has ``>= 3`` layers, and evenly spaced interior anchor(s) when ``>= 4`` layers
-    (preventing flat-bridge inflation on minority hybrid regimes like full_attention in Qwen3.5).
+    starts at L0 and has ``>= 3`` layers, evenly spaced interior anchor(s) when ``>= 4`` layers,
+    and a max-gap guard (no consecutive anchors in the same regime > 8 physical layers apart when
+    intermediate layers exist, preventing 20+ layer blind spots on hybrid minority regimes).
     """
     if n_layers <= 6:
         anchors = set(range(n_layers))
@@ -669,6 +692,18 @@ def _select_anchor_layers(
                     for k in range(1, n_want - 1):
                         pos = int(round(k * (n_reg - 1) / float(n_want - 1)))
                         anchors.add(idxs[pos])
+            # Close wide physical gaps (> 8 layers) inside any hybrid regime (e.g. full_attention L7..L35)
+            idx_pos = {li: pos for pos, li in enumerate(idxs)}
+            while True:
+                reg_anc = [li for li in idxs if li in anchors]
+                added = False
+                for a, b in zip(reg_anc, reg_anc[1:]):
+                    if b - a > 8 and idx_pos[b] - idx_pos[a] > 1:
+                        mid_pos = (idx_pos[a] + idx_pos[b]) // 2
+                        anchors.add(idxs[mid_pos])
+                        added = True
+                if not added:
+                    break
     return anchors
 
 
@@ -1580,16 +1615,44 @@ def _assemble_sensitivity_doc(
     head_curve_by_domain: dict[str, dict[str, float]] | None,
     route_counts: dict[str, dict[str, list[int]]] | None,
     expert_errors: dict[str, list[float]] | None,
+    sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
 ) -> dict:
-    """Build the final ``fitq-sensitivity/1`` document from whole-layer map KL + RMS iso^2 + direct L0/L1 KL."""
+    """Build the final ``fitq-sensitivity/1`` document from sublayer-isolated anchor map KL + RMS iso^2 + direct L0/L1 KL.
+
+    When ``sublayer_map_kl_by_domain`` (``attn`` vs ``mlp`` anchor map KLs) is present:
+      - Each sublayer's anchor KL is interpolated separately per ``(loop_regime, layer_type)`` and
+        distributed across that sublayer's units by dimensionless ``unit_iso_sq / sum_sublayer_iso_sq``.
+        This prevents a local RMS spike in one sublayer (e.g., Gated DeltaNet) from diluting the other
+        sublayer's experts, and prevents RMSNorm-cancelled layer-scale spikes from inflating a single layer.
+      - Direct ``L0``/``L1`` unit KLs are capped so ``sum_{u in group} direct_kl[u] <= ref_map_kl`` whenever
+        chaotic early-layer saturation causes individual-unit direct KLs to double-count the shared floor
+        (leaving linear-regime models untouched where ``sum(direct_kl) <= map_kl``).
+    """
     domain_curves: dict[str, dict[str, dict[str, float]]] = {}
     layer_gains_by_domain: dict[str, dict[int, float]] = {}
     all_uids = [u["uid"] for u in units_meta]
     if head_curve_by_domain:
         all_uids.append("head")
 
+    has_sublayer_maps = bool(
+        sublayer_map_kl_by_domain
+        and any(
+            bool((sublayer_map_kl_by_domain.get(d) or {}).get(sb))
+            for d in domains
+            for sb in ("attn", "mlp")
+        )
+    )
+
     for d in domains:
-        interp_kl = _interp_map_kl_by_regime(layer_map_kl_by_domain.get(d, {}), n_layers, regimes=layer_regimes)
+        d_map_kl = layer_map_kl_by_domain.get(d, {})
+        interp_kl = _interp_map_kl_by_regime(d_map_kl, n_layers, regimes=layer_regimes)
+        d_sub_raw = (sublayer_map_kl_by_domain.get(d) or {}) if sublayer_map_kl_by_domain else {}
+        interp_sub_kl: dict[str, dict[int, float]] = {}
+        for sb in ("attn", "mlp"):
+            sb_anch = d_sub_raw.get(sb) or {}
+            if sb_anch:
+                interp_sub_kl[sb] = _interp_map_kl_by_regime(sb_anch, n_layers, regimes=layer_regimes)
+
         d_l_iso = layer_iso_sq_by_domain.get(d, {})
         lg: dict[int, float] = {}
         for l in range(n_layers):
@@ -1600,15 +1663,48 @@ def _assemble_sensitivity_doc(
                 lg[l] = max(interp_kl[l], 1e-9)
         layer_gains_by_domain[d] = lg
 
-        dc: dict[str, dict[str, float]] = {}
         d_iso = unit_iso_sq_by_domain.get(d, {})
-        d_direct = direct_unit_kl_by_domain.get(d, {})
+        sub_iso_sum: dict[tuple[int, str], float] = {}
+        for um in units_meta:
+            uid = um["uid"]
+            l = int(um["layer"])
+            sb = _sublayer_of_uid(uid, um.get("role"))
+            iso_sq = float((d_iso.get(uid) or [0.0])[0])
+            sub_iso_sum[(l, sb)] = sub_iso_sum.get((l, sb), 0.0) + max(0.0, iso_sq)
+
+        # Cap direct L0/L1 unit KLs so chaotic non-additive saturation never double-counts the shared floor.
+        d_direct_raw = direct_unit_kl_by_domain.get(d, {})
+        d_direct: dict[str, float] = {k: max(0.0, float(v)) for k, v in d_direct_raw.items()}
+        if d_direct:
+            dir_groups: dict[tuple[int, str | None], list[str]] = {}
+            for um in units_meta:
+                uid = um["uid"]
+                if uid not in d_direct:
+                    continue
+                l = int(um["layer"])
+                sb = _sublayer_of_uid(uid, um.get("role"))
+                if (d_sub_raw.get(sb) or {}).get(l) is not None:
+                    dir_groups.setdefault((l, sb), []).append(uid)
+                elif d_map_kl.get(l) is not None:
+                    dir_groups.setdefault((l, None), []).append(uid)
+            for (l, sb), grp_uids in dir_groups.items():
+                ref_kl = float(d_sub_raw[sb][l]) if sb is not None else float(d_map_kl[l])
+                sum_dir = sum(d_direct[u] for u in grp_uids)
+                if ref_kl > 0.0 and sum_dir > ref_kl:
+                    scale = ref_kl / sum_dir
+                    for u in grp_uids:
+                        d_direct[u] *= scale
+
+        dc: dict[str, dict[str, float]] = {}
         for um in units_meta:
             uid = um["uid"]
             layer = int(um["layer"])
+            sb = _sublayer_of_uid(uid, um.get("role"))
             iso_sq, rel_mse = d_iso.get(uid, [0.0, WIDTH_MSE["t5"]])
             if uid in d_direct:
                 kl_probe = float(d_direct[uid])
+            elif sb in interp_sub_kl and sub_iso_sum.get((layer, sb), 0.0) > 1e-18:
+                kl_probe = float(interp_sub_kl[sb][layer]) * (max(0.0, float(iso_sq)) / sub_iso_sum[(layer, sb)])
             else:
                 kl_probe = lg.get(layer, 1.0) * float(iso_sq)
             dc[uid] = _curve_from_probe(kl_probe, mse_probe=float(rel_mse))
@@ -1630,7 +1726,7 @@ def _assemble_sensitivity_doc(
     doc: dict[str, Any] = {
         "format": SENSITIVITY_FORMAT,
         "model": str(model_path),
-        "method": "rotated_standin_kl_fp32_mapinterp",
+        "method": "rotated_standin_kl_fp32_submapinterp" if has_sublayer_maps else "rotated_standin_kl_fp32_mapinterp",
         "probe_bits": TRUNK_PROBE_BITS,
         "rows": int(rows),
         "seq_len": int(seq_len),
@@ -1685,6 +1781,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     unit_iso_sq_by_domain: dict[str, dict[str, list[float]]] = {d: {} for d in domains}
     layer_iso_sq_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
     layer_map_kl_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
+    sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] = {d: {"attn": {}, "mlp": {}} for d in domains}
     direct_unit_kl_by_domain: dict[str, dict[str, float]] = {d: {} for d in domains}
     head_curve_by_domain: dict[str, dict[str, float]] | None = None
     route_counts: dict[str, dict[str, list[int]]] | None = None
@@ -1697,6 +1794,10 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
                 layer_iso_sq_by_domain[d][int(lk)] = float(iv)
             for lk, kv in s.get("layer_map_kl_by_domain", {}).get(d, {}).items():
                 layer_map_kl_by_domain[d][int(lk)] = float(kv)
+            s_sub = (s.get("sublayer_map_kl_by_domain") or {}).get(d) or {}
+            for sb in ("attn", "mlp"):
+                for lk, kv in (s_sub.get(sb) or {}).items():
+                    sublayer_map_kl_by_domain[d][sb][int(lk)] = float(kv)
             direct_unit_kl_by_domain[d].update(s.get("direct_unit_kl_by_domain", {}).get(d, {}))
         if s.get("head_curve_by_domain"):
             head_curve_by_domain = s["head_curve_by_domain"]
@@ -1705,6 +1806,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         if s.get("expert_errors"):
             expert_errors.update(s["expert_errors"])
 
+    has_sub = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
     doc = _assemble_sensitivity_doc(
         model_path=ref["model"],
         rows=int(ref["rows"]),
@@ -1721,6 +1823,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         head_curve_by_domain=head_curve_by_domain,
         route_counts=route_counts,
         expert_errors=expert_errors if expert_errors else None,
+        sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub else None,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1961,6 +2064,7 @@ def run_auto_sensitivity(
         unit_iso_sq_by_domain: dict[str, dict[str, list[float]]] = {d: {} for d in domains}
         layer_iso_sq_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
         layer_map_kl_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
+        sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] = {d: {"attn": {}, "mlp": {}} for d in domains}
         direct_unit_kl_by_domain: dict[str, dict[str, float]] = {d: {} for d in domains}
 
         # P0-3 + Live Bug #1 + A1-P2-2 + Win #5 + T1.6: Bounded host-RAM stores
@@ -2022,6 +2126,7 @@ def run_auto_sensitivity(
             q_cache: _QuantCache | None = None,
             skip_pids: set[int] | None = None,
             matched_by_uid: dict[str, list[torch.nn.Parameter]] | None = None,
+            store_in_qcache: bool = False,
         ) -> None:
             """Apply deterministic 5-bit rotated stand-in to all units of layer_mod in-place, reusing cached
             CPU/spilled stand-ins and in-place last-unit parameters (ZERO duplicate ``_rotated_standin_detail``)."""
@@ -2050,6 +2155,8 @@ def run_auto_sensitivity(
                         p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True,
                     )
                     p.data.copy_(q_w)
+                    if store_in_qcache and q_cache is not None:
+                        q_cache.put(pid, q_w)
                     del q_w
 
         def _order_probe_units(
@@ -2057,11 +2164,12 @@ def run_auto_sensitivity(
             matched_by_uid: dict[str, list[torch.nn.Parameter]],
             need_iso: bool,
             need_whole: bool,
+            allow_keep_last: bool = True,
         ) -> tuple[list[automap.AllocUnit], bool]:
             """Order probe units so that when all layer units have disjoint params and a whole-layer probe follows,
             the largest unit runs last and stays quantized in-place on GPU (0 save/restore/cache for the largest
             tensor, e.g. MoE experts.gate_up)."""
-            if not (need_iso and need_whole and units_to_probe):
+            if not (allow_keep_last and need_iso and need_whole and units_to_probe):
                 return list(units_to_probe), False
             seen: set[int] = set()
             for u in units_to_probe:
@@ -2166,11 +2274,15 @@ def run_auto_sensitivity(
                         layer_pfx = arch.layer_prefix(l)
                         y0_norm = h_out_cpu.float().reshape(B, -1).norm(dim=-1).clamp_min(1e-12) if need_iso else None
                         units_to_probe = layer_units if need_iso else need_direct_here
+                        attn_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "attn"]
+                        mlp_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "mlp"]
+                        need_submap = bool(need_anchor_here and attn_sub_units and mlp_sub_units)
                         matched_by_uid = {
-                            u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st) for u in units_to_probe
+                            u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st)
+                            for u in (layer_units if (need_iso or need_submap) else units_to_probe)
                         }
                         probe_order, keep_last_inplace = _order_probe_units(
-                            units_to_probe, matched_by_uid, need_iso, need_whole
+                            units_to_probe, matched_by_uid, need_iso, need_whole, allow_keep_last=not need_submap
                         )
                         q_cache = (
                             _QuantCache(
@@ -2179,7 +2291,7 @@ def run_auto_sensitivity(
                                 vram_dev=dev,
                                 vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0),
                             )
-                            if (need_whole and probe_order)
+                            if (need_whole and (probe_order or need_submap))
                             else None
                         )
                         already_q_pids: set[int] = set()
@@ -2245,6 +2357,45 @@ def run_auto_sensitivity(
                                 if single_unit_y_q is not None:
                                     y_ql = single_unit_y_q
                                     single_unit_y_q = None
+                                elif need_submap:
+                                    # Sublayer-isolated anchor probes (MLP-only & Attn-only) before whole-layer map,
+                                    # reusing q_cache with ZERO duplicate stand-in computations.
+                                    mlp_params_all = [
+                                        p for u_m in mlp_sub_units for p in matched_by_uid[u_m.uid]
+                                    ]
+                                    saved_mlp = _save_params(mlp_params_all, dev)
+                                    _apply_whole_layer_quant_inplace(
+                                        layer_mod, l, layer_pfx, mlp_sub_units,
+                                        q_cache=q_cache, skip_pids=already_q_pids,
+                                        matched_by_uid=matched_by_uid, store_in_qcache=True,
+                                    )
+                                    all_pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(mlp_params_all)
+                                    y_q_mlp = _run_layer_batched(
+                                        layer_mod, l, {l: h_cur_run}, l, record_routes=False,
+                                        attn_memo=attn_memo if all_pure_mlp else None,
+                                        attn_mode="replay" if (all_pure_mlp and attn_memo.has_app(l)) else "off",
+                                    )
+                                    fused_streams.append(["submap", (l, "mlp"), _store_stream(y_q_mlp)])
+                                    del y_q_mlp
+                                    _restore_params(mlp_params_all, saved_mlp, dev)
+                                    del saved_mlp
+
+                                    _apply_whole_layer_quant_inplace(
+                                        layer_mod, l, layer_pfx, attn_sub_units,
+                                        q_cache=q_cache, skip_pids=already_q_pids,
+                                        matched_by_uid=matched_by_uid, store_in_qcache=True,
+                                    )
+                                    y_q_attn = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=False)
+                                    fused_streams.append(["submap", (l, "attn"), _store_stream(y_q_attn)])
+                                    del y_q_attn
+
+                                    # Apply cached mlp_sub_units on top of already-quantized attn_sub_units -> whole layer
+                                    _apply_whole_layer_quant_inplace(
+                                        layer_mod, l, layer_pfx, mlp_sub_units,
+                                        q_cache=q_cache, skip_pids=already_q_pids,
+                                        matched_by_uid=matched_by_uid,
+                                    )
+                                    y_ql = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=False)
                                 else:
                                     _apply_whole_layer_quant_inplace(
                                         layer_mod, l, layer_pfx, layer_units,
@@ -2423,11 +2574,15 @@ def run_auto_sensitivity(
                     need_anchor_here = l in my_anchor_layers
                     need_whole = bool(need_iso or need_anchor_here)
                     units_to_probe = layer_units if need_iso else [u for u in layer_units if u.uid in my_direct_uids]
+                    attn_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "attn"]
+                    mlp_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "mlp"]
+                    need_submap = bool(need_anchor_here and attn_sub_units and mlp_sub_units)
                     matched_by_uid = {
-                        u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st) for u in units_to_probe
+                        u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st)
+                        for u in (layer_units if (need_iso or need_submap) else units_to_probe)
                     }
                     probe_order, keep_last_inplace = _order_probe_units(
-                        units_to_probe, matched_by_uid, need_iso, need_whole
+                        units_to_probe, matched_by_uid, need_iso, need_whole, allow_keep_last=not need_submap
                     )
                     attn_memo = _AttnMemo(layer_mod, dev=dev) if probe_order else None
                     q_cache = (
@@ -2437,7 +2592,7 @@ def run_auto_sensitivity(
                             vram_dev=dev,
                             vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0),
                         )
-                        if (need_whole and probe_order)
+                        if (need_whole and (probe_order or need_submap))
                         else None
                     )
                     already_q_pids: set[int] = set()
@@ -2522,10 +2677,60 @@ def run_auto_sensitivity(
                                 del saved
 
                         if need_whole:
-                            _apply_whole_layer_quant_inplace(
-                                layer_mod, l, layer_pfx, layer_units,
-                                q_cache=q_cache, skip_pids=already_q_pids, matched_by_uid=matched_by_uid,
-                            )
+                            if need_submap:
+                                mlp_params_all = [p for u_m in mlp_sub_units for p in matched_by_uid[u_m.uid]]
+                                saved_mlp = _save_params(mlp_params_all, dev)
+                                _apply_whole_layer_quant_inplace(
+                                    layer_mod, l, layer_pfx, mlp_sub_units,
+                                    q_cache=q_cache, skip_pids=already_q_pids,
+                                    matched_by_uid=matched_by_uid, store_in_qcache=True,
+                                )
+                                all_pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(mlp_params_all)
+                                y_q_mlp0 = _run_layer_batched(
+                                    layer_mod, l, hist_store, l_apps[0], record_routes=False,
+                                    attn_memo=attn_memo if all_pure_mlp else None,
+                                    attn_mode="replay" if (all_pure_mlp and attn_memo.has_app(l_apps[0])) else "off",
+                                )
+                                looped_streams.append({
+                                    "kind": "submap",
+                                    "key": (l, "mlp"),
+                                    "layer": l,
+                                    "sublayer": "mlp",
+                                    "unit": None,
+                                    "start_app": l_apps[0],
+                                    "overrides": {l_apps[0] + 1: _store_stream(y_q_mlp0)},
+                                })
+                                del y_q_mlp0
+                                _restore_params(mlp_params_all, saved_mlp, dev)
+                                del saved_mlp
+
+                                _apply_whole_layer_quant_inplace(
+                                    layer_mod, l, layer_pfx, attn_sub_units,
+                                    q_cache=q_cache, skip_pids=already_q_pids,
+                                    matched_by_uid=matched_by_uid, store_in_qcache=True,
+                                )
+                                y_q_attn0 = _run_layer_batched(layer_mod, l, hist_store, l_apps[0], record_routes=False)
+                                looped_streams.append({
+                                    "kind": "submap",
+                                    "key": (l, "attn"),
+                                    "layer": l,
+                                    "sublayer": "attn",
+                                    "unit": None,
+                                    "start_app": l_apps[0],
+                                    "overrides": {l_apps[0] + 1: _store_stream(y_q_attn0)},
+                                })
+                                del y_q_attn0
+
+                                _apply_whole_layer_quant_inplace(
+                                    layer_mod, l, layer_pfx, mlp_sub_units,
+                                    q_cache=q_cache, skip_pids=already_q_pids,
+                                    matched_by_uid=matched_by_uid,
+                                )
+                            else:
+                                _apply_whole_layer_quant_inplace(
+                                    layer_mod, l, layer_pfx, layer_units,
+                                    q_cache=q_cache, skip_pids=already_q_pids, matched_by_uid=matched_by_uid,
+                                )
                             apps_run_l = l_apps if need_iso else [l_apps[0]]
                             layer_iso_sq_accum = torch.zeros(B, dtype=torch.float64)
                             first_layer_y_q: torch.Tensor | None = None
@@ -2580,6 +2785,7 @@ def run_auto_sensitivity(
                     active = [st_s for st_s in looped_streams if int(st_s["start_app"]) < app2]
                     clean_st = [st_s for st_s in active if int(st_s["layer"]) != l2]
                     same_direct = [st_s for st_s in active if int(st_s["layer"]) == l2 and st_s["kind"] == "direct"]
+                    same_submap = [st_s for st_s in active if int(st_s["layer"]) == l2 and st_s["kind"] == "submap"]
                     same_map = [st_s for st_s in active if int(st_s["layer"]) == l2 and st_s["kind"] == "map"]
 
                     with _ple_ctx([l2]):
@@ -2611,6 +2817,26 @@ def run_auto_sensitivity(
                                 del nxt_h
                                 _restore_params(params_s, saved_s, dev)
                                 del saved_s
+
+                        # 2b) Any sublayer-map anchor stream whose own layer l2 repeats
+                        if same_submap:
+                            lpfx2 = arch.layer_prefix(l2)
+                            l2_units = by_layer.get(l2, [])
+                            for sb_name in ("mlp", "attn"):
+                                sb_streams = [st_s for st_s in same_submap if st_s.get("sublayer") == sb_name]
+                                if not sb_streams:
+                                    continue
+                                sb_units = [u for u in l2_units if _sublayer_of_role(u.role) == sb_name]
+                                sb_params = [p for u in sb_units for p in _match_unit_params(lm2, l2, lpfx2, u, st=st)]
+                                saved_sb = _save_params(sb_params, dev)
+                                _apply_whole_layer_quant_inplace(lm2, l2, lpfx2, sb_units)
+                                for st_s in sb_streams:
+                                    ov_h = _OverlayHist(hist_store, st_s["overrides"], _load_stream_slice)
+                                    nxt_h = _run_layer_batched(lm2, l2, ov_h, app2, record_routes=False)
+                                    st_s["overrides"][app2 + 1] = _store_stream(nxt_h)
+                                    del nxt_h
+                                _restore_params(sb_params, saved_sb, dev)
+                                del saved_sb
 
                         # 3) Whole-layer map anchor stream whose own layer l2 repeats (in-place, lm2 deleted right after!)
                         if same_map:
@@ -2658,6 +2884,9 @@ def run_auto_sensitivity(
                     d_kl = sum(kl_rows[r] for r in r_idxs) / float(len(r_idxs))
                     if kind == "map":
                         layer_map_kl_by_domain[d][int(key)] = max(d_kl, 1e-12)
+                    elif kind == "submap":
+                        l_sb, sb_name = key
+                        sublayer_map_kl_by_domain[d][str(sb_name)][int(l_sb)] = max(d_kl, 1e-12)
                     else:
                         direct_unit_kl_by_domain[d][str(key)] = max(d_kl, 0.0)
             final_eval_items.clear()
@@ -2717,8 +2946,9 @@ def run_auto_sensitivity(
             torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
         _free_mem(dev, force=True)
 
-    units_meta = [{"uid": u.uid, "layer": int(u.layer)} for u in units]
+    units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in units]
     out_path.mkdir(parents=True, exist_ok=True)
+    has_sub_maps = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
 
     if num_shards > 1:
         shard_doc = {
@@ -2739,6 +2969,13 @@ def run_auto_sensitivity(
             },
             "layer_map_kl_by_domain": {
                 d: {str(k): v for k, v in sorted(m.items())} for d, m in layer_map_kl_by_domain.items()
+            },
+            "sublayer_map_kl_by_domain": {
+                d: {
+                    sb: {str(k): v for k, v in sorted(m.items())}
+                    for sb, m in sub_m.items()
+                }
+                for d, sub_m in sublayer_map_kl_by_domain.items()
             },
             "direct_unit_kl_by_domain": direct_unit_kl_by_domain,
             "head_curve_by_domain": head_curve_by_domain,
@@ -2765,6 +3002,7 @@ def run_auto_sensitivity(
         head_curve_by_domain=head_curve_by_domain,
         route_counts=route_counts if route_counts else None,
         expert_errors=expert_errors if expert_errors else None,
+        sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub_maps else None,
     )
     sens_file = out_path / "sensitivity.json"
     atomic_write_json(sens_file, doc, indent=2, sort_keys=True, trailing_newline=True)

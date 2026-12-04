@@ -1020,11 +1020,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
+        sens_rows_arg = ["--rows", "64"] if (is_moe and int(info.get("n_experts") or 0) >= 64) else []
         sens_argv = [
             "--model", str(model_dir),
             "--text", str(effective_text_dir),
             "--out", str(sens_dir),
             "--device", stage_device,
+            *sens_rows_arg,
         ]
         if opts["model_settings"]:
             sens_argv += ["--model-settings", opts["model_settings"]]
@@ -1043,6 +1045,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 "--device", "cuda:0",
                 "--clean-cache", str(clean_cache_dir),
                 "--clean-only",
+                *sens_rows_arg,
             ]
             if opts["model_settings"]:
                 clean_argv += ["--model-settings", opts["model_settings"]]
@@ -1058,6 +1061,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                     "--device", "cuda:0",
                     "--shard", f"{idx_g}/{n_g}",
                     "--clean-cache", str(clean_cache_dir),
+                    *sens_rows_arg,
                 ]
                 if opts["model_settings"]:
                     s_argv += ["--model-settings", opts["model_settings"]]
