@@ -1,11 +1,20 @@
 {
   "format": "fitq-default-corpora/1",
-  "built_utc": "2026-12-03T13:49:10Z",
+  "version": 2,
+  "built_utc": "2026-12-04T11:39:24Z",
   "calib": {
     "file": "default_calib.jsonl.gz",
-    "sha256": "be309b93e744a7ec9a6535be5d78124d398024f5bbaf2459b9382ddc529891a8",
-    "bytes": 7819794,
-    "records": 7900,
+    "sha256": "4e2cc21daff05b7882801b1568e13d139fb0b9044326d5f2e4aca5b453f62aec",
+    "bytes": 6706382,
+    "records": 3193,
+    "records_by_category": {
+      "chat": 485,
+      "code": 650,
+      "math": 485,
+      "multilingual": 470,
+      "structured": 485,
+      "tools": 618
+    },
     "default_domain_weights": {
       "code": 0.2,
       "tools": 0.2,
@@ -17,9 +26,17 @@
   },
   "eval": {
     "file": "default_eval.jsonl.gz",
-    "sha256": "197b9baae4852561df3a51e201cc3c27ed4ddfce2a53c752dfefb7461e73ee6e",
-    "bytes": 470021,
-    "records": 479,
+    "sha256": "2eb6bc84a51472a844ea35bb2d20e87c067d3ed053740843ba3f8fe4457b292d",
+    "bytes": 685521,
+    "records": 540,
+    "records_by_category": {
+      "chat": 90,
+      "code": 90,
+      "math": 90,
+      "multilingual": 90,
+      "structured": 90,
+      "tools": 90
+    },
     "default_domain_weights": {
       "code": 0.16666666666666666,
       "tools": 0.16666666666666666,
@@ -32,7 +49,19 @@
   "disjointness": {
     "exact_overlap": 0,
     "shingle_150_overlap": 0,
-    "planted_leak_control_hits": 1
+    "planted_leak_control_hits": 1,
+    "benchmark_80_overlap_calib": 0,
+    "benchmark_80_overlap_eval": 0,
+    "benchmark_planted_control_hits": 1,
+    "benchmarks_checked": [
+      "openai/openai_humaneval:test",
+      "google-research-datasets/mbpp:full(test+val+prompt)",
+      "openai/gsm8k:main:test"
+    ]
+  },
+  "hygiene_audit": {
+    "calib_defects": 0,
+    "eval_defects": 0
   },
   "sources": [
     {
@@ -52,12 +81,12 @@
     },
     {
       "bucket": "tools",
-      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, func_calling_singleturn)",
+      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, glaive_func_calling; real tools only)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "tools",
-      "dataset": "glaiveai/glaive-function-calling-v2",
+      "dataset": "HuggingFaceTB/smoltalk (apigen-80k)",
       "license": "Apache-2.0"
     },
     {
@@ -67,100 +96,172 @@
     },
     {
       "bucket": "math",
-      "dataset": "open-thoughts/OpenThoughts-114k",
+      "dataset": "open-thoughts/OpenThoughts-114k (math, normalized reasoning_content)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "multilingual",
-      "dataset": "HuggingFaceFW/fineweb-2 (9 scripts: zh/ja/ko/es/fr/de/ru/ar/hi)",
-      "license": "ODC-BY"
+      "dataset": "HuggingFaceFW/fineweb-2 (10 balanced languages: zh/ja/ko/es/fr/de/ru/ar/hi/pt)",
+      "license": "ODC-BY-1.0"
     },
     {
       "bucket": "multilingual",
-      "dataset": "CohereForAI/aya_dataset",
+      "dataset": "CohereForAI/aya_dataset (filtered to major 10 languages, substantive Q&A only)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "chat",
-      "dataset": "HuggingFaceTB/smoltalk",
+      "dataset": "HuggingFaceTB/smoltalk (smol-magpie-ultra; clean non-tool chats)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "chat",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, <7k chars)",
-      "license": "ODC-BY"
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3)",
+      "license": "ODC-BY-1.0"
     },
     {
       "bucket": "structured",
-      "dataset": "NousResearch/hermes-function-calling-v1 (json_mode_singleturn, json_mode_agentic)",
+      "dataset": "NousResearch/hermes-function-calling-v1 (json_mode_singleturn, json_mode_agentic; verified valid JSON)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "structured",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, >=7.5k chars long docs)",
-      "license": "ODC-BY"
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, structured/technical long docs)",
+      "license": "ODC-BY-1.0"
     }
   ],
   "tokenizer_audit": {
     "qwen38_flash_next": {
-      "calib_total_tokens": 5804506,
+      "calib_total_tokens": 5076968,
       "calib_by_category": {
-        "chat": 870547,
-        "code": 1160221,
-        "math": 873080,
-        "multilingual": 870013,
-        "structured": 870212,
-        "tools": 1160433
+        "chat": 857086,
+        "code": 1004572,
+        "math": 902075,
+        "multilingual": 717521,
+        "structured": 707099,
+        "tools": 888615
       },
-      "eval_total_tokens": 322923,
+      "calib_unbroken_ge_2048_docs": {
+        "chat": 165,
+        "code": 210,
+        "math": 165,
+        "multilingual": 170,
+        "structured": 165,
+        "tools": 178
+      },
+      "calib_unbroken_ge_2048_total_docs": 1053,
+      "calib_unbroken_ge_2048_total_windows": 1171,
+      "calib_no_stitch_512_unbroken": 512,
+      "calib_no_stitch_512_stitched": 0,
+      "eval_total_tokens": 492781,
       "eval_by_category": {
-        "chat": 60877,
-        "code": 58828,
-        "math": 61604,
-        "multilingual": 58284,
-        "structured": 60576,
-        "tools": 22754
-      }
+        "chat": 107377,
+        "code": 69806,
+        "math": 93548,
+        "multilingual": 75481,
+        "structured": 68803,
+        "tools": 77766
+      },
+      "eval_skipped_no_asst_docs": 0
     },
-    "qwen35_35b": {
-      "calib_total_tokens": 5581226,
+    "qwen4_35b_a3b": {
+      "calib_total_tokens": 5086690,
       "calib_by_category": {
-        "chat": 846689,
-        "code": 1111291,
-        "math": 833908,
-        "multilingual": 845359,
-        "structured": 842130,
-        "tools": 1101849
+        "chat": 859501,
+        "code": 1008972,
+        "math": 896875,
+        "multilingual": 718196,
+        "structured": 710619,
+        "tools": 892527
       },
-      "eval_total_tokens": 310123,
+      "calib_unbroken_ge_2048_docs": {
+        "chat": 165,
+        "code": 210,
+        "math": 165,
+        "multilingual": 170,
+        "structured": 165,
+        "tools": 178
+      },
+      "calib_unbroken_ge_2048_total_docs": 1053,
+      "calib_unbroken_ge_2048_total_windows": 1167,
+      "calib_no_stitch_512_unbroken": 512,
+      "calib_no_stitch_512_stitched": 0,
+      "eval_total_tokens": 494958,
       "eval_by_category": {
-        "chat": 59101,
-        "code": 56434,
-        "math": 58590,
-        "multilingual": 56352,
-        "structured": 58600,
-        "tools": 21046
-      }
+        "chat": 107832,
+        "code": 70466,
+        "math": 93248,
+        "multilingual": 75691,
+        "structured": 69463,
+        "tools": 78258
+      },
+      "eval_skipped_no_asst_docs": 0
     },
-    "nanbeige43_33b": {
-      "calib_total_tokens": 6386914,
+    "qwen3_0p6b": {
+      "calib_total_tokens": 5124789,
       "calib_by_category": {
-        "chat": 872989,
-        "code": 1254986,
-        "math": 866456,
-        "multilingual": 1381896,
-        "structured": 848714,
-        "tools": 1161873
+        "chat": 844021,
+        "code": 939507,
+        "math": 874861,
+        "multilingual": 890856,
+        "structured": 700261,
+        "tools": 875283
       },
-      "eval_total_tokens": 356380,
+      "calib_unbroken_ge_2048_docs": {
+        "chat": 165,
+        "code": 210,
+        "math": 165,
+        "multilingual": 170,
+        "structured": 165,
+        "tools": 178
+      },
+      "calib_unbroken_ge_2048_total_docs": 1053,
+      "calib_unbroken_ge_2048_total_windows": 1189,
+      "calib_no_stitch_512_unbroken": 512,
+      "calib_no_stitch_512_stitched": 0,
+      "eval_total_tokens": 500737,
       "eval_by_category": {
-        "chat": 60817,
-        "code": 63754,
-        "math": 61040,
-        "multilingual": 89353,
-        "structured": 59224,
-        "tools": 22192
-      }
+        "chat": 105499,
+        "code": 65640,
+        "math": 90331,
+        "multilingual": 94908,
+        "structured": 68110,
+        "tools": 76249
+      },
+      "eval_skipped_no_asst_docs": 0
+    },
+    "inkling2_mini": {
+      "calib_total_tokens": 5761349,
+      "calib_by_category": {
+        "chat": 905467,
+        "code": 1265699,
+        "math": 926709,
+        "multilingual": 831647,
+        "structured": 766010,
+        "tools": 1065817
+      },
+      "calib_unbroken_ge_2048_docs": {
+        "chat": 170,
+        "code": 213,
+        "math": 170,
+        "multilingual": 163,
+        "structured": 167,
+        "tools": 204
+      },
+      "calib_unbroken_ge_2048_total_docs": 1087,
+      "calib_unbroken_ge_2048_total_windows": 1328,
+      "calib_no_stitch_512_unbroken": 512,
+      "calib_no_stitch_512_stitched": 0,
+      "eval_total_tokens": 557952,
+      "eval_by_category": {
+        "chat": 113224,
+        "code": 84697,
+        "math": 97424,
+        "multilingual": 87475,
+        "structured": 77180,
+        "tools": 97952
+      },
+      "eval_skipped_no_asst_docs": 0
     }
   }
 }
