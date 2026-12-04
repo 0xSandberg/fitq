@@ -520,3 +520,69 @@ def test_st4_sharded_capture_empty_and_nonempty_slices_finalize_accum(tmp_path):
     assert torch.allclose(hres["H"]["proj"], expected)
 
 
+def test_hout_shard_cleanup_after_verified_merge_and_preserved_on_failure(tmp_path):
+    """Merged hout_shard_* dirs are removed once merge succeeds and hout/manifest.json is on disk
+    (even when keep_work=True), and preserved when merge fails or manifest.json is missing."""
+    from fitq import quantize as q
+
+    def _make_stage(base: Path):
+        hout_out = base / "hout"
+        hout_out.mkdir(parents=True)
+        sh0 = base / "hout_shard_0"
+        sh1 = base / "hout_shard_1"
+        for sdir, r0, rows in ((sh0, 0, 8), (sh1, 8, 8)):
+            sdir.mkdir()
+            (sdir / "manifest.json").write_text(json.dumps({"row0": r0, "rows": rows}), encoding="utf-8")
+            (sdir / "payload.bin").write_bytes(b"shard")
+        stage = {
+            "name": "hout",
+            "module": "fitq.convert.hout",
+            "multi_gpu": {
+                "mode": "row_range_merge",
+                "gpus": ["0", "1"],
+                "waves": [[
+                    {"gpu": "0", "out": str(sh0), "row_range": "0:8", "argv": ["--out", str(sh0)]},
+                    {"gpu": "1", "out": str(sh1), "row_range": "8:16", "argv": ["--out", str(sh1)]},
+                ]],
+                "merge_argv": ["--merge", str(sh0), str(sh1), "--out", str(hout_out)],
+            },
+        }
+        return hout_out, sh0, sh1, stage
+
+    # 1. Merge succeeds and writes hout/manifest.json -> shards cleaned even when keep_work=True
+    hout_ok, sh0_ok, sh1_ok, st_ok = _make_stage(tmp_path / "ok_keep")
+
+    def _fake_merge_ok(mod, argv, extra_env=None):
+        (hout_ok / "manifest.json").write_text(json.dumps({"rows": 16}), encoding="utf-8")
+        return 0
+
+    with mock.patch.object(q, "_run_stage_subprocess", side_effect=_fake_merge_ok):
+        rc = q._run_parallel_shard_merge(st_ok, keep_work=True)
+    assert rc == 0
+    assert (hout_ok / "manifest.json").is_file()
+    assert not sh0_ok.exists()
+    assert not sh1_ok.exists()
+
+    # 2. Merge fails (non-zero rc) -> shards MUST be preserved even if a manifest exists
+    hout_fail, sh0_fail, sh1_fail, st_fail = _make_stage(tmp_path / "fail")
+
+    def _fake_merge_fail(mod, argv, extra_env=None):
+        (hout_fail / "manifest.json").write_text(json.dumps({"rows": 16}), encoding="utf-8")
+        return 1
+
+    with mock.patch.object(q, "_run_stage_subprocess", side_effect=_fake_merge_fail):
+        rc = q._run_parallel_shard_merge(st_fail, keep_work=False)
+    assert rc == 1
+    assert sh0_fail.is_dir()
+    assert sh1_fail.is_dir()
+
+    # 3. Merge returns 0 but hout/manifest.json was NOT written -> shards MUST be preserved
+    _hout_noman, sh0_noman, sh1_noman, st_noman = _make_stage(tmp_path / "no_manifest")
+    with mock.patch.object(q, "_run_stage_subprocess", return_value=0):
+        rc = q._run_parallel_shard_merge(st_noman, keep_work=False)
+    assert rc == 0
+    assert sh0_noman.is_dir()
+    assert sh1_noman.is_dir()
+
+
+

@@ -1666,6 +1666,20 @@ def _is_safe_work_dir_to_delete(
     return True
 
 
+def _has_valid_hout_manifest(out_dir: Path | None) -> bool:
+    """Return True iff ``out_dir/manifest.json`` exists on disk and parses as a JSON object."""
+    if out_dir is None:
+        return False
+    man_p = out_dir / "manifest.json"
+    if not man_p.is_file():
+        return False
+    try:
+        data = json.loads(man_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict)
+
+
 def _run_parallel_shard_merge(
     stage: dict,
     *,
@@ -1811,13 +1825,31 @@ def _run_parallel_shard_merge(
         merge_rc = _run_stage_subprocess(mod, follow_argv, extra_env=extra_env)
     else:
         merge_rc = _run_stage_subprocess(mod, merge_argv, extra_env=extra_env)
-    # A-P2: Remove completed hout_shard_* directories after successful merge when not keeping work
-    if merge_rc == 0 and is_hout and not keep_work:
+    # Remove redundant hout_shard_* directories immediately after a successful merge
+    # once hout/manifest.json is verified on disk (even with --keep-work, since hout/
+    # holds the complete merged output and pipeline_state.json marks hout as done).
+    if merge_rc == 0 and is_hout and _has_valid_hout_manifest(merge_out_dir):
+        assert merge_out_dir is not None
+        merged_res = merge_out_dir.resolve()
+        removed = 0
         for wave_shards in waves:
             for sh in wave_shards:
                 s_out = sh.get("out")
-                if s_out and Path(s_out).is_dir():
-                    shutil.rmtree(s_out, ignore_errors=True)
+                if not s_out:
+                    continue
+                s_path = Path(s_out)
+                if not s_path.is_dir():
+                    continue
+                s_res = s_path.resolve()
+                if s_res == merged_res or s_res in merged_res.parents:
+                    continue
+                shutil.rmtree(s_path, ignore_errors=True)
+                removed += 1
+        if removed:
+            print(
+                f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}",
+                flush=True,
+            )
     return merge_rc
 
 
