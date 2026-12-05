@@ -871,3 +871,34 @@ def test_eval_teacher_noise_floor_default_opt_out_and_stratification(tmp_path: P
         device="cpu", dtype="fp32", tokenizer=tok, teacher_noise=True, quiet=True,
     )
     assert "teacher_noise_floor" not in rep_fp32
+
+
+def test_eval_single_file_multi_category_balances_equally_by_default(tmp_path: Path):
+    """A single custom multi-category JSONL balances rows equally across categories by default
+    even when one category has 20x more characters, while explicit --domain-weights still overrides."""
+    from fitq.eval import _load_eval_tokens
+
+    tok = _ByteChatTok()
+    j_p = tmp_path / "skewed_multi.jsonl"
+    recs = (
+        [{"category": "multilingual", "text": f"Long multilingual doc {i}: " + ("abcdefghij " * 40)} for i in range(12)]
+        + [{"category": "code", "text": f"def f{i}(): return {i}"} for i in range(12)]
+        + [{"category": "tools", "text": f"call tool_{i}()"} for i in range(12)]
+    )
+    j_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    _, _, _, info_eq = _load_eval_tokens([str(j_p)], tmp_path, max_rows=12, seq_len=128, tokenizer=tok)
+    cats_eq = info_eq["row_categories"]
+    assert cats_eq.count("multilingual") == 4
+    assert cats_eq.count("code") == 4
+    assert cats_eq.count("tools") == 4
+
+    # Explicit domain_weights still overrides the equal default
+    _, _, _, info_w = _load_eval_tokens(
+        [str(j_p)], tmp_path, max_rows=12, seq_len=128,
+        domain_weights="multilingual=2,code=1,tools=1", tokenizer=tok,
+    )
+    cats_w = info_w["row_categories"]
+    assert cats_w.count("multilingual") == 6
+    assert cats_w.count("code") == 3
+    assert cats_w.count("tools") == 3

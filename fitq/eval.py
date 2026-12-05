@@ -453,6 +453,11 @@ def _load_eval_tokens(
     for cat, msgs, plain in docs:
         by_cat.setdefault(cat, []).append((msgs, plain))
 
+    # Balance rows equally across surviving categories when a single multi-category file (e.g. JSONL
+    # with embedded "category" tags) is evaluated without explicit --domain-weights, matching bundled
+    # default_eval and multi-file cat=path inputs instead of skewing by raw character length.
+    auto_equal_cats = weights is None and len(by_cat) >= 2
+
     cat_chars: dict[str, int] = {}
     for cat, items in by_cat.items():
         cat_chars[cat] = sum(
@@ -468,7 +473,7 @@ def _load_eval_tokens(
 
     for cat in sorted(by_cat):
         cat_docs = by_cat[cat]
-        if len(by_cat) == 1 or weights is not None:
+        if len(by_cat) == 1 or weights is not None or auto_equal_cats:
             cap_c = int(max_rows)
         else:
             share = float(cat_chars[cat]) / float(tot_chars)
@@ -572,7 +577,9 @@ def _load_eval_tokens(
         raise EvalError(f"Evaluation text sources produced 0 valid documents with >= 2 tokens")
 
     eff_alloc_weights = weights
-    if eff_alloc_weights is None and any_capped_unweighted:
+    if eff_alloc_weights is None and auto_equal_cats and len(avail) >= 2:
+        eff_alloc_weights = {c: 1.0 / float(len(avail)) for c in sorted(avail)}
+    elif eff_alloc_weights is None and any_capped_unweighted:
         c_sum = float(sum(cat_chars[c] for c in avail))
         eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
 
