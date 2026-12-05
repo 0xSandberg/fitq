@@ -62,6 +62,46 @@ class AutoSensitivityError(ValueError):
     """Hard refusal for invalid auto-sensitivity inputs, unmatched units, or non-finite measurements."""
 
 
+def auto_route_rows(
+    n_experts: int,
+    top_k: int,
+    *,
+    base_rows: int = DEFAULT_MAX_ROWS,
+    cap: int = 256,
+) -> int:
+    """Compute clean routing-pass row count for MoE expert coverage.
+
+    Targets >= 2,048 mean routed tokens/expert at 1,024 tokens/row
+    (``ceil(2.0 * n_experts / max(1, top_k))``), clamped to ``[base_rows, cap]``.
+    Dense models (``n_experts <= 1``) return ``base_rows``.
+    """
+    if int(n_experts) <= 1:
+        return int(base_rows)
+    need = int(math.ceil(2.0 * float(n_experts) / float(max(1, int(top_k)))))
+    return min(int(cap), max(int(base_rows), need))
+
+
+def _resolve_route_rows(
+    route_rows: int | str | None,
+    *,
+    base_rows: int,
+    n_experts: int,
+    top_k: int,
+) -> int:
+    """Resolve ``route_rows`` (``'auto'`` | ``None`` | positive int) into an effective row count."""
+    if route_rows is None or (isinstance(route_rows, str) and route_rows.strip().lower() == "auto"):
+        return max(int(base_rows), auto_route_rows(n_experts, top_k, base_rows=int(base_rows)))
+    if isinstance(route_rows, bool):
+        raise AutoSensitivityError(f"--route-rows must be 'auto' or a positive integer, got {route_rows!r}")
+    try:
+        val = int(route_rows)
+    except (TypeError, ValueError):
+        raise AutoSensitivityError(f"--route-rows must be 'auto' or a positive integer, got {route_rows!r}") from None
+    if val < 1:
+        raise AutoSensitivityError(f"--route-rows must be >= 1, got {val}")
+    return val
+
+
 def _median_pos(vals: list[float]) -> float:
     pos = sorted(v for v in vals if v > 0.0 and math.isfinite(v))
     if not pos:
@@ -122,12 +162,18 @@ def _stratified_row_indices(
     return selected
 
 
-def _load_calib_tokens_stratified(
+def _load_calib_tokens_stratified_plan(
     text_dir: Path,
     max_rows: int = DEFAULT_MAX_ROWS,
     max_tokens: int = DEFAULT_MAX_TOKENS,
-) -> tuple[torch.Tensor, list[str]]:
-    """Load calibration token IDs ``[B, S]`` and aligned ``row_domains`` balanced across all domains."""
+    *,
+    route_rows: int | None = None,
+) -> tuple[torch.Tensor, list[str], list[int], torch.Tensor | None, list[str], list[int]]:
+    """Load stratified KL token IDs ``[B, S]`` plus optional strictly disjoint extra routing rows up to ``route_rows``.
+
+    Uses the exact same ``_stratified_row_indices`` ordering so the first ``B`` rows are identical to
+    ``_load_calib_tokens_stratified`` and extra routing rows never overlap or double-count any KL row.
+    """
     p = Path(text_dir)
     man: dict | None = None
     if p.is_file():
@@ -161,7 +207,8 @@ def _load_calib_tokens_stratified(
         raise AutoSensitivityError(f"--text {tok_path}: expected non-empty 2D int token tensor")
     ids = ids.to(torch.int64)
 
-    n_pool = int(ids.shape[0])
+    n_total = int(ids.shape[0])
+    n_pool = n_total
     if isinstance(man, dict) and isinstance(man.get("base_rows"), int) and man["base_rows"] > 0:
         n_pool = min(n_pool, int(man["base_rows"]))
 
@@ -172,8 +219,60 @@ def _load_calib_tokens_stratified(
         if isinstance(raw_unb, list) and len(raw_unb) >= n_pool:
             row_unb = [bool(x) for x in raw_unb[:n_pool]]
     chosen = _stratified_row_indices(all_domains, max_rows=max_rows, is_unbroken=row_unb)
-    sel_ids = ids[chosen, : max(2, int(max_tokens))].contiguous()
+    seq = max(2, int(max_tokens))
+    sel_ids = ids[chosen, :seq].contiguous()
     sel_domains = [all_domains[i] for i in chosen]
+
+    extra_ids: torch.Tensor | None = None
+    extra_domains: list[str] = []
+    extra_indices: list[int] = []
+    target_route = int(route_rows) if route_rows is not None else len(chosen)
+    if target_route > len(chosen):
+        kl_set = set(chosen)
+        chosen_base_route = _stratified_row_indices(
+            all_domains, max_rows=min(target_route, n_pool), is_unbroken=row_unb,
+        )
+        if chosen_base_route[: len(chosen)] != chosen:
+            raise AutoSensitivityError("internal error: stratified route prefix mismatch against KL row selection")
+        extra_base = [i for i in chosen_base_route if i not in kl_set]
+        extra_indices.extend(extra_base)
+        extra_domains.extend(all_domains[i] for i in extra_base)
+
+        if len(chosen) + len(extra_indices) < target_route and n_total > n_pool:
+            rem = target_route - (len(chosen) + len(extra_indices))
+            full_domains = _extract_row_domains(man, n_total)
+            tail_domains = full_domains[n_pool:n_total]
+            tail_unb: list[bool] | None = None
+            if isinstance(man, dict):
+                raw_unb_full = man.get("row_is_unbroken")
+                if isinstance(raw_unb_full, list) and len(raw_unb_full) >= n_total:
+                    tail_unb = [bool(x) for x in raw_unb_full[n_pool:n_total]]
+            tail_rel = _stratified_row_indices(tail_domains, max_rows=rem, is_unbroken=tail_unb)
+            seen_all = kl_set | set(extra_indices)
+            for ri in tail_rel:
+                abs_i = n_pool + ri
+                if abs_i not in seen_all:
+                    seen_all.add(abs_i)
+                    extra_indices.append(abs_i)
+                    extra_domains.append(full_domains[abs_i])
+
+        if len(extra_indices) != len(set(extra_indices)) or not kl_set.isdisjoint(extra_indices):
+            raise AutoSensitivityError("internal error: extra routing row indices overlap KL rows or contain duplicates")
+        if extra_indices:
+            extra_ids = ids[extra_indices, :seq].contiguous()
+
+    return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices
+
+
+def _load_calib_tokens_stratified(
+    text_dir: Path,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+) -> tuple[torch.Tensor, list[str]]:
+    """Load calibration token IDs ``[B, S]`` and aligned ``row_domains`` balanced across all domains."""
+    sel_ids, sel_domains, _, _, _, _ = _load_calib_tokens_stratified_plan(
+        text_dir, max_rows=max_rows, max_tokens=max_tokens, route_rows=None,
+    )
     return sel_ids, sel_domains
 
 
@@ -790,6 +889,167 @@ def _curve_from_kl4(kl4: float, mse4_measured: float | None = None) -> dict[str,
     return _curve_from_probe(kl4, mse_probe=ref_mse)
 
 
+_PROC_MEMINFO_PATH = Path("/proc/meminfo")
+_CGROUP_V2_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
+_CGROUP_V2_CUR_PATH = Path("/sys/fs/cgroup/memory.current")
+_CGROUP_V1_LIM_PATH = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+_CGROUP_V1_USE_PATH = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+
+
+def _available_host_ram_bytes(
+    *,
+    meminfo_path: Path | None = None,
+    cgroup_v2_max: Path | None = None,
+    cgroup_v2_cur: Path | None = None,
+    cgroup_v1_lim: Path | None = None,
+    cgroup_v1_use: Path | None = None,
+) -> int:
+    """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom).
+
+    Falls back cleanly to 8 GiB when unavailable (e.g. non-Linux hosts).
+    """
+    fallback = 8 * (1 << 30)
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    v2_max_p = _CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max)
+    v2_cur_p = _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)
+    v1_lim_p = _CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim)
+    v1_use_p = _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)
+
+    candidates: list[int] = []
+
+    try:
+        if mi_p.is_file():
+            for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemAvailable:"):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        candidates.append(int(parts[1]) * 1024)
+                    break
+    except OSError:
+        pass
+
+    try:
+        if v2_max_p.is_file() and v2_cur_p.is_file():
+            raw_max = v2_max_p.read_text(encoding="utf-8").strip()
+            raw_cur = v2_cur_p.read_text(encoding="utf-8").strip()
+            if raw_max.isdigit() and raw_cur.isdigit():
+                lim = int(raw_max)
+                cur = int(raw_cur)
+                if 0 < lim < (1 << 60):
+                    candidates.append(max(0, lim - cur))
+    except OSError:
+        pass
+
+    try:
+        if v1_lim_p.is_file() and v1_use_p.is_file():
+            raw_lim = v1_lim_p.read_text(encoding="utf-8").strip()
+            raw_use = v1_use_p.read_text(encoding="utf-8").strip()
+            if raw_lim.isdigit() and raw_use.isdigit():
+                lim = int(raw_lim)
+                use = int(raw_use)
+                if 0 < lim < (1 << 60):
+                    candidates.append(max(0, lim - use))
+    except OSError:
+        pass
+
+    if not candidates:
+        return fallback
+    return min(candidates)
+
+
+def _looped_vram_reserve_gib(dev: torch.device) -> float:
+    """Return conservative VRAM reserve (GiB) for looped-model prefetch caching so FP32 attention softmax cannot OOM."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 18.0
+    try:
+        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        total_gib = float(total_vram) / float(1 << 30)
+    except Exception:
+        return 24.0
+    if total_gib >= 48.0:
+        return 24.0
+    return min(18.0, total_gib * 0.40)
+
+
+def _check_cold_expert_coverage(
+    route_counts: dict[str, dict[str, list[int]]] | None,
+    *,
+    n_layers: int | None = None,
+    n_experts: int | None = None,
+    low_hit_threshold: int = 16,
+    zero_frac_warn: float = 0.05,
+    low_frac_warn: float = 0.15,
+) -> dict[str, Any] | None:
+    """Check finalized MoE ``route_counts`` for dead (0-hit) or cold (<16-hit) experts across all domains.
+
+    Emits a clear ``[fitq auto_sensitivity] WARNING:`` message to stderr when >5% of expert slots have 0 hits
+    or >15% have <16 hits.
+    """
+    if not route_counts:
+        return None
+    moe_layers = sorted({str(lk) for dom_map in route_counts.values() if isinstance(dom_map, dict) for lk in dom_map})
+    if not moe_layers:
+        return None
+    eff_e = (
+        int(n_experts)
+        if (n_experts is not None and int(n_experts) > 0)
+        else max(
+            (
+                len(cnts)
+                for dom_map in route_counts.values()
+                if isinstance(dom_map, dict)
+                for cnts in dom_map.values()
+                if isinstance(cnts, list)
+            ),
+            default=0,
+        )
+    )
+    if eff_e <= 0:
+        return None
+
+    total_slots = len(moe_layers) * eff_e
+    zero_hit_count = 0
+    low_hit_count = 0
+    for lk in moe_layers:
+        totals_e = [0] * eff_e
+        for dom_map in route_counts.values():
+            if not isinstance(dom_map, dict):
+                continue
+            cnts = dom_map.get(lk)
+            if isinstance(cnts, list):
+                for e_i in range(min(eff_e, len(cnts))):
+                    totals_e[e_i] += int(cnts[e_i])
+        for c in totals_e:
+            if c == 0:
+                zero_hit_count += 1
+            if c < low_hit_threshold:
+                low_hit_count += 1
+
+    zero_frac = zero_hit_count / float(total_slots)
+    low_frac = low_hit_count / float(total_slots)
+    warned = (zero_frac > zero_frac_warn) or (low_frac > low_frac_warn)
+    if warned:
+        print(
+            f"[fitq auto_sensitivity] WARNING: cold-expert routing coverage detected across {len(moe_layers)} MoE layer(s) "
+            f"({total_slots} expert slots): {zero_hit_count}/{total_slots} ({zero_frac * 100:.1f}%) had 0 hits and "
+            f"{low_hit_count}/{total_slots} ({low_frac * 100:.1f}%) had < {low_hit_threshold} hits across all domains. "
+            f"Supply more calibration rows (--calib-rows / --route-rows) or mix with the bundled default corpus "
+            f"for reliable per-expert bit allocation.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return {
+        "total_slots": total_slots,
+        "moe_layers": len(moe_layers),
+        "n_experts": eff_e,
+        "zero_hit_count": zero_hit_count,
+        "low_hit_count": low_hit_count,
+        "zero_frac": zero_frac,
+        "low_frac": low_frac,
+        "warned": warned,
+    }
+
+
 def _vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     """Available CUDA VRAM above headroom reserve (0 on CPU or unavailable CUDA)."""
     if dev.type != "cuda" or not torch.cuda.is_available():
@@ -1380,6 +1640,8 @@ def _clean_cache_sig(
     dtype: torch.dtype,
     is_moe: bool,
     n_experts: int,
+    *,
+    route_rows: int | None = None,
 ) -> dict[str, Any]:
     cfg_p = model_path / "config.json"
     cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else ""
@@ -1390,6 +1652,7 @@ def _clean_cache_sig(
         "config_sha256": cfg_sha,
         "ids_sha256": ids_sha,
         "rows": int(ids_c.shape[0]),
+        "route_rows": int(ids_c.shape[0] if route_rows is None else route_rows),
         "seq_len": int(ids_c.shape[1]),
         "domains": list(domains),
         "n_layers": int(n_layers),
@@ -1616,6 +1879,7 @@ def _assemble_sensitivity_doc(
     route_counts: dict[str, dict[str, list[int]]] | None,
     expert_errors: dict[str, list[float]] | None,
     sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
+    route_rows: int | None = None,
 ) -> dict:
     """Build the final ``fitq-sensitivity/1`` document from sublayer-isolated anchor map KL + RMS iso^2 + direct L0/L1 KL.
 
@@ -1739,6 +2003,7 @@ def _assemble_sensitivity_doc(
         doc["domain_units"] = domain_curves
     if route_counts:
         doc["route_counts"] = route_counts
+        doc["route_rows"] = int(route_rows if route_rows is not None else rows)
     if expert_errors:
         doc["expert_errors"] = dict(sorted(expert_errors.items()))
     return doc
@@ -1776,6 +2041,10 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         for k in ("model", "rows", "seq_len", "seed", "n_layers", "domains"):
             if s.get(k) != ref.get(k):
                 raise AutoSensitivityError(f"--merge: shard mismatch on {k!r}: {s.get(k)!r} != {ref.get(k)!r}")
+        if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
+            raise AutoSensitivityError(
+                f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}"
+            )
 
     domains = list(ref["domains"])
     unit_iso_sq_by_domain: dict[str, dict[str, list[float]]] = {d: {} for d in domains}
@@ -1806,6 +2075,9 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         if s.get("expert_errors"):
             expert_errors.update(s["expert_errors"])
 
+    if route_counts:
+        _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
+
     has_sub = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
     doc = _assemble_sensitivity_doc(
         model_path=ref["model"],
@@ -1824,6 +2096,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         route_counts=route_counts,
         expert_errors=expert_errors if expert_errors else None,
         sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub else None,
+        route_rows=ref.get("route_rows"),
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1842,6 +2115,7 @@ def run_auto_sensitivity(
     model_settings: str | None = None,
     max_rows: int = DEFAULT_MAX_ROWS,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    route_rows: int | str | None = "auto",
     seed: int = 0,
     shard: str | None = None,
     clean_cache_dir: Path | str | None = None,
@@ -1865,11 +2139,24 @@ def run_auto_sensitivity(
     n_layers: int = info["n_layers"]
     is_moe: bool = bool(info["is_moe"])
     n_experts: int = int(info.get("n_experts") or 0)
+    top_k: int = int(info.get("topk") or 0)
     loop_passes: dict[int, int] = dict(info.get("loop_passes") or {})
     st = info.get("settings")
 
-    ids, row_domains = _load_calib_tokens_stratified(text_path, max_rows=max_rows, max_tokens=max_tokens)
+    resolved_route_rows = _resolve_route_rows(
+        route_rows,
+        base_rows=int(max_rows),
+        n_experts=(n_experts if is_moe else 0),
+        top_k=top_k,
+    )
+    ids, row_domains, _kl_idxs, extra_route_ids, extra_route_domains, _extra_idxs = _load_calib_tokens_stratified_plan(
+        text_path,
+        max_rows=max_rows,
+        max_tokens=max_tokens,
+        route_rows=(resolved_route_rows if (is_moe and n_experts > 0) else None),
+    )
     B, S = int(ids.shape[0]), int(ids.shape[1])
+    eff_route_rows = B + (int(extra_route_ids.shape[0]) if extra_route_ids is not None else 0)
     dom_rows = _group_rows_by_domain(row_domains)
     domains = sorted(dom_rows.keys())
 
@@ -1904,12 +2191,17 @@ def run_auto_sensitivity(
             apps_of.setdefault(l, []).append(app_idx)
         loop_priority = {l for l, apps in apps_of.items() if len(apps) > 1}
         raw_cache_cap = (
-            min(12 * (1 << 30), max(2 * (1 << 30), (16 * (1 << 30)) // max(1, num_shards)))
+            min(4 * (1 << 30), max(1 * (1 << 30), (8 * (1 << 30)) // max(1, num_shards)))
             if is_looped
             else 0
         )
+        prefetch_vram_reserve = _looped_vram_reserve_gib(dev) if is_looped else 18.0
         prefetcher = _LayerPrefetcher(
-            arch, dev=dev, raw_cache_cap_bytes=raw_cache_cap, priority_layers=loop_priority,
+            arch,
+            dev=dev,
+            raw_cache_cap_bytes=raw_cache_cap,
+            priority_layers=loop_priority,
+            vram_reserve_gib=prefetch_vram_reserve,
         )
 
         if dev.type == "cuda":
@@ -1921,7 +2213,10 @@ def run_auto_sensitivity(
 
         if clean_only and cache_path is None:
             raise AutoSensitivityError("--clean-only requires --clean-cache DIR")
-        clean_sig = _clean_cache_sig(model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts)
+        clean_sig = _clean_cache_sig(
+            model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts,
+            route_rows=eff_route_rows,
+        )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
         if cache_path is not None:
@@ -1934,11 +2229,15 @@ def run_auto_sensitivity(
 
         need_clean_routes = is_moe and n_experts > 0 and (shard_idx == 0 or write_clean_cache)
         route_counts: dict[str, dict[str, list[int]]] = {d: {} for d in domains} if need_clean_routes else {}
+        if not need_clean_routes or clean_reader is not None:
+            extra_route_ids = None
+            extra_route_domains = []
         expert_errors: dict[str, list[float]] = {}
 
-        def _ple_ctx(layers_seq):
+        def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):
             if hasattr(arch, "ple_cache"):
-                return arch.ple_cache(layers_seq, ids)
+                use_ids = tok_ids_list if tok_ids_list else (ids,)
+                return arch.ple_cache(layers_seq, *use_ids)
             return nullcontext()
 
         def _get_h_slice(hist_map, idx: int, r0: int, r1: int) -> torch.Tensor:
@@ -1973,7 +2272,13 @@ def run_auto_sensitivity(
             record_routes: bool = False,
             attn_memo: _AttnMemo | None = None,
             attn_mode: str = "off",
+            *,
+            tok_ids: torch.Tensor | None = None,
+            tok_domains: list[str] | None = None,
         ) -> torch.Tensor:
+            cur_ids = ids if tok_ids is None else tok_ids
+            cur_doms = row_domains if tok_domains is None else tok_domains
+            cur_B = int(cur_ids.shape[0])
             out_chunks: list[torch.Tensor] = []
             hook_handles: list = []
             ex_captured: list[torch.Tensor] = []
@@ -1997,11 +2302,11 @@ def run_auto_sensitivity(
                     hook_handles.append(rtr_mod.register_forward_hook(_post_rtr))
             n_chunks = 0
             try:
-                for c_idx, r0 in enumerate(range(0, B, row_bs)):
+                for c_idx, r0 in enumerate(range(0, cur_B, row_bs)):
                     n_chunks += 1
-                    r1 = min(B, r0 + row_bs)
+                    r1 = min(cur_B, r0 + row_bs)
                     xb = _pack_input_chunk(hist_map, app_idx, r0, r1)
-                    idsb = ids[r0:r1]
+                    idsb = cur_ids[r0:r1]
                     ex_captured.clear()
                     rtr_captured.clear()
                     if attn_memo is not None and attn_mode == "record" and attn_memo.can_record(app_idx):
@@ -2016,15 +2321,15 @@ def run_auto_sensitivity(
                         yb = _run_app(arch, layer_mod, l, xb, idsb, app_idx, is_looped)
                     yb_h = arch.history_out(yb) if has_history else yb
                     out_chunks.append(yb_h.detach().cpu())
-                    if record_routes and route_counts:
+                    if record_routes and need_clean_routes:
                         top_idx = ex_captured[-1] if ex_captured else (rtr_captured[-1] if rtr_captured else None)
                         if top_idx is not None:
                             b_cur = r1 - r0
                             top_idx_b = top_idx.reshape(b_cur, -1)
                             l_key = str(l)
                             for j in range(b_cur):
-                                dom = row_domains[r0 + j]
-                                cnts = route_counts[dom].setdefault(l_key, [0] * n_experts)
+                                dom = cur_doms[r0 + j]
+                                cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
                                 bc = torch.bincount(top_idx_b[j].long(), minlength=n_experts)[:n_experts].tolist()
                                 for e_i, v_i in enumerate(bc):
                                     cnts[e_i] += int(v_i)
@@ -2035,6 +2340,75 @@ def run_auto_sensitivity(
                 for hh in hook_handles:
                     hh.remove()
             return torch.cat(out_chunks, dim=0)
+
+        def _run_extra_routing_pass(
+            ex_ids: torch.Tensor,
+            ex_domains: list[str],
+        ) -> None:
+            """Zero-spill O(1)-memory streaming clean pass over extra rows solely to accumulate MoE ``route_counts``."""
+            ex_B = int(ex_ids.shape[0])
+            if ex_B <= 0 or not need_clean_routes:
+                return
+            ex_last_use: dict[int, int] = {}
+            if has_history:
+                for a_i in range(len(sched)):
+                    refs = arch.history_refs(a_i)
+                    for js in refs.values():
+                        for j in js:
+                            ex_last_use[int(j)] = max(ex_last_use.get(int(j), -1), a_i)
+
+            for c0 in range(0, ex_B, row_bs):
+                c1 = min(ex_B, c0 + row_bs)
+                sub_ids = ex_ids[c0:c1]
+                sub_doms = ex_domains[c0:c1]
+                eb = arch.embed(sub_ids)
+                eh = arch.history_out(eb) if has_history else eb
+                h0_cpu = eh.detach().cpu()
+                del eb, eh
+
+                if has_history:
+                    chunk_hist: dict[int, torch.Tensor] = {0: h0_cpu}
+                    del h0_cpu
+                    try:
+                        for app_idx, (l, _p) in enumerate(sched):
+                            nxt_l = sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None
+                            with _ple_ctx([l], sub_ids):
+                                layer_mod = prefetcher.build(l, nxt_l)
+                                y_c = _run_layer_batched(
+                                    layer_mod, l, chunk_hist, app_idx,
+                                    record_routes=True,
+                                    tok_ids=sub_ids,
+                                    tok_domains=sub_doms,
+                                )
+                                del layer_mod
+                            if ex_last_use.get(app_idx + 1, -1) > app_idx:
+                                chunk_hist[app_idx + 1] = y_c
+                            del y_c
+                            for jk in [k for k in list(chunk_hist) if ex_last_use.get(k, -1) <= app_idx]:
+                                chunk_hist.pop(jk, None)
+                            _free_mem(dev)
+                    finally:
+                        chunk_hist.clear()
+                else:
+                    h_c: torch.Tensor | None = h0_cpu
+                    del h0_cpu
+                    try:
+                        for app_idx, (l, _p) in enumerate(sched):
+                            nxt_l = sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None
+                            with _ple_ctx([l], sub_ids):
+                                layer_mod = prefetcher.build(l, nxt_l)
+                                y_c = _run_layer_batched(
+                                    layer_mod, l, {app_idx: h_c}, app_idx,
+                                    record_routes=True,
+                                    tok_ids=sub_ids,
+                                    tok_domains=sub_doms,
+                                )
+                                del layer_mod
+                            h_c = y_c
+                            del y_c
+                            _free_mem(dev)
+                    finally:
+                        h_c = None
 
         def _final_norm_from_hist(hist_map: Any) -> torch.Tensor:
             chunks: list[torch.Tensor] = []
@@ -2067,10 +2441,20 @@ def run_auto_sensitivity(
         sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] = {d: {"attn": {}, "mlp": {}} for d in domains}
         direct_unit_kl_by_domain: dict[str, dict[str, float]] = {d: {} for d in domains}
 
-        # P0-3 + Live Bug #1 + A1-P2-2 + Win #5 + T1.6: Bounded host-RAM stores
+        # P0-3 + Live Bug #1 + A1-P2-2 + Win #5 + T1.6: Dynamic host-RAM-bounded stores
         spill_dir = out_path / f".sens_spill_s{shard_idx}"
         hist_dir = out_path / f".sens_hist_s{shard_idx}"
-        stream_ram_cap_bytes = max(1 * (1 << 30), (8 * (1 << 30)) // max(1, num_shards))
+        avail_ram = _available_host_ram_bytes()
+        raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
+        if raw_env_cap is not None and raw_env_cap.strip() != "":
+            try:
+                stream_ram_cap_bytes = max(0, int(raw_env_cap.strip()))
+            except ValueError as e:
+                raise AutoSensitivityError(
+                    f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes"
+                ) from e
+        else:
+            stream_ram_cap_bytes = min(16 * (1 << 30), max(1 * (1 << 30), int(avail_ram * 0.30) // max(1, num_shards)))
         hist_ram_cap_bytes = max(2 * (1 << 30), (8 * (1 << 30)) // max(1, num_shards))
         q_cache_cap_bytes = max(2 * (1 << 30), (16 * (1 << 30)) // max(1, num_shards))
         stream_ram_bytes = 0
@@ -2206,6 +2590,8 @@ def run_auto_sensitivity(
             # P0-3 + Live Bug #1 + T1.6: Single fused sweep for non-looped models with prefetch, zero-duplicate
             # stand-in quantization, attention-skip for MLP/expert probes, and optional shared clean-pass cache!
             fused_streams: list[list[Any]] = []  # [kind, key, slot]
+            h_extra_cpu: torch.Tensor | None = None
+            defer_extra_routes = False
             if clean_reader is not None:
                 first_stream_layer = min(
                     [l for l in my_anchor_layers] + [u.layer for u in units if u.uid in my_direct_uids],
@@ -2218,11 +2604,32 @@ def run_auto_sensitivity(
                 h_cur_cpu = h_embed_cpu
                 if write_clean_cache and cache_path is not None and h_cur_cpu is not None:
                     clean_entries_written["0"] = _write_clean_bin(cache_path, "h000.bin", h_cur_cpu)
+                if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
+                    row_b_est = (
+                        int(h_cur_cpu[0].numel()) * int(h_cur_cpu.element_size())
+                        if (h_cur_cpu is not None and h_cur_cpu.shape[0] > 0)
+                        else 0
+                    )
+                    est_extra_b = int(extra_route_ids.shape[0]) * row_b_est
+                    fuse_extra_cap = max(512 << 20, min(2 << 30, stream_ram_cap_bytes // 2))
+                    if est_extra_b <= fuse_extra_cap:
+                        ex_chunks: list[torch.Tensor] = []
+                        ex_B_n = int(extra_route_ids.shape[0])
+                        for r0 in range(0, ex_B_n, row_bs):
+                            r1 = min(ex_B_n, r0 + row_bs)
+                            eb = arch.embed(extra_route_ids[r0:r1])
+                            ex_chunks.append(eb.detach().cpu())
+                            del eb
+                        h_extra_cpu = torch.cat(ex_chunks, dim=0)
+                        del ex_chunks
+                    else:
+                        defer_extra_routes = True
             del h_embed_cpu
 
             for pos_l, l in enumerate(layers_to_run):
                 nxt_l = layers_to_run[pos_l + 1] if pos_l + 1 < len(layers_to_run) else None
-                with _ple_ctx([l]):
+                ple_ids = (ids, extra_route_ids) if (h_extra_cpu is not None and extra_route_ids is not None) else (ids,)
+                with _ple_ctx([l], *ple_ids):
                     layer_mod = prefetcher.build(l, nxt_l)
                     layer_units = by_layer.get(l, [])
                     need_iso = (not clean_only) and (l in my_layers_set)
@@ -2261,6 +2668,18 @@ def run_auto_sensitivity(
                             clean_entries_written[str(l + 1)] = _write_clean_bin(
                                 cache_path, f"h{l + 1:03d}.bin", h_out_cpu
                             )
+                        if h_extra_cpu is not None and extra_route_ids is not None:
+                            h_extra_next = _run_layer_batched(
+                                layer_mod, l, {l: h_extra_cpu}, l,
+                                record_routes=True,
+                                attn_memo=None,
+                                attn_mode="off",
+                                tok_ids=extra_route_ids,
+                                tok_domains=extra_route_domains,
+                            )
+                            del h_extra_cpu
+                            h_extra_cpu = h_extra_next
+                            del h_extra_next
 
                     # Advance all earlier perturbed streams through clean layer_mod BEFORE perturbing it!
                     for st_item in fused_streams:
@@ -2430,6 +2849,8 @@ def run_auto_sensitivity(
                     del layer_mod
                 _free_mem(dev)
 
+            if h_extra_cpu is not None:
+                del h_extra_cpu
             if clean_reader is not None:
                 if is_moe and n_experts > 0 and shard_idx == 0:
                     route_counts = clean_reader.route_counts or {}
@@ -2441,6 +2862,8 @@ def run_auto_sensitivity(
                         )
                 h_final_norm_cpu = clean_reader.get_final_norm()
             else:
+                if defer_extra_routes and extra_route_ids is not None:
+                    _run_extra_routing_pass(extra_route_ids, extra_route_domains)
                 if need_clean_routes:
                     total_routed = sum(sum(cnts) for dom_map in route_counts.values() for cnts in dom_map.values())
                     if total_routed <= 0:
@@ -2465,6 +2888,8 @@ def run_auto_sensitivity(
                         trailing_newline=True,
                     )
                     if clean_only:
+                        if route_counts:
+                            _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
                         prefetcher.clear_cache()
                         _free_mem(dev, force=True)
                         return {"path": str(cache_path / "clean_meta.json"), "clean_only": True}
@@ -2513,6 +2938,9 @@ def run_auto_sensitivity(
                     del layer_mod
                     _free_mem(dev)
 
+                if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
+                    _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+
                 if need_clean_routes:
                     total_routed = sum(sum(cnts) for dom_map in route_counts.values() for cnts in dom_map.values())
                     if total_routed <= 0:
@@ -2537,6 +2965,8 @@ def run_auto_sensitivity(
                         trailing_newline=True,
                     )
                     if clean_only:
+                        if route_counts:
+                            _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
                         prefetcher.clear_cache()
                         _free_mem(dev, force=True)
                         return {"path": str(cache_path / "clean_meta.json"), "clean_only": True}
@@ -2946,6 +3376,9 @@ def run_auto_sensitivity(
             torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
         _free_mem(dev, force=True)
 
+    if shard_idx == 0 and route_counts:
+        _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
+
     units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in units]
     out_path.mkdir(parents=True, exist_ok=True)
     has_sub_maps = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
@@ -2957,6 +3390,7 @@ def run_auto_sensitivity(
             "shard": int(shard_idx),
             "num_shards": int(num_shards),
             "rows": int(B),
+            "route_rows": int(eff_route_rows),
             "seq_len": int(S),
             "seed": int(seed),
             "n_layers": int(n_layers),
@@ -3003,6 +3437,7 @@ def run_auto_sensitivity(
         route_counts=route_counts if route_counts else None,
         expert_errors=expert_errors if expert_errors else None,
         sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub_maps else None,
+        route_rows=eff_route_rows,
     )
     sens_file = out_path / "sensitivity.json"
     atomic_write_json(sens_file, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -3022,6 +3457,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help=f"Stratified calibration rows to sweep (default: {DEFAULT_MAX_ROWS})")
     p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"Tokens per row to sweep (default: {DEFAULT_MAX_TOKENS})")
+    p.add_argument(
+        "--route-rows",
+        default="auto",
+        metavar="auto|N",
+        help="Clean MoE routing rows: 'auto' (scales with n_experts/top_k up to 256 while KL stays at --max-rows) or positive integer (default: auto)",
+    )
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Optional shared directory to cache/reuse clean-pass activations across shards")
@@ -3048,6 +3489,7 @@ def main(argv: list[str] | None = None) -> int:
             model_settings=a.model_settings,
             max_rows=a.max_rows,
             max_tokens=a.max_tokens,
+            route_rows=a.route_rows,
             seed=a.seed,
             shard=a.shard,
             clean_cache_dir=a.clean_cache,

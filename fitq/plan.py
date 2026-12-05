@@ -72,7 +72,9 @@ def add_targeting_arguments(
                       help="Target average bits per weight (2.0..8.0; mixed-width FITQ auto-allocation)")
 
     g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default="standard",
-                       help="Calibration quality tier: fast (one-sided), standard (default two-sided), max (standard + sensitivity)")
+                       help="Calibration quality tier: fast (one-sided), standard (default two-sided), "
+                            "max (standard + fast 32-row KL sensitivity & auto-scaled clean MoE routing pass; "
+                            "recommended for MoE and hybrid models)")
     g_opt.add_argument("--prefer-speed", action="store_true",
                        help="MoE only: cap always-read non-expert layers at t6 with mild active-read weight (refused on dense)")
 

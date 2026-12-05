@@ -5,7 +5,7 @@
 Runs the unified FITQ pipeline end-to-end with clean hardware-neutral targeting and
 optional multi-GPU orchestration (``--gpus 0,1,...`` / ``--gpus auto``):
   1. ``ingest``      — tokenize & pack plain ``.jsonl`` / ``.txt`` / dir / ``cat=file.jsonl`` / HF dataset (skipped if ``--text`` is already packed)
-  2. ``sensitivity`` — stratified multi-domain KL + MoE routing sweep (``--quality max`` without precomputed ``--sensitivity``; sharded across ``--gpus``)
+  2. ``sensitivity`` — fast 32-row stratified multi-domain KL + auto-scaled clean MoE routing pass (``--quality max`` without precomputed ``--sensitivity``; recommended for MoE and hybrid models; sharded across ``--gpus``)
   3. ``plan_map``    — unified DP + per-expert MoE width-map synthesis (when ``sensitivity`` runs)
   4. ``hout``        — compute output-side Fisher statistics in a clean subprocess with ``CUBLAS_WORKSPACE_CONFIG=:4096:8`` (``--experts off``; sharded via ``--row-range`` across ``--gpus``)
   5. ``convert``     — quantize the checkpoint into a FITQ model folder (``model.fitq`` + tokenizer/configs; MoE lead+workers across ``--gpus``)
@@ -1020,13 +1020,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
-        sens_rows_arg = ["--rows", "64"] if (is_moe and int(info.get("n_experts") or 0) >= 64) else []
+        sens_route_arg = ["--route-rows", "auto"]
         sens_argv = [
             "--model", str(model_dir),
             "--text", str(effective_text_dir),
             "--out", str(sens_dir),
             "--device", stage_device,
-            *sens_rows_arg,
+            *sens_route_arg,
         ]
         if opts["model_settings"]:
             sens_argv += ["--model-settings", opts["model_settings"]]
@@ -1045,7 +1045,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 "--device", "cuda:0",
                 "--clean-cache", str(clean_cache_dir),
                 "--clean-only",
-                *sens_rows_arg,
+                *sens_route_arg,
             ]
             if opts["model_settings"]:
                 clean_argv += ["--model-settings", opts["model_settings"]]
@@ -1061,7 +1061,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                     "--device", "cuda:0",
                     "--shard", f"{idx_g}/{n_g}",
                     "--clean-cache", str(clean_cache_dir),
-                    *sens_rows_arg,
+                    *sens_route_arg,
                 ]
                 if opts["model_settings"]:
                     s_argv += ["--model-settings", opts["model_settings"]]

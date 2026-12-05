@@ -144,11 +144,12 @@ fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q
 # 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
 fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 
-# 3. Quantize directly to that VRAM + context target
+# 3. Quantize directly to that VRAM + context target (--quality max recommended for MoE/hybrid models)
 fitq quantize \
   --model Qwen/Qwen3-30B-A3B \
   --text ./calib.jsonl \
   --vram 24G --cards 1 --context 64k --kv-dtype q8 \
+  --quality max \
   --out ./Qwen3-30B-A3B-FITQ-24G-64K
 ```
 
@@ -158,12 +159,13 @@ fitq quantize \
 
 ---
 
-### Scenario 4 — Maximum Quality on a Mixture-of-Experts (MoE) Model
-**When to use:** You are converting an MoE model (especially at `2.8–4.5 bpw`) and want every bit placed where it reduces output distortion most.
+### Scenario 4 — Maximum Quality on a Mixture-of-Experts (MoE) or Hybrid Model
+**When to use:** **`--quality max` is recommended for all MoE and hybrid (linear-attention/SSM + full-attention) models**, especially at `2.8–4.5 bpw`, so every bit lands where it reduces output distortion most.
 
-`--quality max` automatically inserts a **sensitivity scan** before conversion:
-- It measures real per-layer KL damage across your calibration domains and records per-expert routing usage.
-- On MoE models, the allocator assigns **per-expert bit widths** (heavily-used or sensitive experts get `t4`/`t5`/`t6`; rarely-triggered or insensitive experts drop to `t3`/`t3p5`).
+`--quality max` automatically inserts a split **sensitivity scan** before conversion:
+- It runs a **fast `32`-row FP32 KL probe** across your calibration domains to measure real per-layer and per-sublayer sensitivity (separating attention/linear-attention from MLP/MoE blocks so hybrid layers never distort each other's bit budgets).
+- On MoE models, it pairs that `32`-row KL sweep with an **automatic zero-spill clean routing pass (`--route-rows auto`)** that auto-scales clean routing rows from the model's `(num_experts, top_k)` (for example, `32` rows at `128`-expert `top-8`, `64` rows at `256`-expert `top-8`, `103` rows at `512`-expert `top-10`) to capture reliable per-expert routing usage without slowing down KL probes.
+- Using those measured KL curves and routing counts, the allocator assigns **per-expert bit widths** (heavily-used or sensitive experts get `t4`/`t5`/`t6`; rarely-triggered or insensitive experts drop to `t3`/`t3p5`).
 - `fitq quantize` also enables an **automatic coverage pool** (`--coverage auto`): because rare MoE experts barely see any tokens in a short calibration batch, FITQ automatically streams extra calibration rows through each layer until every expert has seen enough tokens for stable statistics.
 
 ```bash
@@ -285,7 +287,7 @@ When you run `fitq quantize`, it executes up to 6 resumable stages inside `<out>
 
 1. **`ingest`** — Tokenizes your `--text` sources using the model's own tokenizer (and chat template for `messages` JSONL), packs fixed-length rows (`--calib-rows` × `--seq-len`), and saves `calib/tokens.pt` + `manifest.json`.
 2. **`plan`** — Reads headers and builds the mixed-width map (`widthmap.json`).
-3. **`sensitivity`** *(only with `--quality max`)* — Runs a fast layer-by-layer KL sensitivity probe over your calibration text to measure per-layer (and per-expert) damage, then re-solves the mixed-width map using real measured sensitivity.
+3. **`sensitivity`** *(only with `--quality max`; recommended for MoE and hybrid models)* — Runs a fast `32`-row layer-by-layer KL sensitivity probe over your calibration text paired with an automatic clean MoE routing pass (`--route-rows auto`) to measure per-layer, per-sublayer, and per-expert damage, then re-solves the mixed-width map using real measured sensitivity.
 4. **`hout`** *(skipped with `--quality fast`)* — Runs chunked backward passes on the unquantized model to compute output-sensitivity matrices (`H_out` — measuring how strongly each layer's outputs affect final next-token probabilities). Automatically scales across `--gpus` if multiple cards are provided.
 5. **`convert`** — Streams each decoder layer onto GPU one at a time, collects input-activation matrices (`H_in`) and MoE coverage activations, runs CUDA trellis search + error-feedback LDLQ rounding, quantizes `lm_head` and `embed_tokens`, copies exact tensors (norms, routers, biases), and assembles `<out>/model.fitq`.
 6. **`verify`** — Runs full `fitq verify` on `<out>`. Only after **every** hash, scale, and format check passes does `fitq quantize` write `model.fitq.sha256` and delete `<out>.work`.
@@ -439,7 +441,7 @@ FITQ Held-Out Evaluation Report
 | `--out` | *(required)* | Output FITQ model folder |
 | `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`) |
 | `--text` | Bundled 6-domain corpus (offline) | Calibration source (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
-| `--quality` | `standard` | `fast` (one-sided `H_in` only) \| `standard` (two-sided `H_in` + `H_out`) \| `max` (+ sensitivity scan) |
+| `--quality` | `standard` | `fast` (one-sided `H_in` only) \| `standard` (two-sided `H_in` + `H_out`) \| `max` (+ fast 32-row KL sensitivity & auto-scaled MoE routing pass; recommended for MoE and hybrid models) |
 | `--gpus` | single `cuda` | `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--cards` / `--tp-safe` | `1` | Serving GPU count / multi-GPU tensor-parallel Hadamard block alignment |
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
