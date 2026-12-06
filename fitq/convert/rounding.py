@@ -224,9 +224,27 @@ def _ldlq_steps(
 
 
 def proxy_error(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> float:
-    """Relative Hessian-weighted error tr(dW H dW^T) / tr(W H W^T)."""
-    dW = (W - Q).float()
+    """Relative Hessian-weighted error tr(dW H dW^T) / tr(W H W^T).
+
+    Prescales operands by exact powers of two before forming quadratic sums in fp64 so
+    large-magnitude weights/Hessians cannot overflow fp32 into inf/inf = NaN.
+    """
+    Wf = W.float()
+    dW = Wf - Q.float()
     Hf = H.float()
-    num = ((dW @ Hf) * dW).sum()
-    den = ((W.float() @ Hf) * W.float()).sum()
-    return float(num / den.clamp_min(1e-30))
+    w_max = float(torch.maximum(Wf.abs().amax(), dW.abs().amax()).item())
+    h_max = float(Hf.abs().amax().item())
+    if w_max == 0.0 or h_max == 0.0:
+        return 0.0
+    if not (math.isfinite(w_max) and math.isfinite(h_max)):
+        return float("nan")
+    w_scale = math.ldexp(1.0, -math.frexp(w_max)[1])
+    h_scale = math.ldexp(1.0, -math.frexp(h_max)[1])
+    Ws = Wf * w_scale
+    dWs = dW * w_scale
+    Hs = Hf * h_scale
+    num = ((dWs @ Hs).double() * dWs.double()).sum()
+    den = ((Ws @ Hs).double() * Ws.double()).sum()
+    if float(den.item()) <= 0.0:
+        return 0.0 if float(num.item()) <= 0.0 else float("inf")
+    return float((num / den).item())

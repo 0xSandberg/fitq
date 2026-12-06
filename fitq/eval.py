@@ -1904,12 +1904,25 @@ def evaluate_checkpoint(
     row_means = (kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
     overall["row_kl_min"] = float(row_means.min())
     overall["row_kl_median"] = float(np.median(row_means))
+    overall["row_kl_p90"] = float(np.percentile(row_means, 90))
     overall["row_kl_max"] = float(row_means.max())
 
     # Optional per-domain breakdown when >= 2 distinct domains are tagged
     by_domain: dict[str, dict] | None = None
     row_cats = text_info.get("row_categories")
-    if isinstance(row_cats, list) and len(row_cats) == n_rows:
+    has_row_cats = isinstance(row_cats, list) and len(row_cats) == n_rows
+    per_row: list[dict] = []
+    active_idx = np.flatnonzero(active_rows)
+    for r_pos, r_idx in enumerate(active_idx.tolist()):
+        entry: dict[str, Any] = {
+            "row": int(r_idx),
+            "tokens": int(row_counts[r_idx]),
+            "kl_mean": float(row_means[r_pos]),
+        }
+        if has_row_cats:
+            entry["domain"] = str(row_cats[r_idx])
+        per_row.append(entry)
+    if has_row_cats:
         unique_cats = sorted(set(row_cats))
         if len(unique_cats) >= 2:
             by_domain = {}
@@ -2014,6 +2027,8 @@ def evaluate_checkpoint(
         report["by_domain"] = by_domain
     if by_position is not None:
         report["by_position"] = by_position
+    if per_row:
+        report["per_row"] = per_row
     return report
 
 

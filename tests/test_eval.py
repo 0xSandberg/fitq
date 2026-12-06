@@ -270,9 +270,12 @@ def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
         assert rep["by_domain"][dom]["top1_match"] == pytest.approx(solo["metrics"]["top1_match"], abs=1e-9)
         assert rep["by_domain"][dom]["ppl_quant"] == pytest.approx(solo["metrics"]["ppl_quant"], rel=1e-6)
 
-    # Row spread metrics present and ordered
+    # Row spread metrics present and ordered, plus per-row records for paired median/outlier checks
     m = rep["metrics"]
-    assert m["row_kl_min"] <= m["row_kl_median"] <= m["row_kl_max"]
+    assert m["row_kl_min"] <= m["row_kl_median"] <= m["row_kl_p90"] <= m["row_kl_max"]
+    assert len(rep["per_row"]) == 6
+    assert [r["row"] for r in rep["per_row"]] == [0, 1, 2, 3, 4, 5]
+    assert [r["domain"] for r in rep["per_row"]] == cats
     assert "by_position" not in rep  # seq_len=32 <= 2048
 
     txt = format_eval_report(rep)

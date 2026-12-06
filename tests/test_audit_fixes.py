@@ -1262,3 +1262,17 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     monkeypatch.setattr(rt_build, "_LOADED", {("hx_pmfast32", (8, 0)): fake_with, ("hx_pmvit", (8, 0)): fake_without})
     assert pmvit.clear_workspaces() == 1
     assert calls == ["cleared"]
+
+
+def test_proxy_error_large_magnitude_prescaling():
+    import math
+    from fitq.convert.rounding import proxy_error
+
+    # Weights > 1e19 previously overflowed fp32 quadratic forms to inf/inf = NaN
+    W = torch.full((4, 4), 1e20, dtype=torch.float32)
+    Q = torch.full((4, 4), 0.5e20, dtype=torch.float32)
+    H = torch.eye(4, dtype=torch.float32) * 1e10
+    err = proxy_error(W, Q, H)
+    assert math.isfinite(err)
+    assert err == pytest.approx(0.25, rel=1e-6)
+    assert proxy_error(torch.zeros((4, 4)), torch.zeros((4, 4)), H) == 0.0
