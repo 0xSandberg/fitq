@@ -35,7 +35,7 @@ from pathlib import Path
 
 from fitq.budget import automap, rules
 from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.format.codes import LOWBIT_GATE_WEIGHTS, parse_bits
+from fitq.format.codes import LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
 from fitq.text import ingest as text_ingest
 
@@ -939,8 +939,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=standard+sensitivity)
+    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=standard+sensitivity+effort 2x)
     rounding_mode = "onesided" if quality == "fast" else "twosided"
+    raw_effort = getattr(a, "effort", None)
+    if raw_effort is not None:
+        eff_effort: str | None = str(raw_effort).strip()
+        if not eff_effort:
+            raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
+        effort_auto = False
+    elif quality == "max":
+        eff_effort = "2x"
+        effort_auto = True
+    else:
+        eff_effort = None
+        effort_auto = False
 
     stages: list[dict] = []
 
@@ -1286,8 +1298,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv.append("--allow-lowbit")
     if opts["tp_safe"] > 1:
         conv_argv += ["--tp-safe", str(opts["tp_safe"])]
+    applied_effort: str | None = None
+    if eff_effort is not None:
+        base_code = default_code(sizing["bits"])
+        if (not effort_auto) or (base_code is not None and effort_ok(base_code, eff_effort)):
+            conv_argv += ["--effort", eff_effort]
+            applied_effort = eff_effort
 
     conv_stage: dict = {"name": "convert", "module": "fitq.convert.driver", "argv": conv_argv}
+    if effort_auto:
+        conv_stage["effort_auto"] = True
     if is_looped:
         eff_carry_i = max(1, int(carry_mult)) if carry_mult is not None else max(hc_mult, 9)
         loop_early_b = max(0, n_apps_i - n_layers_i) * n_est_rows * eff_seq_len * int(info.get("hidden_size") or 4096) * 2
@@ -1384,6 +1404,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "looped": is_looped,
         "total_params": total_params,
         "quality": quality,
+        "effort": applied_effort,
         "prefer_speed": opts["prefer_speed"],
         "vision": opts["vision"],
         "mtp": opts["mtp"],
@@ -1441,6 +1462,9 @@ def parser() -> argparse.ArgumentParser:
                              "(recommended for hybrid linear-attention/SSM models)")
     g_exec.add_argument("--dry-run", action="store_true", help="Validate inputs and print the stage plan JSON without running")
 
+    g_adv.add_argument("--effort", default=None, metavar="EFFORT",
+                       help="Search effort label for trellis codes: 1x, 2x, or keep<N> "
+                            "(default: 2x on --quality max, 1x on --quality standard/fast)")
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
     g_adv.add_argument("--hout", default=None, help="Precomputed H_out statistics dir (skips hout stage)")
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
@@ -1551,7 +1575,13 @@ def _run_plan_map_stage(stage: dict) -> int:
         return 2
 
 
-def _patch_convert_argv_from_plan_map(argv: list[str], result_path: Path, *, required: bool = False) -> list[str]:
+def _patch_convert_argv_from_plan_map(
+    argv: list[str],
+    result_path: Path,
+    *,
+    required: bool = False,
+    effort_auto: bool = False,
+) -> list[str]:
     """Update ``convert`` stage ``--head`` / ``--bits`` / ``--allow-lowbit`` / ``--allow-split-groups`` from ``plan_map_result.json``."""
     if not result_path.is_file():
         if required:
@@ -1570,6 +1600,14 @@ def _patch_convert_argv_from_plan_map(argv: list[str], result_path: Path, *, req
             out += ["--head", str(head_w)]
     if rec.get("bits") is not None and "--bits" in out:
         out[out.index("--bits") + 1] = str(rec["bits"])
+        if effort_auto:
+            new_code = default_code(rec["bits"])
+            if "--effort" in out:
+                e_idx = out.index("--effort")
+                if new_code is not None and not effort_ok(new_code, out[e_idx + 1]):
+                    del out[e_idx : e_idx + 2]
+            elif new_code is not None and effort_ok(new_code, "2x"):
+                out += ["--effort", "2x"]
     if rec.get("needs_lowbit") and "--allow-lowbit" not in out:
         out.append("--allow-lowbit")
     if rec.get("per_expert") and "--allow-split-groups" not in out:
@@ -1910,8 +1948,11 @@ def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, ini
     mg = stage["multi_gpu"]
     mod = stage["module"]
     lead_argv = list(mg["lead"]["argv"])
+    effort_auto = bool(stage.get("effort_auto", False))
     if plan_map_result_path is not None:
-        lead_argv = _patch_convert_argv_from_plan_map(lead_argv, plan_map_result_path, required=True)
+        lead_argv = _patch_convert_argv_from_plan_map(
+            lead_argv, plan_map_result_path, required=True, effort_auto=effort_auto
+        )
     work_d = Path(mg["work_dir"])
     lead_ready = work_d / "lead.ready"
     lead_proc = _spawn_stage_subprocess(mod, lead_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(mg["lead"]["gpu"])})
@@ -1954,7 +1995,9 @@ def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, ini
         for wspec in mg["workers"]:
             w_argv = list(wspec["argv"])
             if plan_map_result_path is not None:
-                w_argv = _patch_convert_argv_from_plan_map(w_argv, plan_map_result_path, required=True)
+                w_argv = _patch_convert_argv_from_plan_map(
+                    w_argv, plan_map_result_path, required=True, effort_auto=effort_auto
+                )
             worker_procs.append(
                 _spawn_stage_subprocess(mod, w_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(wspec["gpu"])})
             )
@@ -2082,10 +2125,20 @@ def main(argv: list[str] | None = None) -> int:
                             f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)",
                             flush=True,
                         )
-                        stage_argv = _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True) if has_plan_map else stage["argv"]
+                        stage_argv = _patch_convert_argv_from_plan_map(
+                            stage["argv"],
+                            plan_map_result_path,
+                            required=True,
+                            effort_auto=bool(stage.get("effort_auto", False)),
+                        ) if has_plan_map else stage["argv"]
                         rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])})
                 else:
-                    stage_argv = _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True) if has_plan_map else stage["argv"]
+                    stage_argv = _patch_convert_argv_from_plan_map(
+                        stage["argv"],
+                        plan_map_result_path,
+                        required=True,
+                        effort_auto=bool(stage.get("effort_auto", False)),
+                    ) if has_plan_map else stage["argv"]
                     rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=dict(single_gpu_env) or None)
             except QuantizeError as e:
                 state["stages"][sname] = {"state": StageState.FAILED.value, "rc": 2}

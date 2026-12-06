@@ -202,13 +202,13 @@ def lowbit_weights(ck, choice, role_choice: dict, width_choice: dict, ends: dict
     return n
 
 
-def width_choice(w: str, choice, end, kernel):
+def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | None = None):
     """the CodeChoice / "plain8" / "exact" of a width: the run's --bits -> the run's code (`choice` itself at its own
     effort), other coded widths -> codes.default_code(w) (this process's snapshot: 0.2 adds 2 / 2.5), or for a width
     with no code there the one test-only code of that
-    width the process switches on (fitq.format.codes.test_code_for_bits; e.g. 2 -> sy_av4f4); at its default effort unless
-    "W:EFFORT" names one"""
-    from fitq.format.codes import CodeChoice, code_name, default_code, load_spec, test_code_for_bits
+    width the process switches on (fitq.format.codes.test_code_for_bits; e.g. 2 -> sy_av4f4); at its default effort
+    (or `default_effort_override` when set and supported by the code) unless "W:EFFORT" names one"""
+    from fitq.format.codes import CodeChoice, code_name, default_code, effort_ok, efforts_of, test_code_for_bits
     if w in ("8", "6", "exact", "asis"):
         if w == "6":
             from fitq.format.codes import SNAPSHOT
@@ -231,13 +231,13 @@ def width_choice(w: str, choice, end, kernel):
         ws = "t5" if ws == "5" else "t6"
     ws = code_name(ws)   # an old spelling is an alias of the registered (new) name
     if ws in NAMED:   # a code chosen by name (t6: not the meaning of width "6")
-        from fitq.format.codes import effort_ok, efforts_of
         try:
             if effort and not effort_ok(ws, effort):
                 raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {ws} has {efforts_of(ws)}")
-            if ws == choice.name and (not effort or effort == choice.effort):
+            eff_use = effort or (default_effort_override if (default_effort_override and effort_ok(ws, default_effort_override)) else None)
+            if ws == choice.name and (not eff_use or eff_use == choice.effort):
                 return choice
-            return CodeChoice(ws, effort or None, end if ws == choice.name else None, kernel)
+            return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel)
         except ValueError as e:
             raise SystemExit(f"--width-map: width {w}: {e}") from None
     b = float(ws)
@@ -249,12 +249,12 @@ def width_choice(w: str, choice, end, kernel):
         raise SystemExit(f"--width-map: width {w}: no {ws}-bit code in this format (needs format 0.2)")
     name = choice.name if own else test or dflt
     if effort:
-        from fitq.format.codes import effort_ok, efforts_of
         if not effort_ok(name, effort):   # 0.2: 1x / Nx (the effort table), keep<N>; spec efforts; e labels
             raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {name} has {efforts_of(name)}")
-    if own and (not effort or effort == choice.effort):
+    eff_use = effort or (default_effort_override if (default_effort_override and effort_ok(name, default_effort_override)) else None)
+    if own and (not eff_use or eff_use == choice.effort):
         return choice
-    return CodeChoice(name, effort or None, end if name == choice.name else None, kernel)
+    return CodeChoice(name, eff_use, end if name == choice.name else None, kernel)
 
 
 def label(c) -> str:
@@ -262,7 +262,7 @@ def label(c) -> str:
 
 
 def resolve(groups: dict, unit_roles: dict, choice, role_choice: dict, allow_split: bool, end=None,
-            kernel="auto", *, st, moe_keep: int = 0) -> dict:
+            kernel="auto", *, st, moe_keep: int = 0, default_effort_override: str | None = None) -> dict:
     """{unit: choice} of the units the map names (most specific key wins), checked against the checkpoint's units and
     the engine groups (on every unit's resolved choice: map > --role-code > the file's code); st: the model settings;
     moe_keep: when > 0, caps routed-expert t3p5/t4/t5 beam keep unless the widthmap entry explicitly pins :EFFORT."""
@@ -338,7 +338,7 @@ def resolve(groups: dict, unit_roles: dict, choice, role_choice: dict, allow_spl
         if ckey not in cache:
             base_c = cache.get((w, False))
             if base_c is None:
-                base_c = width_choice(w, choice, end, kernel)
+                base_c = width_choice(w, choice, end, kernel, default_effort_override=default_effort_override)
                 cache[(w, False)] = base_c
             cache[ckey] = apply_moe_keep(base_c, moe_keep) if cap_exp else base_c
         out[u] = cache[ckey]
@@ -420,7 +420,7 @@ def plan(a, ck, choice, role_choice: dict, log) -> dict:
     from fitq.convert.driver import effective_moe_keep
     mk = effective_moe_keep(a)
     out = resolve(groups, units(ck), choice, role_choice, a.allow_split_groups, a.end, a.kernel, st=ck.settings,
-                  moe_keep=mk)
+                  moe_keep=mk, default_effort_override=a.effort)
     log(f"width map: {len(groups)} keys -> {len(out)} tensors: "
         + (", ".join(f"{k} {n}" for k, n in counts(out).items()) or "none")
         + (" (split groups allowed)" if a.allow_split_groups else ""))

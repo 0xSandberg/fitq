@@ -53,8 +53,10 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.format.tables import SCALE_FLOOR
 
         rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
-        s = fp16_round(rms)
-        s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
+        s_raw = fp16_round(rms)
+        nz = (Wg != 0).any(dim=1, keepdim=True)
+        floored_nz = (s_raw == 0) & nz
+        s = torch.where(s_raw == 0, torch.full_like(s_raw, SCALE_FLOOR), s_raw)
         bad = ~torch.isfinite(s) | (s <= 0)
         ctx = pmvit.current_deferred_status()
         if ctx is not None:
@@ -64,6 +66,7 @@ class _TileTrellisQuantizer(Quantizer):
             raise ValueError(f"{self.tensor_name}: row scale not representable in fp16 (overflow or non-finite) for "
                              f"{int(bad.sum())} row(s), first rows {r} of this call")
         self.s = s
+        self._floored_nz = floored_nz
 
     def _tiles(self, Wb):  # [out, cols] (cols multiple of tc) -> [ntiles, n, V]
         n_out, c = Wb.shape
@@ -94,11 +97,31 @@ class _TileTrellisQuantizer(Quantizer):
                 st = code.encode(X[i:i + bs], True)
             sts[i:i + bs] = st
             out[i:i + bs] = code.decode(st)
+        from fitq.convert.enc import pmvit
+        from fitq.format.tables import SCALE_FLOOR
+
+        ctx = pmvit.current_deferred_status()
         res, o = [], 0
         for q, Wb, Xq in zip(qs, Wbs, Xs):
             t = Xq.shape[0]
             q.last_states = sts[o:o + t]
-            res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
+            q_out = q._untile(out[o:o + t], *Wb.shape) * q.s
+            fnz = getattr(q, "_floored_nz", None)
+            if fnz is not None and fnz.shape == q.s.shape:
+                w64 = Wb.double()
+                q64 = q_out.double()
+                ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
+                err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
+                amp = fnz & (ref_sq > 0) & (err_sq > ref_sq)
+                if ctx is not None:
+                    ctx.record_scale_floor_amp(q.tensor_name, amp)
+                elif bool(amp.any()):
+                    rows = amp.flatten().nonzero().flatten()[:8].tolist()
+                    raise ValueError(
+                        f"{q.tensor_name}: fp16 scale-floor (SCALE_FLOOR={SCALE_FLOOR:g}) amplified tiny non-zero "
+                        f"row(s) to relative L2 error > 1.0 for {int(amp.sum())} row(s), first rows {rows} of this call"
+                    )
+            res.append(q_out)
             o += t
         return res
 

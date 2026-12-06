@@ -1012,6 +1012,27 @@ s_row[r]. Then y = R_out⁻¹(ỹ). The scaling after the integer sum (centring,
 **epilogue**. Because the stored values q are small unsigned integers, the inner loop is a plain int8 × uint8 dot
 product; the centre is removed once per row through Σa.
 
+**Implementer note (non-normative; signed `int8 × int8` and shift-add lowering):** Hardware whose 8-bit dot-product or
+matrix instructions accept only signed `int8 × int8` operands (e.g. AMD RDNA/CDNA `v_dot4_i32_i8`, WMMA/MFMA `i8`)
+produces the exact same integer sum without changing the file format:
+
+- **Zero-op form for `t3p5` and `t4`:** Because `q ∈ [0, 42]` (`t3p5`) and `q ∈ [0, 57]` (`t4`) already fit in `[0, 127]`,
+  every decoded byte `q` is identical as a signed `int8`, so no bias shift is needed and `c` (`c256`) stays unchanged
+  (`21.0` / `5376` for `t3p5`; `28.5` / `7296` for `t4`).
+- **Universal `^ 0x80` form (`t2`, `t2p5`, `t3`, `t5`, `t6`, `plain8`, or uniformly across all codes):** Interpreting
+  `q_s8 = i8(q ^ 0x80)` (one SWAR XOR `r ^ 0x80808080` per 4 weights) gives the exact identity `q_s8 = q − 128` for
+  every `q ∈ [0, 255]`, so `acc_s8 = Σ_j a_j · q_s8[r, j] = acc_r − 128·Σa` and
+  `256·acc_r − c256·Σa = 256·acc_s8 − c256'·Σa` with shifted centre `c' = c − 128` (`c256' = c256 − 32768`):
+  - `t2`, `t2p5`, `t3`: `c256' = −421` (`c' = −421 / 256 = −1.64453125`);
+  - `t3p5` (if XORed): `c256' = −27392` (`c' = −107.0`);
+  - `t4` (if XORed): `c256' = −25472` (`c' = −99.5`);
+  - `t5`: `c256' = −3456` (`c' = −13.5`);
+  - `t6`: `c256' = −3968` (`c' = −15.5`);
+  - `plain8`: `c256' = 0` (`c' = 0`, eliminating the `Σa` subtraction term: `ỹ_r = acc_s8 · (amax / 127) · s_row[r]`).
+- **Shift-add `SyAv` lowering (e.g. RDNA2):** For `t2`, `t2p5`, and `t3` (§6.2), with `y = r1 & 0x87878787`, the wrapping
+  u32 identity `y · 0x11 == y + (y << 4)` holds for every 32-bit `y`, so `r = (y + (y << 4)) + r1` is bit-identical to
+  `(r1 & M) · 0x11 + r1` and replaces the second 32-bit multiply with a shift-add.
+
 ### 9.4 What an engine may do differently
 
 - MAY: use A16 or A8; any summation order; any float precision at least the reference's in the epilogue; fold the unit

@@ -1276,3 +1276,240 @@ def test_proxy_error_large_magnitude_prescaling():
     assert math.isfinite(err)
     assert err == pytest.approx(0.25, rel=1e-6)
     assert proxy_error(torch.zeros((4, 4)), torch.zeros((4, 4)), H) == 0.0
+
+
+def test_r24_trellis_scale_floor_guard_allows_zero_and_refuses_amplified_nonzero():
+    """R24: All-zero rows keep SCALE_FLOOR cleanly, while tiny non-zero rows whose RMS underflows
+    fp16 to 0 (floored to SCALE_FLOOR) and blows up relative L2 error > 1.0 are refused loudly."""
+    from fitq.convert.enc import pmvit
+    from fitq.convert.trellis import _TileTrellisQuantizer
+    from fitq.format.codes import CodeChoice
+
+    cc = CodeChoice("t4")
+
+    class _CpuT4GridCode:
+        """Pure-CPU code matching t4's exact (q - 28.5) * unit quantization grid for unit testing."""
+        V = 4
+        kS = 16
+
+        def bp_bytes_per_seq(self, n: int) -> int:
+            return n * 64
+
+        def encode(self, X: torch.Tensor, tailbite: bool = True) -> torch.Tensor:
+            q = torch.clamp(torch.round(X / cc.unit + cc.centre), 0, 57).to(torch.int64)
+            # Pack 4 byte-lanes into int64 state word
+            return q[..., 0] | (q[..., 1] << 8) | (q[..., 2] << 16) | (q[..., 3] << 24)
+
+        def decode(self, st: torch.Tensor) -> torch.Tensor:
+            q = torch.stack([(st >> (8 * i)) & 0xFF for i in range(4)], dim=-1).float()
+            return (q - cc.centre) * cc.unit
+
+    class _CpuT4Quantizer(_TileTrellisQuantizer):
+        def _make_code(self, device):
+            return _CpuT4GridCode()
+
+    torch.manual_seed(0)
+
+    # (a) Normal rows + an all-zero row: SCALE_FLOOR applied to row 3, passes cleanly
+    W_ok = torch.randn(16, 16, dtype=torch.float32) * 0.1
+    W_ok[3].zero_()
+    q_ok = _CpuT4Quantizer("layers.0.mlp.down_proj.weight")
+    q_ok.fit(W_ok, None)
+    q_ok.fit_group(W_ok, 0)
+    assert float(q_ok.s[3, 0]) == pytest.approx(SCALE_FLOOR)
+    assert not bool(q_ok._floored_nz[3, 0])
+    Q_ok = q_ok.quantize(W_ok, 0)
+    assert torch.isfinite(Q_ok).all()
+
+    # (b) Tiny non-zero rows whose RMS underflows fp16 (< 2^-25):
+    #     row 5 has a single 1e-7 entry (rms = 2.5e-8 -> fp16 0 -> SCALE_FLOOR)
+    #     row 9 is uniform 1e-8 (rms = 1e-8 -> fp16 0 -> SCALE_FLOOR)
+    W_bad = torch.randn(16, 16, dtype=torch.float32) * 0.1
+    W_bad[3].zero_()
+    W_bad[5].zero_()
+    W_bad[5, 0] = 1e-7
+    W_bad[9].fill_(1e-8)
+
+    q_bad = _CpuT4Quantizer("layers.0.mlp.down_proj.weight")
+    q_bad.fit(W_bad, None)
+    q_bad.fit_group(W_bad, 0)
+    assert float(q_bad.s[3, 0]) == pytest.approx(SCALE_FLOOR)
+    assert float(q_bad.s[5, 0]) == pytest.approx(SCALE_FLOOR)
+    assert float(q_bad.s[9, 0]) == pytest.approx(SCALE_FLOOR)
+    assert not bool(q_bad._floored_nz[3, 0])
+    assert bool(q_bad._floored_nz[5, 0]) and bool(q_bad._floored_nz[9, 0])
+
+    with pytest.raises(ValueError, match=r"layers\.0\.mlp\.down_proj\.weight.*\[5, 9\]"):
+        q_bad.quantize(W_bad, 0)
+
+    # (c) Deferred status context must flush and raise the same ValueError on exit
+    q_def = _CpuT4Quantizer("layers.0.mlp.down_proj.weight")
+    q_def.fit(W_bad, None)
+    with pytest.raises(ValueError, match=r"layers\.0\.mlp\.down_proj\.weight.*\[5, 9\]"):
+        with pmvit.deferred_status(every=32):
+            q_def.fit_group(W_bad, 0)
+            q_def.quantize(W_bad, 0)
+
+
+def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsys):
+    """--quality max defaults to --effort 2x (propagating to mixed widthmap codes like t3),
+    while explicit --effort overrides it and --quality standard/fast stay unchanged."""
+    from safetensors.torch import save_file
+    from fitq import plan as fq_plan, quantize as fq_quantize
+    from fitq.convert import widthmap as fq_wm
+    from fitq.format.codes import CodeChoice
+
+    # CLI help mentions --effort and 2x on max
+    assert "--effort" in fq_quantize.parser().format_help()
+    assert "2x" in fq_plan.parser().format_help()
+
+    mdir = tmp_path / "tiny_q3"
+    mdir.mkdir()
+    (mdir / "config.json").write_text(json.dumps({
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "num_hidden_layers": 2,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "vocab_size": 64,
+    }), encoding="utf-8")
+    (mdir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (mdir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    tensors = {
+        "model.embed_tokens.weight": torch.zeros(64, 32, dtype=torch.bfloat16),
+        "model.norm.weight": torch.ones(32, dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros(64, 32, dtype=torch.bfloat16),
+    }
+    for l in range(2):
+        p = f"model.layers.{l}."
+        for k, sh in [
+            ("self_attn.q_proj.weight", (32, 32)),
+            ("self_attn.k_proj.weight", (32, 32)),
+            ("self_attn.v_proj.weight", (32, 32)),
+            ("self_attn.o_proj.weight", (32, 32)),
+            ("mlp.gate_proj.weight", (64, 32)),
+            ("mlp.up_proj.weight", (64, 32)),
+            ("mlp.down_proj.weight", (32, 64)),
+        ]:
+            tensors[p + k] = torch.zeros(sh, dtype=torch.bfloat16)
+        tensors[p + "input_layernorm.weight"] = torch.ones(32, dtype=torch.bfloat16)
+        tensors[p + "post_attention_layernorm.weight"] = torch.ones(32, dtype=torch.bfloat16)
+    save_file(tensors, str(mdir / "model.safetensors"))
+
+    calib = tmp_path / "calib"
+    calib.mkdir()
+    torch.save(torch.zeros((2, 16), dtype=torch.int64), calib / "tokens.pt")
+    (calib / "manifest.json").write_text(json.dumps({"format": "fitq-calib-ingest/1", "rows": 2, "seq_len": 16}), encoding="utf-8")
+
+    def _run_dry(*extra: str) -> dict:
+        rc = fq_quantize.main([
+            "--model", str(mdir), "--out", str(tmp_path / "out"), "--text", str(calib),
+            "--bpw", "4.0", "--device", "cpu", "--dry-run", *extra,
+        ])
+        assert rc == 0
+        return json.loads(capsys.readouterr().out)
+
+    # 1. --quality max defaults to --effort 2x
+    p_max = _run_dry("--quality", "max")
+    conv_max = next(s["argv"] for s in p_max["stages"] if s["name"] == "convert")
+    assert p_max["effort"] == "2x"
+    assert "--effort" in conv_max and conv_max[conv_max.index("--effort") + 1] == "2x"
+
+    # 2. Explicit --effort 1x overrides --quality max default
+    p_max_ov = _run_dry("--quality", "max", "--effort", "1x")
+    conv_ov = next(s["argv"] for s in p_max_ov["stages"] if s["name"] == "convert")
+    assert p_max_ov["effort"] == "1x"
+    assert "--effort" in conv_ov and conv_ov[conv_ov.index("--effort") + 1] == "1x"
+
+    # 3. --quality standard and --quality fast do NOT emit --effort
+    for qtier in ("standard", "fast"):
+        p_tier = _run_dry("--quality", qtier)
+        conv_t = next(s["argv"] for s in p_tier["stages"] if s["name"] == "convert")
+        assert p_tier["effort"] is None
+        assert "--effort" not in conv_t
+
+    # 4. --quality max with --bpw 2.0 (--allow-lowbit -> t2, which has no 2x) stays clean
+    rc_t2 = fq_quantize.main([
+        "--model", str(mdir), "--out", str(tmp_path / "out_t2"), "--text", str(calib),
+        "--bpw", "2.0", "--allow-lowbit", "--quality", "max", "--device", "cpu", "--dry-run",
+    ])
+    assert rc_t2 == 0
+    p_t2 = json.loads(capsys.readouterr().out)
+    conv_t2 = next(s["argv"] for s in p_t2["stages"] if s["name"] == "convert")
+    assert "--effort" not in conv_t2
+
+    # 5. width_choice propagates default_effort_override="2x" to t3/t3p5/t4/t5/t6, keeps t2 at 1x, respects :1x pin
+    c4_2x = CodeChoice("t4", effort="2x")
+    c3 = fq_wm.width_choice("3", c4_2x, None, "auto", default_effort_override="2x")
+    c3_pin = fq_wm.width_choice("3:1x", c4_2x, None, "auto", default_effort_override="2x")
+    c2 = fq_wm.width_choice("2", c4_2x, None, "auto", default_effort_override="2x")
+    c5 = fq_wm.width_choice("t5", c4_2x, None, "auto", default_effort_override="2x")
+    c6 = fq_wm.width_choice("t6", c4_2x, None, "auto", default_effort_override="2x")
+    assert c3.name == "t3" and c3.effort == "2x" and c3.keep == 256
+    assert c3_pin.name == "t3" and c3_pin.effort == "1x" and c3_pin.keep == 128
+    assert c2.name == "t2" and c2.effort == "1x" and c2.keep == 2048
+    assert c5.name == "t5" and c5.effort == "2x" and c5.keep == 2048
+    assert c6.name == "t6" and c6.effort == "2x" and c6.keep == 2048
+
+
+def test_format_9_3_signed_int8_and_syav_shift_add_exact_identity():
+    """FORMAT.md §9.3 implementer note: exact integer identity between int8 x uint8 and signed int8 x int8
+    (q ^ 0x80 with c256' = c256 - 32768, zero-op form for t3p5/t4, zero-bias form for plain8) plus
+    bit-exact SyAv RDNA2 shift-add lowering y * 0x11 == y + (y << 4) (mod 2^32)."""
+    from fitq.format.codes import CodeChoice
+
+    rng = np.random.default_rng(20261206)
+    a = rng.integers(-127, 128, size=(16, 256), dtype=np.int32)
+    sum_a = a.astype(np.int64).sum(axis=1)  # [16]
+
+    # (code_name, q_max, expected_c256, expected_c256_prime, supports_zero_op)
+    cases = [
+        ("t2", 255, 32347, -421, False),
+        ("t2p5", 255, 32347, -421, False),
+        ("t3", 255, 32347, -421, False),
+        ("t3p5", 42, 5376, -27392, True),
+        ("t4", 57, 7296, -25472, True),
+        ("t5", 229, 29312, -3456, False),
+        ("t6", 225, 28800, -3968, False),
+    ]
+    for name, q_max, c256, c256_prime, zero_op in cases:
+        cc = CodeChoice(name)
+        assert int(round(cc.centre * 256.0)) == c256
+        assert c256_prime == c256 - 32768
+
+        q_u8 = rng.integers(0, q_max + 1, size=(16, 256), dtype=np.uint8)
+        acc_u8 = (a.astype(np.int64) * q_u8.astype(np.int64)).sum(axis=1)
+        ref = 256 * acc_u8 - c256 * sum_a
+
+        # Universal q_s8 = i8(q ^ 0x80) = q - 128
+        q_s8_xor = np.bitwise_xor(q_u8, np.uint8(0x80)).view(np.int8)
+        assert np.array_equal(q_s8_xor.astype(np.int32), q_u8.astype(np.int32) - 128)
+        acc_s8_xor = (a.astype(np.int64) * q_s8_xor.astype(np.int64)).sum(axis=1)
+        got_xor = 256 * acc_s8_xor - c256_prime * sum_a
+        assert np.array_equal(got_xor, ref), f"{name}: XOR signed-int8 mismatch"
+
+        if zero_op:
+            # Zero-op form: q <= 127 directly reinterpreted as signed i8 with unchanged c256
+            q_s8_direct = q_u8.view(np.int8)
+            assert np.array_equal(q_s8_direct.astype(np.int32), q_u8.astype(np.int32))
+            acc_s8_direct = (a.astype(np.int64) * q_s8_direct.astype(np.int64)).sum(axis=1)
+            got_direct = 256 * acc_s8_direct - c256 * sum_a
+            assert np.array_equal(got_direct, ref), f"{name}: zero-op signed-int8 mismatch"
+
+    # plain8: c256' = 0 -> acc_s8 == acc_u8 - 128 * sum_a (no sum_a term!)
+    u8 = rng.integers(0, 256, size=(16, 256), dtype=np.uint8)
+    u_s8 = np.bitwise_xor(u8, np.uint8(0x80)).view(np.int8)
+    acc_p8_u = (a.astype(np.int64) * u8.astype(np.int64)).sum(axis=1) - 128 * sum_a
+    acc_p8_s = (a.astype(np.int64) * u_s8.astype(np.int64)).sum(axis=1)
+    assert np.array_equal(acc_p8_s, acc_p8_u)
+
+    # SyAv RDNA2 shift-add lowering: (r1 & 0x87878787) * 0x11 + r1 == y + (y << 4) + r1 (mod 2^32)
+    edge = np.array([0, 1, 0x7F7F7F7F, 0x80808080, 0x87878787, 0xFFFFFFFF], dtype=np.uint32)
+    rand_u32 = rng.integers(0, 1 << 32, size=10000, dtype=np.uint64).astype(np.uint32)
+    r1 = np.concatenate([edge, rand_u32])
+    y = r1 & np.uint32(0x87878787)
+    ref_syav = (y * np.uint32(0x11) + r1).astype(np.uint32)
+    shift_add = (y + (y << np.uint32(4)) + r1).astype(np.uint32)
+    assert np.array_equal(shift_add, ref_syav)

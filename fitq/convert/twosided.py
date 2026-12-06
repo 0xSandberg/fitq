@@ -94,7 +94,7 @@ def _dev_index(vals: list, dev) -> torch.Tensor:
     return t.pin_memory().to(dev, non_blocking=True)
 
 
-_STATE_ATTRS = ("s",)  # per-row scale state set by fit_group
+_STATE_ATTRS = ("s", "_floored_nz")  # per-row scale + scale-floor state set by fit_group
 
 
 class _Job:

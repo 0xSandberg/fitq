@@ -73,8 +73,8 @@ def add_targeting_arguments(
 
     g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default="standard",
                        help="Calibration quality tier: fast (one-sided), standard (default two-sided), "
-                            "max (standard + fast 32-row KL sensitivity & auto-scaled clean MoE routing pass; "
-                            "recommended for MoE and hybrid models)")
+                            "max (standard + 2x search effort + fast 32-row KL sensitivity & auto-scaled clean MoE "
+                            "routing pass; recommended for MoE and hybrid models)")
     g_opt.add_argument("--prefer-speed", action="store_true",
                        help="MoE only: cap always-read non-expert layers at t6 with mild active-read weight (refused on dense)")
 
