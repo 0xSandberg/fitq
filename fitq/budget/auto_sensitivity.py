@@ -1812,12 +1812,17 @@ def _sorted_width_keys(keys) -> list[str]:
 def _combine_domain_curves(
     domain_curves: dict[str, dict[str, dict[str, float]]],
     all_uids: list[str],
+    *,
+    max_weight: float = 0.7,
 ) -> dict[str, dict[str, float]]:
-    """Average normalized per-domain curves so short-reply domains (chat/multilingual) are never drowned out.
+    """Combine median-normalized per-domain curves via worst-domain blend ``w*max + (1-w)*mean``.
 
-    M4: Normalizes each domain by its **median** positive 4-bit trunk KL (robust to single-layer outliers,
-    matching ``calc.py:2345``) instead of arithmetic mean.
+    Default ``max_weight=0.7`` matches ``automap.py``'s per-expert routing combiner so a unit that is
+    uniquely critical for one domain (e.g. final-layer math/multilingual experts) is never averaged down
+    onto a low-bit cliff. Each domain is normalized by its median positive 4-bit trunk KL first.
     """
+    if not (0.0 <= max_weight <= 1.0):
+        raise ValueError(f"max_weight must be in [0, 1], got {max_weight}")
     doms = sorted(domain_curves.keys())
     if not doms:
         return {}
@@ -1852,7 +1857,10 @@ def _combine_domain_curves(
                 for d in present
                 if w in domain_curves[d][uid]
             ]
-            curve[w] = round((sum(norm_vals) / float(max(1, len(norm_vals)))) * global_scale, 10)
+            mean_v = sum(norm_vals) / float(max(1, len(norm_vals)))
+            max_v = max(norm_vals) if norm_vals else 0.0
+            blend_v = max_weight * max_v + (1.0 - max_weight) * mean_v
+            curve[w] = round(blend_v * global_scale, 10)
         run = None
         for w in w_keys:
             run = curve[w] if run is None else min(run, curve[w])
