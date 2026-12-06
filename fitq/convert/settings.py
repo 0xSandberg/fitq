@@ -96,6 +96,7 @@ CODE_PATHS: dict[str, tuple[str, str]] = {
     "glimmer": ("fitq.convert.families.glimmer", "MuseGlimmerArch"),
     "glm5n": ("fitq.convert.families.glm5n", "Glm5NextArch"),
     "inkling2_loop": ("fitq.convert.families.inkling2", "Inkling2LoopArch"),
+    "inkling2_small": ("fitq.convert.families.inkling2", "Inkling2SmallArch"),
 }
 _FAMILIES_SCANNED = False
 
