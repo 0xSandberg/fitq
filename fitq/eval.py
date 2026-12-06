@@ -193,6 +193,7 @@ def _find_assistant_token_spans(
     full_ids: list[int],
     *,
     enable_thinking: bool | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> list[tuple[int, int]]:
     """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``.
 
@@ -231,8 +232,8 @@ def _find_assistant_token_spans(
         anchor = rc if rc_s else (content if content_s else tc_anchor)
         anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
 
-        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking) if i > 0 else ""
-        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking)
+        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools) if i > 0 else ""
+        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools)
 
         c_start: int | None = None
         c_end: int | None = None
@@ -245,6 +246,7 @@ def _find_assistant_token_spans(
                     norm_msgs[:i],
                     add_generation_prompt=True,
                     enable_thinking=want_thinking,
+                    tools=tools,
                 )
                 if i > 0
                 else None
@@ -485,9 +487,9 @@ def _load_eval_tokens(
     pad_id = _resolve_pad_token_id(tok)
 
     # Group single documents by category; NEVER concatenate unrelated documents into the same eval row.
-    by_cat: dict[str, list[tuple[list[dict[str, Any]] | None, str]]] = {}
-    for cat, msgs, plain in docs:
-        by_cat.setdefault(cat, []).append((msgs, plain))
+    by_cat: dict[str, list[tuple[list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]] = {}
+    for cat, msgs, plain, tools in docs:
+        by_cat.setdefault(cat, []).append((msgs, plain, tools))
 
     # Balance rows equally across surviving categories when a single multi-category file (e.g. JSONL
     # with embedded "category" tags) is evaluated without explicit --domain-weights, matching bundled
@@ -498,7 +500,7 @@ def _load_eval_tokens(
     for cat, items in by_cat.items():
         cat_chars[cat] = sum(
             sum(_message_char_len(m) for m in msgs) if msgs is not None else len(plain)
-            for msgs, plain in items
+            for msgs, plain, _tools in items
         )
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(0)
@@ -519,14 +521,16 @@ def _load_eval_tokens(
         picked_cat: list[tuple[list[int], list[tuple[int, int]], bool, bool]] = []
         extra_raw_windows: list[list[list[int]]] = []
         for idx in order:
-            msgs, plain = cat_docs[idx]
+            msgs, plain, tools = cat_docs[idx]
             if msgs is not None:
                 want_thinking = _has_reasoning_trace(msgs)
-                full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking)
+                full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking, tools=tools)
                 full_ids = _encode_tokens(tok, full_str)
                 has_asst_role = any(str(m.get("role", "")).strip().lower() == "assistant" for m in msgs)
                 asst_tok_spans = (
-                    _find_assistant_token_spans(msgs, tok, full_str, full_ids, enable_thinking=want_thinking)
+                    _find_assistant_token_spans(
+                        msgs, tok, full_str, full_ids, enable_thinking=want_thinking, tools=tools
+                    )
                     if (has_asst_role and score_mode != "all")
                     else []
                 )

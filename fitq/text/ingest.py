@@ -283,39 +283,90 @@ def _merge_leading_system_messages(msgs: list[dict[str, Any]]) -> list[dict[str,
     return merged
 
 
+_CHAT_TEMPLATE_TOOLS_FALLBACKS: int = 0
+
+
+def _extract_record_tools(obj: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Extract optional non-empty OpenAI/HF tool definitions from a record's ``tools`` field.
+
+    Accepts a list of tool definition dicts or a JSON-encoded string representing such a list.
+    Returns ``None`` when absent, empty, or not a valid list of tool dicts.
+    """
+    raw = obj.get("tools")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s.startswith("["):
+            return None
+        try:
+            raw = json.loads(s)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(raw, list) or not raw:
+        return None
+    tools = [t for t in raw if isinstance(t, dict) and t]
+    return tools if tools else None
+
+
 def _apply_chat_template_safe(
     tok: Any,
     msgs: list[dict[str, Any]],
     *,
     add_generation_prompt: bool = False,
     enable_thinking: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` when accepted, else clean fallback."""
+    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` when accepted.
+
+    When ``tools`` is non-empty and the tokenizer/template rejects ``tools=`` (via ``TypeError`` or a
+    Jinja ``TemplateError`` / runtime error), falls back cleanly by retrying without ``tools=`` and
+    increments ``_CHAT_TEMPLATE_TOOLS_FALLBACKS``. When ``tools`` is absent or empty, behavior is
+    byte-identical to calling without ``tools``.
+    """
+    global _CHAT_TEMPLATE_TOOLS_FALLBACKS
     if not hasattr(tok, "apply_chat_template"):
         return None
     norm = _merge_leading_system_messages(msgs)
-    try:
-        rendered = tok.apply_chat_template(
-            norm,
-            tokenize=False,
-            add_generation_prompt=add_generation_prompt,
-            enable_thinking=enable_thinking,
-        )
-        if isinstance(rendered, str) and rendered.strip():
-            return rendered
-    except TypeError:
+    has_tools = isinstance(tools, list) and len(tools) > 0
+
+    def _try_call(**kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
         try:
             rendered = tok.apply_chat_template(
                 norm,
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,
+                **kwargs,
             )
             if isinstance(rendered, str) and rendered.strip():
-                return rendered
-        except Exception:
-            return None
-    except Exception:
+                return True, rendered, None
+            return True, None, None
+        except Exception as exc:
+            return False, None, exc
+
+    if has_tools:
+        ok, rendered, exc = _try_call(enable_thinking=enable_thinking, tools=tools)
+        if ok:
+            return rendered
+        if isinstance(exc, TypeError):
+            ok2, rendered2, _ = _try_call(tools=tools)
+            if ok2:
+                return rendered2
+        _CHAT_TEMPLATE_TOOLS_FALLBACKS += 1
+        ok3, rendered3, exc3 = _try_call(enable_thinking=enable_thinking)
+        if ok3:
+            return rendered3
+        if isinstance(exc3, TypeError):
+            ok4, rendered4, _ = _try_call()
+            if ok4:
+                return rendered4
         return None
+
+    ok, rendered, exc = _try_call(enable_thinking=enable_thinking)
+    if ok:
+        return rendered
+    if isinstance(exc, TypeError):
+        ok2, rendered2, _ = _try_call()
+        if ok2:
+            return rendered2
     return None
 
 
@@ -325,12 +376,14 @@ def _render_chat_messages(
     *,
     add_generation_prompt: bool = False,
     enable_thinking: bool | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> str:
     """Format normalized chat messages using the model's chat template when available.
 
     Disables thinking mode (``enable_thinking=False``) for records without an explicit reasoning trace
     (no ``reasoning_content`` and no ``<think>`` tag in assistant turns) so thinking-capable templates do
-    not inject high-effort reasoning system prompts before non-reasoning replies.
+    not inject high-effort reasoning system prompts before non-reasoning replies. Passes optional
+    ``tools`` definitions natively when supported by the tokenizer's chat template.
     """
     if not msgs:
         return ""
@@ -341,10 +394,13 @@ def _render_chat_messages(
         norm,
         add_generation_prompt=add_generation_prompt,
         enable_thinking=want_thinking,
+        tools=tools,
     )
     if rendered is not None:
         return rendered
     lines: list[str] = []
+    if isinstance(tools, list) and tools:
+        lines.append(f"tools: {json.dumps(tools, ensure_ascii=False, sort_keys=True)}")
     for m in norm:
         body = str(m.get("content", ""))
         rc = m.get("reasoning_content")
@@ -454,12 +510,20 @@ def _extract_record_chat_or_text(obj: dict) -> tuple[list[dict[str, Any]] | None
             rc_s = _extract_reasoning_text(turn)
             tc = turn.get("tool_calls")
             has_tc = isinstance(tc, list) and len(tc) > 0
-            if val_s or rc_s is not None or has_tc:
+            fc = turn.get("function_call")
+            has_fc = isinstance(fc, dict) and len(fc) > 0
+            if val_s or rc_s is not None or has_tc or has_fc:
                 entry = {"role": role, "content": val_s}
                 if rc_s is not None:
                     entry["reasoning_content"] = rc_s
                 if has_tc:
                     entry["tool_calls"] = _normalize_tool_calls(tc)
+                if has_fc:
+                    entry["function_call"] = fc
+                for meta_k in ("name", "tool_call_id"):
+                    mv = turn.get(meta_k)
+                    if isinstance(mv, str) and mv.strip():
+                        entry[meta_k] = mv.strip()
                 norm.append(entry)
         if norm:
             return norm, ""
@@ -514,7 +578,8 @@ def _render_record_text(obj: dict, tok: Any) -> str:
     """
     msgs, plain = _extract_record_chat_or_text(obj)
     if msgs is not None:
-        return _render_chat_messages(msgs, tok)
+        tools = _extract_record_tools(obj)
+        return _render_chat_messages(msgs, tok, tools=tools)
     return plain
 
 
@@ -681,9 +746,9 @@ def _read_jsonl_structured(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, list[dict[str, str]] | None, str]]:
-    """Read a JSONL/JSONL.GZ file into ``[(category, chat_messages_or_None, plain_text), ...]``."""
-    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
+    """Read a JSONL/JSONL.GZ file into ``[(category, chat_messages_or_None, plain_text, tools_or_None), ...]``."""
+    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
     seen_chars = 0
     with _open_text_auto(path) as f:
         for lineno, line in enumerate(f, 1):
@@ -702,10 +767,11 @@ def _read_jsonl_structured(
                 cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
             msgs, plain = _extract_record_chat_or_text(obj)
             if msgs is not None:
-                docs.append((cat, msgs, ""))
+                tools = _extract_record_tools(obj)
+                docs.append((cat, msgs, "", tools))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
-                docs.append((cat, None, plain))
+                docs.append((cat, None, plain, None))
                 seen_chars += len(plain)
             if max_chars is not None and seen_chars >= max_chars:
                 break
@@ -719,7 +785,7 @@ def _load_hf_structured(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, list[dict[str, str]] | None, str]]:
+) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
     ds_name = spec[3:] if spec.startswith("hf:") else spec
     try:
         from datasets import load_dataset  # type: ignore
@@ -735,7 +801,7 @@ def _load_hf_structured(
         ds = load_dataset(name, subset, split=split, streaming=True)
     except Exception as e:
         raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
-    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
     seen_chars = 0
     for idx, row in enumerate(ds):
         if idx >= max_docs:
@@ -747,10 +813,11 @@ def _load_hf_structured(
                 cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
             msgs, plain = _extract_record_chat_or_text(row)
             if msgs is not None:
-                docs.append((cat, msgs, ""))
+                tools = _extract_record_tools(row)
+                docs.append((cat, msgs, "", tools))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
-                docs.append((cat, None, plain))
+                docs.append((cat, None, plain, None))
                 seen_chars += len(plain)
             if max_chars is not None and seen_chars >= max_chars:
                 break
@@ -767,15 +834,15 @@ def _load_plan_structured_documents(
     plan_items: list[tuple[str, str, Path | str, bool]],
     *,
     max_chars_per_source: int | None = None,
-) -> list[tuple[str, list[dict[str, str]] | None, str]]:
-    """Load all plan items preserving structured chat turns vs. plain text per document."""
-    docs: list[tuple[str, list[dict[str, str]] | None, str]] = []
+) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
+    """Load all plan items preserving structured chat turns, optional tools, vs. plain text per document."""
+    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
     for kind, cat, target, explicit in plan_items:
         if kind == "jsonl":
             docs.extend(_read_jsonl_structured(Path(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
         elif kind == "txt":
             for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
-                docs.append((c, None, txt))
+                docs.append((c, None, txt, None))
         elif kind == "hf_dataset":
             docs.extend(_load_hf_structured(str(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
     if not docs:

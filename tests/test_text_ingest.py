@@ -449,3 +449,133 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
         assert "no_stitch=True" in err_r
     finally:
         ingest._load_tokenizer = orig_load  # type: ignore[assignment]
+
+
+class _ToolsAwareTok:
+    """Stub tokenizer supporting both enable_thinking= and tools= in apply_chat_template."""
+
+    eos_token_id = 2
+
+    def __init__(self, *, accept_enable_thinking: bool = True, fail_on_tools: type[Exception] | None = None) -> None:
+        self.accept_enable_thinking = accept_enable_thinking
+        self.fail_on_tools = fail_on_tools
+        self.calls: list[dict] = []
+
+    def apply_chat_template(self, msgs, tokenize: bool = False, add_generation_prompt: bool = False, **kwargs) -> str:
+        if "enable_thinking" in kwargs and not self.accept_enable_thinking:
+            raise TypeError("unexpected keyword argument 'enable_thinking'")
+        if "tools" in kwargs and self.fail_on_tools is not None:
+            raise self.fail_on_tools("template does not support tools")
+        self.calls.append({"kwargs": dict(kwargs), "msgs": msgs})
+        parts: list[str] = []
+        tools = kwargs.get("tools")
+        if tools:
+            names = ",".join(t.get("function", {}).get("name", t.get("name", "?")) for t in tools)
+            parts.append(f"<tools>{names}</tools>")
+        for m in msgs:
+            role = m["role"]
+            body = m.get("content", "")
+            if m.get("tool_calls"):
+                body = f"{body}<tool_call>{json.dumps(m['tool_calls'], sort_keys=True)}</tool_call>"
+            if role == "tool" and m.get("name"):
+                parts.append(f"<tool name={m['name']}>{body}</tool>")
+            else:
+                parts.append(f"<{role}>{body}</{role}>")
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "|".join(parts)
+
+    def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(c) for c in s]
+
+
+def test_chat_template_native_tools_rendering_fallback_and_byte_identity(tmp_path: Path):
+    """Native tools= rendering passes tool schemas to supporting templates, falls back cleanly when
+    rejected (TypeError or TemplateError), preserves structured tool_calls/tool messages, and leaves
+    records without tools byte-identical."""
+    from fitq.eval import _load_eval_tokens
+
+    tool_schema = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather for a city",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+    tool_rec = {
+        "category": "tools",
+        "tools": tool_schema,
+        "messages": [
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Tokyo"}'}}],
+            },
+            {"role": "tool", "name": "get_weather", "tool_call_id": "call_1", "content": "18C clear"},
+            {"role": "assistant", "content": "It is 18C and clear in Tokyo."},
+        ],
+    }
+
+    # (a) Tokenizer supporting tools= receives and renders the tool schema (+ tool_calls + role=tool)
+    tok_full = _ToolsAwareTok(accept_enable_thinking=True)
+    rendered_full = ingest._render_record_text(tool_rec, tok_full)
+    assert tok_full.calls[-1]["kwargs"]["tools"] == tool_schema
+    assert "<tools>get_weather</tools>" in rendered_full
+    assert '<tool_call>[{"function": {"arguments": {"city": "Tokyo"}, "name": "get_weather"}, "type": "function"}]</tool_call>' in rendered_full
+    assert "<tool name=get_weather>18C clear</tool>" in rendered_full
+
+    # Also works when tokenizer accepts tools= but NOT enable_thinking=, and when tools is a JSON string
+    tok_tools_only = _ToolsAwareTok(accept_enable_thinking=False)
+    rec_str_tools = {**tool_rec, "tools": json.dumps(tool_schema)}
+    rendered_to = ingest._render_record_text(rec_str_tools, tok_tools_only)
+    assert tok_tools_only.calls[-1]["kwargs"] == {"tools": tool_schema}
+    assert "<tools>get_weather</tools>" in rendered_to
+
+    # Also verify fitq eval preserves tools= and aligns assistant-only spans accurately
+    eval_jsonl = tmp_path / "tools_eval.jsonl"
+    eval_jsonl.write_text(json.dumps(tool_rec) + "\n", encoding="utf-8")
+    ids_e, _, smask_e, info_e = _load_eval_tokens(
+        [str(eval_jsonl)], tmp_path, max_rows=4, seq_len=512, score_tokens="assistant", tokenizer=tok_full
+    )
+    assert info_e["rows"] == 1
+    full_eval_txt = "".join(chr(x) for x in ids_e[0].tolist())
+    assert "<tools>get_weather</tools>" in full_eval_txt
+    scored_txt = "".join(chr(int(ids_e[0, p + 1])) for p in range(ids_e.shape[1] - 1) if bool(smask_e[0, p]))
+    assert "Tokyo" in scored_txt
+    assert "<tools>get_weather</tools>" not in scored_txt
+
+    # (b) Tokenizer rejecting tools= (TypeError or Jinja TemplateError/RuntimeError) falls back cleanly
+    fb_before = ingest._CHAT_TEMPLATE_TOOLS_FALLBACKS
+    tok_no_tools_kw = _ChatTemplateTok()
+    rendered_te = ingest._render_record_text(tool_rec, tok_no_tools_kw)
+    assert rendered_te.startswith("<user>Weather in Tokyo?</user>|")
+    assert ingest._CHAT_TEMPLATE_TOOLS_FALLBACKS == fb_before + 1
+
+    class _FakeTemplateError(Exception):
+        pass
+
+    tok_jinja_err = _ToolsAwareTok(accept_enable_thinking=True, fail_on_tools=_FakeTemplateError)
+    rendered_je = ingest._render_record_text(tool_rec, tok_jinja_err)
+    assert "<tools>" not in rendered_je
+    assert "<user>Weather in Tokyo?</user>" in rendered_je
+    assert "<tool name=get_weather>18C clear</tool>" in rendered_je
+    assert ingest._CHAT_TEMPLATE_TOOLS_FALLBACKS == fb_before + 2
+
+    # (c) Records without "tools" (or with empty "tools": []) remain byte-identical and never pass tools=
+    plain_rec = {
+        "messages": [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "4"},
+        ]
+    }
+    tok_cmp = _ToolsAwareTok(accept_enable_thinking=True)
+    out_no_tools = ingest._render_record_text(plain_rec, tok_cmp)
+    assert "tools" not in tok_cmp.calls[-1]["kwargs"]
+    out_empty_tools = ingest._render_record_text({**plain_rec, "tools": []}, tok_cmp)
+    assert "tools" not in tok_cmp.calls[-1]["kwargs"]
+    assert out_no_tools == out_empty_tools == "<user>What is 2+2?</user>|<assistant>4</assistant>"
+    assert ingest._render_record_text(plain_rec, _PlainTok()) == "user: What is 2+2?\nassistant: 4"
