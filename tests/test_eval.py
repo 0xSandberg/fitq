@@ -206,6 +206,7 @@ def test_cli_eval_help_and_dispatch():
 
     assert main(["--help"]) == 0
     assert main(["eval", "--help"]) == 0
+    assert main(["eval-compare", "--help"]) == 0
 
 
 def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
@@ -619,13 +620,13 @@ def test_eval_assistant_masking_planted_faults_and_e2e(tmp_path: Path):
 
     def _score_with_mask(q_logits: torch.Tensor, mask_2d: torch.Tensor) -> dict:
         m_flat = mask_2d.reshape(-1)
-        kt, t1, t5, hm, hf, no, nq, ok = _compute_logit_tensors(
+        kt, rkt, t1, t5, hm, hf, no, nq, ok = _compute_logit_tensors(
             base_logits.reshape(-1, V), q_logits.reshape(-1, V), targets.reshape(-1), mask=m_flat
         )
         assert bool(ok.item())
         return _summarize_token_slice(
             kt.numpy(), t1.numpy(), t5.numpy(), hm.numpy(), hf.numpy(), no.numpy(), nq.numpy(),
-            mask=m_flat.numpy().astype(np.bool_),
+            rev_kl=rkt.numpy(), mask=m_flat.numpy().astype(np.bool_),
         )
 
     # 4a. Planted huge error on PADDED positions -> ZERO effect on BOTH auto and all!
@@ -905,3 +906,318 @@ def test_eval_single_file_multi_category_balances_equally_by_default(tmp_path: P
     assert cats_w.count("multilingual") == 6
     assert cats_w.count("code") == 3
     assert cats_w.count("tools") == 3
+
+
+def test_eval_reverse_kl_hallucination_vs_mode_drop_and_e2e(tmp_path: Path):
+    """Reverse KL matches exact D_KL(Q || P), distinguishes hallucination spikes from mode drops,
+    and is reported overall, per-domain, and per-row without extra forward passes."""
+    import numpy as np
+    from fitq.eval import compute_logit_metrics, evaluate_checkpoint, format_eval_report
+
+    # 1. Exact identity -> both forward and reverse KL are 0.0
+    torch.manual_seed(123)
+    logits = torch.randn(12, 32, dtype=torch.float32) * 2.0
+    tgts = torch.randint(0, 32, (12,), dtype=torch.long)
+    m_id = compute_logit_metrics(logits, logits.clone(), tgts)
+    assert float(m_id["kl_per_token"].mean()) == pytest.approx(0.0, abs=1e-6)
+    assert float(m_id["rev_kl_per_token"].mean()) == pytest.approx(0.0, abs=1e-6)
+
+    # 2. Toy logits: hallucination spike (rev_kl >> kl) vs. mode drop (kl >> rev_kl)
+    # Build exact probabilities over 4 tokens via log(probs)
+    p_hall = torch.tensor([[0.999997, 1e-6, 1e-6, 1e-6]], dtype=torch.float64)
+    q_hall = torch.tensor([[0.699998, 0.30, 1e-6, 1e-6]], dtype=torch.float64)
+    m_hall = compute_logit_metrics(
+        p_hall.log().float(), q_hall.log().float(), torch.tensor([0], dtype=torch.long)
+    )
+    exp_fkl_hall = float((p_hall * (p_hall.log() - q_hall.log())).sum())
+    exp_rkl_hall = float((q_hall * (q_hall.log() - p_hall.log())).sum())
+    assert float(m_hall["kl_per_token"][0]) == pytest.approx(exp_fkl_hall, rel=1e-4, abs=1e-5)
+    assert float(m_hall["rev_kl_per_token"][0]) == pytest.approx(exp_rkl_hall, rel=1e-4, abs=1e-5)
+    assert float(m_hall["rev_kl_per_token"][0]) > float(m_hall["kl_per_token"][0]) * 5.0
+
+    p_drop = torch.tensor([[0.499999, 0.499999, 1e-6, 1e-6]], dtype=torch.float64)
+    q_drop = torch.tensor([[0.999997, 1e-6, 1e-6, 1e-6]], dtype=torch.float64)
+    m_drop = compute_logit_metrics(
+        p_drop.log().float(), q_drop.log().float(), torch.tensor([0], dtype=torch.long)
+    )
+    exp_fkl_drop = float((p_drop * (p_drop.log() - q_drop.log())).sum())
+    exp_rkl_drop = float((q_drop * (q_drop.log() - p_drop.log())).sum())
+    assert float(m_drop["kl_per_token"][0]) == pytest.approx(exp_fkl_drop, rel=1e-4, abs=1e-5)
+    assert float(m_drop["rev_kl_per_token"][0]) == pytest.approx(exp_rkl_drop, rel=1e-4, abs=1e-5)
+    assert float(m_drop["kl_per_token"][0]) > float(m_drop["rev_kl_per_token"][0]) * 5.0
+
+    # 3. End-to-end check on tiny Qwen3 with 2 domains of unequal document lengths
+    orig_dir = tmp_path / "tiny_qwen3_rkl"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=61)
+    q_p8 = tmp_path / "fitq_rkl_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+
+    tok = _ByteChatTok()
+    j_p = tmp_path / "unequal_doms.jsonl"
+    recs = [
+        {"category": "code", "text": "def short_a(): return 1"},
+        {"category": "code", "text": "def short_b(): return 2"},
+        {"category": "code", "text": "def very_long_func(x):\n" + ("    x = x + 1\n" * 12)},
+        {"category": "math", "text": "1 + 1 = 2"},
+        {"category": "math", "text": "2 + 2 = 4"},
+        {"category": "math", "text": "Compute sum: " + (" + ".join(str(i) for i in range(40)))},
+    ]
+    j_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    rep = evaluate_checkpoint(
+        orig_dir, q_p8, [str(j_p)], rows=6, seq_len=256, device="cpu", dtype="fp32", tokenizer=tok, quiet=True
+    )
+    m = rep["metrics"]
+    per_row = rep["per_row"]
+    assert len(per_row) == 6
+    assert all("rev_kl" in r and math.isfinite(r["rev_kl"]) and r["rev_kl"] >= 0.0 for r in per_row)
+
+    # Exact consistency between per_row and overall/per-domain pooled, macro, doc_count, and Kish eff_n
+    toks = np.array([r["tokens"] for r in per_row], dtype=np.float64)
+    kls = np.array([r["kl_mean"] for r in per_row], dtype=np.float64)
+    rkls = np.array([r["rev_kl"] for r in per_row], dtype=np.float64)
+    assert m["kl_mean"] == pytest.approx(float(np.dot(kls, toks) / toks.sum()), rel=1e-9, abs=1e-12)
+    assert m["kl_macro_mean"] == pytest.approx(float(kls.mean()), rel=1e-9, abs=1e-12)
+    assert m["rev_kl_mean"] == pytest.approx(float(np.dot(rkls, toks) / toks.sum()), rel=1e-9, abs=1e-12)
+    assert m["rev_kl_macro_mean"] == pytest.approx(float(rkls.mean()), rel=1e-9, abs=1e-12)
+    assert m["doc_count"] == 6
+    exp_eff_n = float((toks.sum() ** 2) / np.dot(toks, toks))
+    assert m["eff_n"] == pytest.approx(exp_eff_n, rel=1e-9)
+    assert m["eff_n"] < m["doc_count"]  # unequal doc lengths strictly reduce Kish eff_n
+
+    for dom in ("code", "math"):
+        dm = rep["by_domain"][dom]
+        d_rows = [r for r in per_row if r["domain"] == dom]
+        dt = np.array([r["tokens"] for r in d_rows], dtype=np.float64)
+        dk = np.array([r["kl_mean"] for r in d_rows], dtype=np.float64)
+        dr = np.array([r["rev_kl"] for r in d_rows], dtype=np.float64)
+        assert dm["doc_count"] == 3
+        assert dm["kl_macro_mean"] == pytest.approx(float(dk.mean()), rel=1e-9, abs=1e-12)
+        assert dm["rev_kl_mean"] == pytest.approx(float(np.dot(dr, dt) / dt.sum()), rel=1e-9, abs=1e-12)
+        assert dm["rev_kl_macro_mean"] == pytest.approx(float(dr.mean()), rel=1e-9, abs=1e-12)
+        assert dm["eff_n"] == pytest.approx(float((dt.sum() ** 2) / np.dot(dt, dt)), rel=1e-9)
+        assert dm["eff_n"] < dm["doc_count"]
+
+    txt = format_eval_report(rep)
+    assert "Forward KL (macro):" in txt
+    assert "Reverse KL (mean):" in txt
+    assert "KL macro" in txt
+    assert "RevKL" in txt
+    assert "Docs" in txt
+
+
+def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
+    """Default rows=48 (8/domain), --preset fast=24 (4/domain), --preset full=180 (30/domain),
+    explicit --rows override works, and combining --preset with --rows refuses loudly."""
+    from fitq.eval import (
+        DEFAULT_EVAL_ROWS,
+        EVAL_PRESETS,
+        EvalError,
+        _load_eval_tokens,
+        build_parser,
+        main as eval_main,
+        resolve_eval_rows,
+    )
+    from fitq.text.ingest import DEFAULT_EVAL_DOMAIN_WEIGHTS, default_eval_source
+
+    assert DEFAULT_EVAL_ROWS == 48
+    assert EVAL_PRESETS == {"fast": 24, "full": 180}
+
+    assert resolve_eval_rows(None, None) == 48
+    assert resolve_eval_rows(None, "fast") == 24
+    assert resolve_eval_rows(None, "full") == 180
+    assert resolve_eval_rows(12, None) == 12
+
+    # Planted fault: combining --preset and --rows MUST raise EvalError and CLI MUST return non-zero
+    with pytest.raises(EvalError, match="Cannot combine --preset"):
+        resolve_eval_rows(12, "fast")
+    with pytest.raises(EvalError, match="Cannot combine --preset"):
+        resolve_eval_rows(180, "full")
+    with pytest.raises(EvalError, match="Unsupported --preset"):
+        resolve_eval_rows(None, "bogus")
+
+    p = build_parser()
+    a_def = p.parse_args(["--orig", "m", "--quant", "q"])
+    assert a_def.rows is None and a_def.preset is None
+    assert resolve_eval_rows(a_def.rows, a_def.preset) == 48
+    a_fast = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "fast"])
+    assert resolve_eval_rows(a_fast.rows, a_fast.preset) == 24
+    a_full = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "full"])
+    assert resolve_eval_rows(a_full.rows, a_full.preset) == 180
+
+    rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--preset", "fast", "--rows", "16"])
+    assert rc_conflict != 0
+
+    # Verify bundled default_eval.jsonl.gz draws exact equal counts per domain for fast (4), default (8), full (30)
+    def_src = default_eval_source()
+    assert def_src is not None
+    tok = _ByteChatTok()
+    for preset_name, expected_total, expected_per_dom in (
+        ("fast", 24, 4),
+        (None, 48, 8),
+        ("full", 180, 30),
+    ):
+        n_rows = resolve_eval_rows(None, preset_name)
+        _, _, _, info = _load_eval_tokens(
+            [def_src],
+            tmp_path,
+            max_rows=n_rows,
+            seq_len=2048,
+            domain_weights=dict(DEFAULT_EVAL_DOMAIN_WEIGHTS),
+            score_tokens="all",
+            tokenizer=tok,
+        )
+        assert info["rows"] == expected_total
+        assert len(info["domains"]) == 6
+        assert all(cnt == expected_per_dom for cnt in info["domains"].values())
+
+
+def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
+    """fitq eval-compare computes exact paired stats/CI/Wilcoxon/worst-3/domains and refuses all mismatches."""
+    import numpy as np
+    from fitq.cli import main as cli_main
+    from fitq.eval_compare import (
+        EvalCompareError,
+        compare_eval_reports,
+        format_compare_report,
+        wilcoxon_signed_rank,
+    )
+
+    def _mk_report(
+        rows_data: list[dict],
+        *,
+        sha: str | None = "a" * 64,
+        score_mode: str = "auto",
+    ) -> dict:
+        rep: dict = {
+            "format": "fitq-eval/1",
+            "score_tokens_mode": score_mode,
+            "per_row": rows_data,
+        }
+        if sha is not None:
+            rep["text"] = {"trimmed_ids_sha256": sha, "rows": len(rows_data)}
+        return rep
+
+    base_rows = [
+        {"row": i, "domain": "code" if i < 6 else "math", "tokens": 100 + 20 * (i % 3), "kl_mean": 0.05 + 0.01 * i, "rev_kl": 0.06 + 0.01 * i}
+        for i in range(12)
+    ]
+    base_rep = _mk_report(base_rows)
+
+    # 1. Identical JSONs -> 0.00% delta, CI [0, 0], ratio 1.0, p=1.0, 0 wins/losses, 0 worst regressed
+    res_id = compare_eval_reports(base_rep, json.loads(json.dumps(base_rep)), n_boot=2000, seed=0)
+    assert res_id["pooled"]["delta_pct"] == pytest.approx(0.0, abs=1e-12)
+    assert res_id["pooled"]["ratio"] == pytest.approx(1.0, abs=1e-12)
+    assert res_id["pooled"]["delta_pct_ci95"] == [0.0, 0.0]
+    assert res_id["macro"]["delta_pct"] == pytest.approx(0.0, abs=1e-12)
+    assert res_id["macro"]["delta_pct_ci95"] == [0.0, 0.0]
+    assert res_id["rev_kl"]["pooled"]["delta_pct"] == pytest.approx(0.0, abs=1e-12)
+    assert res_id["rev_kl"]["pooled"]["delta_pct_ci95"] == [0.0, 0.0]
+    assert res_id["wilcoxon"]["p_value"] == pytest.approx(1.0)
+    assert res_id["wilcoxon"]["n_nonzero"] == 0
+    assert res_id["docs"]["improved"] == 0
+    assert res_id["docs"]["regressed"] == 0
+    assert res_id["docs"]["tied"] == 12
+    assert res_id["docs"]["paired_median_ratio"] == pytest.approx(1.0)
+    assert res_id["worst_regressed"] == []
+
+    # 2. Synthetic uniform -20% improvement -> exact delta, exact CI [-20, -20], exact Wilcoxon p = 2 / 2^12
+    cand_imp_rows = [
+        {**r, "kl_mean": r["kl_mean"] * 0.80, "rev_kl": r["rev_kl"] * 0.75}
+        for r in base_rows
+    ]
+    res_imp = compare_eval_reports(base_rep, _mk_report(cand_imp_rows), n_boot=2000, seed=0)
+    assert res_imp["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["pooled"]["ratio"] == pytest.approx(0.80, abs=1e-9)
+    assert res_imp["pooled"]["delta_pct_ci95"][0] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["pooled"]["delta_pct_ci95"][1] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["macro"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["macro"]["delta_pct_ci95"][0] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["macro"]["delta_pct_ci95"][1] == pytest.approx(-20.0, abs=1e-9)
+    assert res_imp["rev_kl"]["pooled"]["delta_pct"] == pytest.approx(-25.0, abs=1e-9)
+    assert res_imp["rev_kl"]["macro"]["delta_pct"] == pytest.approx(-25.0, abs=1e-9)
+    assert res_imp["wilcoxon"]["method"] == "exact"
+    assert res_imp["wilcoxon"]["p_value"] == pytest.approx(2.0 / (1 << 12), rel=1e-12)
+    assert res_imp["docs"]["improved"] == 12
+    assert res_imp["docs"]["regressed"] == 0
+    assert res_imp["docs"]["paired_median_ratio"] == pytest.approx(0.80, abs=1e-9)
+    assert res_imp["worst_regressed"] == []
+    assert sorted(res_imp["by_domain"].keys()) == ["code", "math"]
+    assert res_imp["by_domain"]["code"]["improved"] == 6
+    assert res_imp["by_domain"]["math"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+
+    # 3. Mixed case: 8 improved, 4 regressed (with clear worst-3 ordering) & deterministic seed
+    cand_mix_rows = []
+    reg_deltas = {2: 0.04, 5: 0.09, 7: 0.02, 11: 0.15}
+    for r in base_rows:
+        rid = r["row"]
+        if rid in reg_deltas:
+            cand_mix_rows.append({**r, "kl_mean": r["kl_mean"] + reg_deltas[rid], "rev_kl": r["rev_kl"] + reg_deltas[rid] * 1.5})
+        else:
+            cand_mix_rows.append({**r, "kl_mean": r["kl_mean"] * 0.85, "rev_kl": r["rev_kl"] * 0.85})
+    res_mix1 = compare_eval_reports(base_rep, _mk_report(cand_mix_rows), n_boot=2000, seed=42)
+    res_mix2 = compare_eval_reports(base_rep, _mk_report(cand_mix_rows), n_boot=2000, seed=42)
+    assert res_mix1 == res_mix2  # deterministic bootstrap
+    assert res_mix1["docs"]["improved"] == 8
+    assert res_mix1["docs"]["regressed"] == 4
+    assert [w["row"] for w in res_mix1["worst_regressed"]] == [11, 5, 2]
+    assert res_mix1["worst_regressed"][0]["delta_kl"] == pytest.approx(0.15, abs=1e-12)
+
+    # 4. Exact & large-N Wilcoxon signed-rank checks (pure numpy/stdlib)
+    w5 = wilcoxon_signed_rank(np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
+    assert w5["method"] == "exact" and w5["p_value"] == pytest.approx(2.0 / 32.0)
+    w_ties = wilcoxon_signed_rank(np.array([1.0, 1.0, 2.0, 3.0]))
+    assert w_ties["method"] == "exact" and w_ties["p_value"] == pytest.approx(2.0 / 16.0)
+    w_large = wilcoxon_signed_rank(-np.linspace(0.01, 0.64, 64))
+    assert w_large["method"] == "normal_approx" and w_large["p_value"] < 1e-6
+
+    # 5. Planted-fault controls: EVERY mismatch MUST refuse with EvalCompareError
+    with pytest.raises(EvalCompareError, match="per_row"):
+        compare_eval_reports({"format": "fitq-eval/1"}, base_rep)
+    with pytest.raises(EvalCompareError, match="Document count mismatch"):
+        compare_eval_reports(base_rep, _mk_report(base_rows[:-1]))
+    with pytest.raises(EvalCompareError, match="trimmed_ids_sha256 mismatch"):
+        compare_eval_reports(base_rep, _mk_report(base_rows, sha="b" * 64))
+    with pytest.raises(EvalCompareError, match="trimmed_ids_sha256 mismatch"):
+        compare_eval_reports(base_rep, _mk_report(base_rows, sha=None))
+    bad_ids = [{**r, "row": r["row"] + 100} for r in base_rows]
+    with pytest.raises(EvalCompareError, match="Document ID set mismatch"):
+        compare_eval_reports(base_rep, _mk_report(bad_ids))
+    bad_tok = [({**r, "tokens": r["tokens"] + 1} if i == 0 else r) for i, r in enumerate(base_rows)]
+    with pytest.raises(EvalCompareError, match="Token count mismatch"):
+        compare_eval_reports(base_rep, _mk_report(bad_tok))
+    bad_dom = [({**r, "domain": "tools"} if i == 0 else r) for i, r in enumerate(base_rows)]
+    with pytest.raises(EvalCompareError, match="Domain mismatch"):
+        compare_eval_reports(base_rep, _mk_report(bad_dom))
+    with pytest.raises(EvalCompareError, match="score_tokens_mode mismatch"):
+        compare_eval_reports(base_rep, _mk_report(base_rows, score_mode="all"))
+
+    # 6. End-to-end CLI subcommand (`fitq eval-compare`) + --json-out + non-zero refusal
+    base_p = tmp_path / "base.json"
+    cand_p = tmp_path / "cand.json"
+    bad_p = tmp_path / "bad.json"
+    out_p = tmp_path / "cmp.json"
+    base_p.write_text(json.dumps(base_rep), encoding="utf-8")
+    cand_p.write_text(json.dumps(_mk_report(cand_mix_rows)), encoding="utf-8")
+    bad_p.write_text(json.dumps(_mk_report(base_rows, sha="c" * 64)), encoding="utf-8")
+
+    capsys.readouterr()
+    rc_ok = cli_main(["eval-compare", str(base_p), str(cand_p), "--json-out", str(out_p)])
+    assert rc_ok == 0
+    captured = capsys.readouterr()
+    assert "FITQ Paired Evaluation Comparison" in captured.out
+    assert "Pooled KL:" in captured.out
+    assert "Macro KL:" in captured.out
+    assert "Reverse KL:" in captured.out
+    assert "Wilcoxon:" in captured.out
+    assert "By Domain:" in captured.out
+    assert "Worst Regressed Docs" in captured.out
+    saved = json.loads(out_p.read_text(encoding="utf-8"))
+    assert saved["format"] == "fitq-eval-compare/1"
+    assert saved["docs"]["improved"] == 8 and saved["docs"]["regressed"] == 4
+    assert "Worst Regressed Docs" in format_compare_report(saved)
+
+    rc_bad = cli_main(["eval-compare", str(base_p), str(bad_p)])
+    assert rc_bad != 0
+    err_cap = capsys.readouterr()
+    assert "trimmed_ids_sha256 mismatch" in err_cap.err

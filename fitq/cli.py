@@ -3,11 +3,12 @@
 """Unified ``fitq`` command-line interface.
 
 Usage:
-    fitq plan [args...]         Preview size, VRAM, KV cache, and bit breakdown (no GPU)
-    fitq quantize [args...]     End-to-end FITQ quantization (single or multi-GPU)
-    fitq eval [args...]         Measure KL divergence, top-1 match, and perplexity vs. original
-    fitq drafter [args...]      Convert a speculative drafter to FITQ
-    fitq verify DIR [args...]   Verify integrity, SHA-256, format compliance, and TP safety
+    fitq plan [args...]             Preview size, VRAM, KV cache, and bit breakdown (no GPU)
+    fitq quantize [args...]         End-to-end FITQ quantization (single or multi-GPU)
+    fitq eval [args...]             Measure KL divergence, top-1 match, and perplexity vs. original
+    fitq eval-compare A B [args...] Paired statistical comparison of two fitq eval JSON reports
+    fitq drafter [args...]          Convert a speculative drafter to FITQ
+    fitq verify DIR [args...]       Verify integrity, SHA-256, format compliance, and TP safety
 """
 from __future__ import annotations
 
@@ -52,6 +53,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.quantize", rest)
     if cmd == "eval":
         return _dispatch_module("fitq.eval", rest)
+    if cmd == "eval-compare":
+        return _dispatch_module("fitq.eval_compare", rest)
     if cmd == "drafter":
         return _dispatch_module("fitq.convert.drafter", rest)
     if cmd == "verify":

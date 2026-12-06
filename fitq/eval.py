@@ -7,7 +7,8 @@ original Hugging Face checkpoint on held-out text, streaming one decoder layer a
 time so arbitrarily large dense or MoE models can be evaluated on a single GPU.
 
 Reported metrics (exact fp32 logits over next-token predictions):
-  - Forward KL divergence D_KL(P_orig || P_quant): mean, p95, p99, max (nats/token)
+  - Forward KL divergence D_KL(P_orig || P_quant): token-weighted mean, equal-row macro mean, p95, p99, max (nats/token)
+  - Reverse KL divergence D_KL(P_quant || P_orig): token-weighted mean, equal-row macro mean, p95, p99, max (nats/token)
   - Top-1 and top-5 argmax agreement vs. the original model
   - High-confidence flip rate (original top-1 probability >= 0.90 and argmax changed)
   - Next-token perplexity (original, quantized, and delta)
@@ -71,6 +72,11 @@ ACTIVATION_ROUTES = ("a8", "a16")
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
 LOW_DOMAIN_TOKENS = 8192
 DEFAULT_TEACHER_NOISE_ROWS = 12
+DEFAULT_EVAL_ROWS = 48
+EVAL_PRESETS: dict[str, int] = {
+    "fast": 24,   # 4 docs/domain across the 6 bundled domains
+    "full": 180,  # 30 docs/domain across the 6 bundled domains
+}
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
     ("2K-8K", 2048, 8192),
@@ -83,6 +89,36 @@ _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
 
 class EvalError(ValueError):
     """Raised on invalid eval inputs, mismatched checkpoints, or non-finite logits."""
+
+
+def resolve_eval_rows(rows: int | None, preset: str | None) -> int:
+    """Resolve evaluation row count from explicit ``--rows`` or ``--preset`` (mutually exclusive)."""
+    if preset is not None:
+        p_key = str(preset).strip().lower()
+        if p_key not in EVAL_PRESETS:
+            raise EvalError(
+                f"Unsupported --preset {preset!r}: expected one of {tuple(EVAL_PRESETS.keys())}"
+            )
+        if rows is not None:
+            raise EvalError(
+                f"Cannot combine --preset {p_key!r} with explicit --rows {rows}; specify one or the other."
+            )
+        return int(EVAL_PRESETS[p_key])
+    eff_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
+    if eff_rows < 1:
+        raise EvalError(f"--rows must be >= 1, got {eff_rows}")
+    return eff_rows
+
+
+def _kish_eff_n(weights: np.ndarray) -> float:
+    """Kish effective sample size ``(sum w)^2 / sum(w^2)`` over positive row token counts."""
+    w = np.asarray(weights, dtype=np.float64)
+    w = w[w > 0]
+    if w.size == 0:
+        return 0.0
+    s = float(w.sum())
+    sq = float(np.dot(w, w))
+    return (s * s) / sq if sq > 0.0 else 0.0
 
 
 def _free_vram_bytes(dev: torch.device | None) -> int:
@@ -1218,9 +1254,21 @@ def _compute_logit_tensors(
     *,
     mask: torch.Tensor | None = None,
     hc_threshold: float = 0.90,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     """Compute per-token metric tensors on-device (zero per-chunk GPU->CPU syncs).
 
+    Computes both forward KL ``D_KL(P || Q)`` and exact full-vocab reverse KL
+    ``D_KL(Q || P)`` from the same ``log_p`` / ``log_q`` tensors with zero extra forward passes.
     When ``mask`` (1D bool ``[T]``) is provided, masked-out positions (``False``) are zeroed and
     excluded from finiteness/non-negativity checks so padded or non-scored tokens cannot corrupt metrics.
     """
@@ -1243,13 +1291,27 @@ def _compute_logit_tensors(
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
+    q = log_q.exp()
 
     kl_raw = (p * (log_p - log_q)).sum(dim=-1)
+    rev_kl_raw = (q * (log_q - log_p)).sum(dim=-1)
     if m_dev is not None:
-        neg_ok = torch.where(m_dev, kl_raw >= -1e-3, torch.ones_like(m_dev)).all()
+        val_ok = (
+            torch.isfinite(kl_raw)
+            & torch.isfinite(rev_kl_raw)
+            & (kl_raw >= -1e-3)
+            & (rev_kl_raw >= -1e-3)
+        )
+        neg_ok = torch.where(m_dev, val_ok, torch.ones_like(m_dev)).all()
     else:
-        neg_ok = kl_raw.min() >= -1e-3
+        neg_ok = (
+            torch.isfinite(kl_raw).all()
+            & torch.isfinite(rev_kl_raw).all()
+            & (kl_raw.min() >= -1e-3)
+            & (rev_kl_raw.min() >= -1e-3)
+        )
     kl_tok = kl_raw.clamp_min(0.0)
+    rev_kl_tok = rev_kl_raw.clamp_min(0.0)
 
     orig_top1_val, orig_top1_idx = p.max(dim=-1)
     quant_top1_idx = log_q.argmax(dim=-1)
@@ -1269,6 +1331,7 @@ def _compute_logit_tensors(
     if m_dev is not None:
         z_f = torch.zeros_like(kl_tok)
         kl_tok = torch.where(m_dev, kl_tok, z_f)
+        rev_kl_tok = torch.where(m_dev, rev_kl_tok, z_f)
         top1_hit_tok = top1_hit_tok & m_dev
         top5_hit_tok = top5_hit_tok & m_dev
         hc_mask = hc_mask & m_dev
@@ -1276,7 +1339,7 @@ def _compute_logit_tensors(
         nll_orig_tok = torch.where(m_dev, nll_orig_tok, z_f)
         nll_quant_tok = torch.where(m_dev, nll_quant_tok, z_f)
 
-    return kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, (fin_ok & neg_ok)
+    return kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, (fin_ok & neg_ok)
 
 
 def compute_logit_metrics(
@@ -1286,7 +1349,7 @@ def compute_logit_metrics(
     *,
     hc_threshold: float = 0.90,
 ) -> dict:
-    """Compute exact fp32 next-token KL, top-1/top-5 match, high-confidence flips, and NLL sums.
+    """Compute exact fp32 next-token forward/reverse KL, top-1/top-5 match, high-confidence flips, and NLL sums.
 
     Args:
         orig_logits:  [T, V] float32 logits from the reference model.
@@ -1302,13 +1365,14 @@ def compute_logit_metrics(
     if not bool(torch.isfinite(quant_logits).all()):
         raise EvalError("Non-finite (NaN/Inf) logits produced by quantized model")
 
-    kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, ok = _compute_logit_tensors(
+    kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, ok = _compute_logit_tensors(
         orig_logits, quant_logits, target_ids, hc_threshold=hc_threshold
     )
     if not bool(ok.item()):
         raise EvalError("Unexpected negative or non-finite KL divergence")
 
     kl_np = kl_tok.detach().cpu().numpy().astype(np.float64)
+    rev_kl_np = rev_kl_tok.detach().cpu().numpy().astype(np.float64)
     top1_np = top1_hit_tok.detach().cpu().numpy().astype(np.bool_)
     top5_np = top5_hit_tok.detach().cpu().numpy().astype(np.bool_)
     hc_mask_np = hc_mask.detach().cpu().numpy().astype(np.bool_)
@@ -1318,6 +1382,7 @@ def compute_logit_metrics(
 
     return {
         "kl_per_token": kl_np,
+        "rev_kl_per_token": rev_kl_np,
         "top1_per_token": top1_np,
         "top5_per_token": top5_np,
         "hc_mask_per_token": hc_mask_np,
@@ -1343,6 +1408,7 @@ def _summarize_token_slice(
     nll_orig: np.ndarray,
     nll_quant: np.ndarray,
     *,
+    rev_kl: np.ndarray | None = None,
     mask: np.ndarray | None = None,
     hc_threshold: float = 0.90,
 ) -> dict:
@@ -1350,6 +1416,7 @@ def _summarize_token_slice(
     if mask is not None:
         m_flat = mask.reshape(-1).astype(np.bool_, copy=False)
         kl_flat = kl.reshape(-1)[m_flat]
+        rev_kl_flat = rev_kl.reshape(-1)[m_flat] if rev_kl is not None else None
         top1_flat = top1.reshape(-1)[m_flat]
         top5_flat = top5.reshape(-1)[m_flat]
         hc_mask_flat = hc_mask.reshape(-1)[m_flat]
@@ -1358,6 +1425,7 @@ def _summarize_token_slice(
         nll_q_flat = nll_quant.reshape(-1)[m_flat]
     else:
         kl_flat = kl.reshape(-1)
+        rev_kl_flat = rev_kl.reshape(-1) if rev_kl is not None else None
         top1_flat = top1.reshape(-1)
         top5_flat = top5.reshape(-1)
         hc_mask_flat = hc_mask.reshape(-1)
@@ -1379,22 +1447,42 @@ def _summarize_token_slice(
     nll_q_sum = float(nll_q_flat.sum())
     ppl_orig = float(math.exp(min(nll_o_sum / n_tokens, 80.0)))
     ppl_quant = float(math.exp(min(nll_q_sum / n_tokens, 80.0)))
-    for name, val in (
+    checks: list[tuple[str, float]] = [
         ("kl_mean", kl_mean),
         ("kl_p95", kl_p95),
         ("kl_p99", kl_p99),
         ("kl_max", kl_max),
         ("ppl_orig", ppl_orig),
         ("ppl_quant", ppl_quant),
-    ):
+    ]
+    rev_extra: dict[str, float] = {}
+    if rev_kl_flat is not None:
+        rev_kl_mean = float(rev_kl_flat.mean())
+        rev_kl_p95 = float(np.percentile(rev_kl_flat, 95))
+        rev_kl_p99 = float(np.percentile(rev_kl_flat, 99))
+        rev_kl_max = float(rev_kl_flat.max())
+        checks.extend([
+            ("rev_kl_mean", rev_kl_mean),
+            ("rev_kl_p95", rev_kl_p95),
+            ("rev_kl_p99", rev_kl_p99),
+            ("rev_kl_max", rev_kl_max),
+        ])
+        rev_extra = {
+            "rev_kl_mean": rev_kl_mean,
+            "rev_kl_p95": rev_kl_p95,
+            "rev_kl_p99": rev_kl_p99,
+            "rev_kl_max": rev_kl_max,
+        }
+    for name, val in checks:
         if not math.isfinite(val):
             raise EvalError(f"Non-finite evaluation metric {name}={val!r}")
-    return {
+    out: dict[str, Any] = {
         "tokens_evaluated": n_tokens,
         "kl_mean": kl_mean,
         "kl_p95": kl_p95,
         "kl_p99": kl_p99,
         "kl_max": kl_max,
+        **rev_extra,
         "top1_match": top1_hits / n_tokens,
         "top5_match": top5_hits / n_tokens,
         "hc_threshold": hc_threshold,
@@ -1406,6 +1494,7 @@ def _summarize_token_slice(
         "delta_ppl": ppl_quant - ppl_orig,
         "rel_delta_ppl_pct": (100.0 * (ppl_quant - ppl_orig) / ppl_orig) if ppl_orig > 0 else 0.0,
     }
+    return out
 
 
 def _position_buckets(pred_len: int) -> list[tuple[str, int, int]]:
@@ -1465,7 +1554,8 @@ def evaluate_checkpoint(
     quant_model: str | Path,
     text_specs: list[str],
     *,
-    rows: int = 32,
+    rows: int | None = None,
+    preset: str | None = None,
     seq_len: int = 2048,
     batch_size: int | None = None,
     logit_chunk: int = 256,
@@ -1483,6 +1573,7 @@ def evaluate_checkpoint(
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     t0 = time.time()
+    eff_rows = resolve_eval_rows(rows, preset)
     activation = str(activation).strip().lower()
     if activation not in ACTIVATION_ROUTES:
         raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
@@ -1508,7 +1599,7 @@ def evaluate_checkpoint(
     ids, valid_mask, score_mask, text_info = _load_eval_tokens(
         text_specs,
         orig_dir,
-        max_rows=rows,
+        max_rows=eff_rows,
         seq_len=seq_len,
         domain_weights=domain_weights,
         score_tokens=score_mode,
@@ -1779,6 +1870,7 @@ def evaluate_checkpoint(
             raise EvalError("Zero scored tokens evaluated")
 
         kl_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
+        rev_kl_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
         top1_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
         top5_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
         hc_mask_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
@@ -1801,7 +1893,7 @@ def evaluate_checkpoint(
             qh_act = qh_flat.index_select(0, active_idx.to(device=qh_flat.device))
             tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
             total_b = int(oh_act.shape[0])
-            b_kl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], []
+            b_kl, b_rkl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], [], []
             b_ok = torch.tensor(True, device=dev)
             for c0 in range(0, total_b, logit_chunk):
                 c1 = min(total_b, c0 + logit_chunk)
@@ -1811,8 +1903,9 @@ def evaluate_checkpoint(
                     ql = arch.logits(a_h * sc_h, quant_head).float()
                 else:
                     ql = arch.logits(qh_act[c0:c1], quant_head).float()
-                kt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
+                kt, rkt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
                 b_kl.append(kt)
+                b_rkl.append(rkt)
                 b_t1.append(t1)
                 b_t5.append(t5)
                 b_hm.append(hm)
@@ -1824,6 +1917,7 @@ def evaluate_checkpoint(
                 raise EvalError("Non-finite or invalid negative KL divergence encountered in logit evaluation")
             bm_2d = score_mask_np[r0:r1]
             kl_2d[r0:r1][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
+            rev_kl_2d[r0:r1][bm_2d] = torch.cat(b_rkl).detach().cpu().numpy().astype(np.float64)
             top1_2d[r0:r1][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
             top5_2d[r0:r1][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
             hc_mask_2d[r0:r1][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
@@ -1833,6 +1927,7 @@ def evaluate_checkpoint(
 
         # Optional teacher BF16 noise-floor scoring: orig(bs=1) vs orig(eff_bs) on noise_idx
         tn_kl_2d: np.ndarray | None = None
+        tn_rev_kl_2d: np.ndarray | None = None
         tn_top1_2d: np.ndarray | None = None
         tn_top5_2d: np.ndarray | None = None
         tn_hcm_2d: np.ndarray | None = None
@@ -1846,6 +1941,7 @@ def evaluate_checkpoint(
             tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
             if bool(tn_mask_np.any()):
                 tn_kl_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
+                tn_rev_kl_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
                 tn_top1_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
                 tn_top5_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
                 tn_hcm_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
@@ -1869,14 +1965,15 @@ def evaluate_checkpoint(
                     cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
                     tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
                     total_b = int(ref_act.shape[0])
-                    b_kl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], []
+                    b_kl, b_rkl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], [], []
                     b_ok = torch.tensor(True, device=dev)
                     for c0 in range(0, total_b, logit_chunk):
                         c1 = min(total_b, c0 + logit_chunk)
                         ol = arch.logits(ref_act[c0:c1], orig_head).float()
                         ql = arch.logits(cmp_act[c0:c1], orig_head).float()
-                        kt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
+                        kt, rkt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
                         b_kl.append(kt)
+                        b_rkl.append(rkt)
                         b_t1.append(t1)
                         b_t5.append(t5)
                         b_hm.append(hm)
@@ -1888,6 +1985,7 @@ def evaluate_checkpoint(
                         raise EvalError("Non-finite or invalid negative KL divergence encountered in teacher noise-floor evaluation")
                     bm_2d = tn_mask_np[r0:r1]
                     tn_kl_2d[r0:r1][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
+                    tn_rev_kl_2d[r0:r1][bm_2d] = torch.cat(b_rkl).detach().cpu().numpy().astype(np.float64)
                     tn_top1_2d[r0:r1][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
                     tn_top5_2d[r0:r1][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
                     tn_hcm_2d[r0:r1][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
@@ -1896,12 +1994,18 @@ def evaluate_checkpoint(
                     tn_nq_2d[r0:r1][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
 
     overall = _summarize_token_slice(
-        kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d, mask=score_mask_np
+        kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d,
+        rev_kl=rev_kl_2d, mask=score_mask_np,
     )
     n_tokens = overall.pop("tokens_evaluated")
     row_counts = score_mask_np.sum(axis=1)
     active_rows = row_counts > 0
     row_means = (kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
+    row_rev_means = (rev_kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
+    overall["kl_macro_mean"] = float(row_means.mean())
+    overall["rev_kl_macro_mean"] = float(row_rev_means.mean())
+    overall["doc_count"] = int(active_rows.sum())
+    overall["eff_n"] = float(_kish_eff_n(row_counts[active_rows]))
     overall["row_kl_min"] = float(row_means.min())
     overall["row_kl_median"] = float(np.median(row_means))
     overall["row_kl_p90"] = float(np.percentile(row_means, 90))
@@ -1918,6 +2022,7 @@ def evaluate_checkpoint(
             "row": int(r_idx),
             "tokens": int(row_counts[r_idx]),
             "kl_mean": float(row_means[r_pos]),
+            "rev_kl": float(row_rev_means[r_pos]),
         }
         if has_row_cats:
             entry["domain"] = str(row_cats[r_idx])
@@ -1933,9 +2038,16 @@ def evaluate_checkpoint(
                 dm = _summarize_token_slice(
                     kl_2d[idx], top1_2d[idx], top5_2d[idx], hc_mask_2d[idx], hc_flip_2d[idx],
                     nll_o_2d[idx], nll_q_2d[idx],
-                    mask=score_mask_np[idx],
+                    rev_kl=rev_kl_2d[idx], mask=score_mask_np[idx],
                 )
+                dom_active_idx = idx[row_counts[idx] > 0]
+                dom_row_kl = (kl_2d[dom_active_idx] * score_mask_np[dom_active_idx]).sum(axis=1) / row_counts[dom_active_idx]
+                dom_row_rkl = (rev_kl_2d[dom_active_idx] * score_mask_np[dom_active_idx]).sum(axis=1) / row_counts[dom_active_idx]
+                dm["kl_macro_mean"] = float(dom_row_kl.mean())
+                dm["rev_kl_macro_mean"] = float(dom_row_rkl.mean())
                 dm["rows"] = int(idx.size)
+                dm["doc_count"] = int(dom_active_idx.size)
+                dm["eff_n"] = float(_kish_eff_n(row_counts[dom_active_idx]))
                 dm["low_sample_warning"] = bool(dm["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
                 by_domain[cat] = dm
 
@@ -1945,7 +2057,8 @@ def evaluate_checkpoint(
         assert tn_top1_2d is not None and tn_top5_2d is not None and tn_hcm_2d is not None
         assert tn_hcf_2d is not None and tn_no_2d is not None and tn_nq_2d is not None
         tn_sum = _summarize_token_slice(
-            tn_kl_2d, tn_top1_2d, tn_top5_2d, tn_hcm_2d, tn_hcf_2d, tn_no_2d, tn_nq_2d, mask=tn_mask_np
+            tn_kl_2d, tn_top1_2d, tn_top5_2d, tn_hcm_2d, tn_hcf_2d, tn_no_2d, tn_nq_2d,
+            rev_kl=tn_rev_kl_2d, mask=tn_mask_np,
         )
         # Also compute quant KL on the exact same noise_idx subset for an exact apples-to-apples ratio!
         q_sub_mask = score_mask_np[noise_idx]
@@ -1970,6 +2083,7 @@ def evaluate_checkpoint(
                 tdm = _summarize_token_slice(
                     tn_kl_2d[sub_i], tn_top1_2d[sub_i], tn_top5_2d[sub_i],
                     tn_hcm_2d[sub_i], tn_hcf_2d[sub_i], tn_no_2d[sub_i], tn_nq_2d[sub_i],
+                    rev_kl=tn_rev_kl_2d[sub_i] if tn_rev_kl_2d is not None else None,
                     mask=tn_mask_np[sub_i],
                 )
                 tdm["rows"] = int(sub_i.size)
@@ -1991,7 +2105,7 @@ def evaluate_checkpoint(
                 kl_2d[:, lo:hi], top1_2d[:, lo:hi], top5_2d[:, lo:hi],
                 hc_mask_2d[:, lo:hi], hc_flip_2d[:, lo:hi],
                 nll_o_2d[:, lo:hi], nll_q_2d[:, lo:hi],
-                mask=sub_mask,
+                rev_kl=rev_kl_2d[:, lo:hi], mask=sub_mask,
             )
             pm["pos_start"] = lo
             pm["pos_end"] = hi
@@ -2019,6 +2133,8 @@ def evaluate_checkpoint(
         "metrics": overall,
         "elapsed_s": round(time.time() - t0, 2),
     }
+    if preset is not None:
+        report["preset"] = str(preset).strip().lower()
     if teacher_noise_report is not None:
         report["teacher_noise_floor"] = teacher_noise_report
     if eval_warnings:
@@ -2054,6 +2170,27 @@ def format_eval_report(r: dict) -> str:
         "-" * 72,
         f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
     ]
+    if "kl_macro_mean" in m:
+        doc_n = m.get("doc_count", r.get("text", {}).get("rows"))
+        eff_n = m.get("eff_n")
+        if isinstance(doc_n, (int, float)) and isinstance(eff_n, (int, float)):
+            doc_s = f"  (docs={int(doc_n)}, eff_n={eff_n:.1f})"
+        elif isinstance(doc_n, (int, float)):
+            doc_s = f"  (docs={int(doc_n)})"
+        else:
+            doc_s = ""
+        lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
+    if "rev_kl_mean" in m:
+        rmac = m.get("rev_kl_macro_mean")
+        parts: list[str] = []
+        if isinstance(rmac, (int, float)):
+            parts.append(f"macro={rmac:.6f}")
+        if isinstance(m.get("rev_kl_p95"), (int, float)):
+            parts.append(f"p95={m['rev_kl_p95']:.4f}")
+        if isinstance(m.get("rev_kl_max"), (int, float)):
+            parts.append(f"max={m['rev_kl_max']:.4f}")
+        suffix = f"  ({', '.join(parts)})" if parts else ""
+        lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok{suffix}")
     tn = r.get("teacher_noise_floor")
     if isinstance(tn, dict):
         ratio_val = tn.get("quant_to_floor_kl_ratio")
@@ -2080,13 +2217,20 @@ def format_eval_report(r: dict) -> str:
         lines.append("  By Domain:")
         if has_tn_dom:
             lines.append(
-                f"  {'Domain':<14s} {'Tokens':>8s} {'KL mean':>10s} {'BF16 floor':>15s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}"
+                f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} "
+                f"{'BF16 floor':>14s} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
             )
         else:
-            lines.append(f"  {'Domain':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}")
+            lines.append(
+                f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} "
+                f"{'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
+            )
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
+            docs_n = int(dm.get("doc_count", dm.get("rows", 0)))
+            kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
+            rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
             if has_tn_dom:
                 td = tn_dom.get(cat)  # type: ignore[union-attr]
                 if isinstance(td, dict):
@@ -2095,13 +2239,13 @@ def format_eval_report(r: dict) -> str:
                 else:
                     fl_s = "-"
                 lines.append(
-                    f"  {cat:<14s} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>10.6f} {fl_s:>15s} "
-                    f"{dm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {dm['rel_delta_ppl_pct']:>+7.2f}%"
+                    f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s} "
+                    f"{fl_s:>14s} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
                 )
             else:
                 lines.append(
-                    f"  {cat:<16s} {dm['tokens_evaluated']:>9,d} {dm['kl_mean']:>10.6f} "
-                    f"{dm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {dm['rel_delta_ppl_pct']:>+7.2f}%"
+                    f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s} "
+                    f"{dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
                 )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)
@@ -2150,7 +2294,21 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SPEC",
         help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance",
     )
-    p.add_argument("--rows", type=int, default=32, help="Number of evaluation rows / documents (default: 32)")
+    p.add_argument(
+        "--preset",
+        choices=list(EVAL_PRESETS.keys()),
+        default=None,
+        help=(
+            "Evaluation row preset (mutually exclusive with --rows): "
+            "fast (24 rows / 4 per bundled domain) or full (180 rows / 30 per bundled domain)"
+        ),
+    )
+    p.add_argument(
+        "--rows",
+        type=int,
+        default=None,
+        help=f"Number of evaluation rows / documents (default: {DEFAULT_EVAL_ROWS} / 8 per bundled domain when --preset is not set)",
+    )
     p.add_argument("--seq-len", type=int, default=2048, help="Maximum sequence length per row (default: 2048)")
     p.add_argument(
         "--score-tokens",
@@ -2223,6 +2381,7 @@ def main(argv: list[str] | None = None) -> int:
             a.quant,
             text_specs,
             rows=a.rows,
+            preset=a.preset,
             seq_len=a.seq_len,
             batch_size=a.batch_size,
             logit_chunk=a.logit_chunk,
