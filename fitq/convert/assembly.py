@@ -149,6 +149,10 @@ def assemble_and_write(
             atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
             if on_head_done is not None:
                 on_head_done()
+    from fitq.convert.enc.pmvit import clear_workspaces
+    clear_workspaces()
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
     # Only functions of the inputs go into the file (identical conversions produce identical files);
     # host, GPU, and timings go into the work directory's run.json.
     stats = {k: {kk: vv for kk, vv in v.items() if kk != "sec"} for k, v in (state["stats"] | ends["stats"]).items()}

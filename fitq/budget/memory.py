@@ -648,7 +648,8 @@ def drafter_footprint_gib(
 ) -> float:
     """Per-card VRAM footprint (GiB) of an optional speculative drafter:
       - 'none' / None -> 0.0
-      - 't6'          -> compact FITQ 1.0 t6 drafter (~0.55 GiB for ~2k hidden, ~1.20 GiB for ~4k+ hidden) + 0.039 GiB/user
+      - 'plain8'      -> default FITQ 1.0 unrotated plain8 drafter (~0.49 GiB for ~2k hidden, ~1.25 GiB for ~4k+ hidden) + 0.039 GiB/user
+      - 't6'          -> compact FITQ 1.0 t6 drafter (~0.38 GiB for ~2k hidden, ~0.95 GiB for ~4k+ hidden) + 0.039 GiB/user
       - 'bf16'        -> unquantized BF16 drafter (~1.10 GiB for ~2k hidden, ~2.40 GiB for ~4k+ hidden) + 0.039 GiB/user
       - numeric/size  -> explicit per-card GiB (e.g. '1.2GB', '1.5GiB', '1.2')
     """
@@ -662,8 +663,11 @@ def drafter_footprint_gib(
     if s in ("", "none", "off", "0"):
         return 0.0
     large = hidden_size >= 3584
+    if s == "plain8":
+        base = 1.25 if large else 0.49
+        return base + 0.039 * max(1, int(users))
     if s == "t6":
-        base = 1.20 if large else 0.55
+        base = 0.95 if large else 0.38
         return base + 0.039 * max(1, int(users))
     if s == "bf16":
         base = 2.40 if large else 1.10

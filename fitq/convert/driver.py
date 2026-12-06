@@ -56,6 +56,19 @@ def log(msg):
 class Budget(Exception):
     pass
 
+
+def resolve_moe_cover_stop_at(moe_cover_n: int | None, coverage: str | None, d_in: int) -> int:
+    """Resolve per-expert coverage token floor ``stop_at`` for MoE calibration capture.
+
+    Explicit ``--moe-cover-n N`` always wins. Otherwise uses ``2 * d_in`` (matching ``layer.py``'s
+    shrink-blend constant ``covN = 2 * D``), with a 256-token floor under ``--coverage auto`` so
+    real models (``d_in >= 256``) never stop prematurely at 256 while tiny synthetic models keep >= 256.
+    """
+    if moe_cover_n is not None:
+        return int(moe_cover_n)
+    target = 2 * int(d_in)
+    return max(256, target) if coverage == "auto" else target
+
 from fitq.convert.assembly import _cleanup_work_after_verify, assemble_and_write, encode_tables, table_key
 from fitq.convert.cli_args import (
     CHUNKING,
@@ -1805,7 +1818,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
             if p_ord < ai_cur:
                 capshard.cleanup_accum(p)
                 shutil.rmtree(p, ignore_errors=True)
-        stop_at = (a.moe_cover_n or (256 if a.coverage == "auto" else 2 * ex.gate_up_proj.shape[2])) if ex is not None and "pool" in streams else None
+        stop_at = (resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])
+                   if ex is not None and "pool" in streams else None)
         want_up = bool(up_on and a.upstream_stages == "layer" and l in todo
                        and not (work / "layers" / f"L{l:03d}.pt").exists())
         d = capshard.layer_dir(shard_root, l, app)
@@ -2317,7 +2331,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                         if "pool" in streams:
                             if recd is not None:
                                 n_base, ntok_base = recd.counts.clone(), recd.ntok
-                                recd.stop_at = a.moe_cover_n or (256 if a.coverage == "auto" else 2 * ex.gate_up_proj.shape[2])
+                                recd.stop_at = resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])
                             _ps = prof.start("capture.pool")
                             run(streams["pool"], a.calib_bs)
                             prof.stop(_ps)
@@ -2330,7 +2344,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                                     log(f"  {warn}")
                                 # (looped: one coverage record per application, the top-up counts each on its own)
                         elif recd is not None:
-                            floor_n = a.moe_cover_n or (256 if a.coverage == "auto" else 2 * ex.gate_up_proj.shape[2])
+                            floor_n = resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])
                             cs = cover_summary(recd.counts, recd.counts, floor_n, recd.ntok, recd.ntok)
                             warn = format_coverage_warning(cs, f"{l}.a{ai}" if looped else str(l))
                             if warn:
@@ -2474,6 +2488,10 @@ def main(argv=None, *, hout_legacy: str | None = None):
     if qual.on:
         with clock.phase("other"):
             qual.advance(arch, qual_held, qual_recs, dev)
+    from fitq.convert.enc.pmvit import clear_workspaces
+    clear_workspaces()
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
     if a.dense_only:
         set_phase(RunPhase.DENSE_CHECKED)
         log(f"--dense-only: layers {a.layers} checked (work/quality.json), no file written")
@@ -2552,6 +2570,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         save_state()
         del m, exm, hooks, recd, records
         gc.collect()   # see the layer loop
+        clear_workspaces()
         if dev.startswith("cuda"):
             torch.cuda.empty_cache()
     # ---- host-side lookup tables (PLE / Engram) and final container assembly

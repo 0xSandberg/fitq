@@ -1034,11 +1034,231 @@ def test_qwen4_moe_settings_and_automap_source_files(tmp_path):
     assert "encoding_qwen4.py" in sf
 
 
+def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
+    """Bug 1: fitq quantize passes --moe-cover-cap and --moe-cover-n so >128-row coverage pools are never
+    truncated by driver.py's default cap 2.0, and stop_at aligns with d_in / --moe-cover-n."""
+    import numpy as np
+    from safetensors.numpy import save_file
+    from fitq import quantize as fq
+    from fitq.convert.driver import resolve_moe_cover_stop_at
+
+    # Synthetic MoE model with E=256, top_k=8, hidden_size=2048 -> _auto_moe_coverage_rows = 256 (> 128 base)
+    m = tmp_path / "moe_256e"
+    m.mkdir()
+    (m / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "architectures": ["Qwen3MoeForCausalLM"],
+                "num_hidden_layers": 1,
+                "hidden_size": 2048,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 512,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "vocab_size": 256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    tensors = {
+        "model.embed_tokens.weight": np.zeros((256, 32), dtype=np.float16),
+        "model.norm.weight": np.ones((32,), dtype=np.float16),
+        "lm_head.weight": np.zeros((256, 32), dtype=np.float16),
+        "model.layers.0.input_layernorm.weight": np.ones((32,), dtype=np.float16),
+        "model.layers.0.post_attention_layernorm.weight": np.ones((32,), dtype=np.float16),
+        "model.layers.0.self_attn.q_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.self_attn.k_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.self_attn.v_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.self_attn.o_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.mlp.gate.weight": np.zeros((4, 32), dtype=np.float16),
+        "model.layers.0.mlp.experts.0.gate_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.mlp.experts.0.up_proj.weight": np.zeros((32, 32), dtype=np.float16),
+        "model.layers.0.mlp.experts.0.down_proj.weight": np.zeros((32, 32), dtype=np.float16),
+    }
+    save_file(tensors, str(m / "model.safetensors"))
+
+    def _arg_val(argv: list[str], flag: str) -> str:
+        assert flag in argv, f"missing {flag} in {argv}"
+        return argv[argv.index(flag) + 1]
+
+    # Case 1: Auto-sized coverage pool (128 base + 256 extra)
+    a1 = fq.parser().parse_args(["--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out1"), "--device", "cpu", "--dry-run"])
+    plan1 = fq.build_plan(a1)
+    ing1 = next(s for s in plan1["stages"] if s["name"] == "ingest")["config"]
+    conv1 = next(s for s in plan1["stages"] if s["name"] == "convert")["argv"]
+    assert ing1["rows"] == 128 and ing1["extra_coverage_rows"] == 256
+    cap1 = float(_arg_val(conv1, "--moe-cover-cap"))
+    # Driver slicing formula: extra = int(round((cap - 1.0) * calib_n))
+    assert int(round((cap1 - 1.0) * 128)) == 256
+    # Planted control: default cap=2.0 would have truncated 256 -> 128!
+    assert int(round((2.0 - 1.0) * 128)) == 128 < 256
+    assert int(_arg_val(conv1, "--moe-cover-n")) == 4096
+
+    # Case 2: Explicit --coverage-rows 300 with --calib-rows 128
+    a2 = fq.parser().parse_args([
+        "--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out2"),
+        "--calib-rows", "128", "--coverage-rows", "300", "--device", "cpu", "--dry-run",
+    ])
+    plan2 = fq.build_plan(a2)
+    conv2 = next(s for s in plan2["stages"] if s["name"] == "convert")["argv"]
+    cap2 = float(_arg_val(conv2, "--moe-cover-cap"))
+    assert int(round((cap2 - 1.0) * 128)) == 300
+    assert int(_arg_val(conv2, "--moe-cover-n")) == 4096
+
+    # Case 3: Prebuilt calibration directory with base_rows=128 and total rows=384 (256 extra)
+    pre = tmp_path / "prebuilt_calib"
+    pre.mkdir()
+    torch.save(torch.zeros((384, 32), dtype=torch.int64), pre / "tokens.pt")
+    (pre / "manifest.json").write_text(
+        json.dumps({"format": "fitq-calib/1", "rows": 384, "base_rows": 128, "extra_coverage_rows": 256, "seq_len": 32}),
+        encoding="utf-8",
+    )
+    a3 = fq.parser().parse_args([
+        "--model", str(m), "--text", str(pre), "--bpw", "4.0", "--out", str(tmp_path / "out3"),
+        "--device", "cpu", "--dry-run",
+    ])
+    plan3 = fq.build_plan(a3)
+    conv3 = next(s for s in plan3["stages"] if s["name"] == "convert")["argv"]
+    cap3 = float(_arg_val(conv3, "--moe-cover-cap"))
+    assert int(round((cap3 - 1.0) * 128)) == 256
+    assert int(_arg_val(conv3, "--moe-cover-n")) == 4096
+
+    # Verify stop_at helper alignment with d_in and explicit moe_cover_n
+    assert resolve_moe_cover_stop_at(None, "auto", 64) == 256
+    assert resolve_moe_cover_stop_at(None, "auto", 512) == 1024
+    assert resolve_moe_cover_stop_at(None, "auto", 2048) == 4096
+    assert resolve_moe_cover_stop_at(777, "auto", 2048) == 777
 
 
+def test_syav_fast_k2048_reachable_on_99kib_consumer_gpus(monkeypatch):
+    """Bug 2: syav_fast-eligible SyAv codes (t2/t2p5/t3) reach K=2048 on 99 KiB consumer GPUs,
+    while non-syav_fast modes retain the 1024 clamp below 115 KiB opt-in SMEM."""
+    import copy
+    import types
+    from fitq.format.codes import CodeChoice
+
+    def _mock_optin(optin_bytes: int):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev: types.SimpleNamespace(shared_memory_per_block_optin=optin_bytes),
+        )
+
+    _mock_optin(99 * 1024)  # 101,376 bytes: sm_86 / sm_89 / sm_120 consumer GPUs
+    for cname in ("t2", "t2p5", "t3"):
+        pm = CodeChoice(cname, snapshot="1.0").pm
+        assert pm.syav_fast_ok() is True, f"{cname} must be syav_fast-eligible"
+        assert pm.fast32_max() == 2048, f"{cname} fast32_max must be 2048 on 99 KiB GPU"
+        assert pm.pass_kernel(2048) == "pmfast32", f"{cname} K=2048 must route to pmfast32 on 99 KiB GPU"
+
+    # Planted control 1: non-zero M2 disables syav_fast -> must stay clamped to 1024 on 99 KiB GPU
+    pm_ctrl = copy.deepcopy(CodeChoice("t2", snapshot="1.0").pm)
+    pm_ctrl.es5["M2"] = 0x1
+    assert pm_ctrl.syav_fast_ok() is False
+    assert pm_ctrl.fast32_max() == 1024
+    assert pm_ctrl.pass_kernel(2048) == "pm_viterbi"
+
+    # Same planted control reaches 2048 on >= 115 KiB datacenter GPU (e.g. 163 KiB sm_80)
+    _mock_optin(163 * 1024)
+    assert pm_ctrl.fast32_max() == 2048
+
+    # Planted control 2: sub-80 KiB GPU safely clamps even syav_fast codes to 1024
+    _mock_optin(64 * 1024)
+    assert CodeChoice("t2", snapshot="1.0").pm.fast32_max() == 1024
 
 
+def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp_path, monkeypatch):
+    """Bug 3 + VRAM hygiene: fitq drafter defaults to unrotated plain8 (rot_in=1), memory.py/plan.py
+    support plain8 drafter preset, and pmvit.clear_workspaces() safely clears loaded extensions."""
+    import types
+    from safetensors.torch import save_file
+    from fitq import plan as fq_plan
+    from fitq.budget import memory as mem
+    from fitq.convert.enc import pmvit
+    from fitq.convert.runtime import build as rt_build
 
+    names = {"layers": "model.layers.", "experts": "mlp.experts",
+             "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"}
+    tgt = tmp_path / "target.fitq"
+    hx.write(
+        tgt,
+        [ExactTensor(name="lm_head.weight", tensor=torch.ones(16, 16, dtype=torch.bfloat16), role="head")],
+        {"snapshot": "1.0", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "b" * 64}},
+        spool_dir=tmp_path,
+    )
+    dsrc = tmp_path / "dsrc"
+    dsrc.mkdir()
+    save_file(
+        {
+            "layers.0.self_attn.q_proj.weight": torch.randn(32, 32, dtype=torch.bfloat16) * 0.05,
+            "norm.weight": torch.ones(32, dtype=torch.bfloat16),
+        },
+        str(dsrc / "model.safetensors"),
+    )
+    (dsrc / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1}))
 
+    # 1) Default CLI (no --linear, no --rot-in-max) -> unrotated plain8 (rot_in=1, zero SignVectors)
+    out_def = tmp_path / "drafter_default.fitq"
+    assert fitq_drafter.main(["--model", str(dsrc), "--target", str(tgt), "--out", str(out_def), "--device", "cpu"]) == 0
+    with hx.read(out_def) as f:
+        assert f.meta["drafter"]["linear"] == "plain8"
+        assert f.meta["rotation"] == {"rht": False, "had_block_in": 1, "had_block_out": None}
+        q_ent = f.header["tensors"]["layers.0.self_attn.q_proj.weight"]
+        assert q_ent["kind"] == "plain8"
+        assert q_ent["rot_in"] == 1 and q_ent["rot_out"] == 1 and q_ent["sign_in"] is None
+        assert not any(e["kind"] == "signs" for e in f.header["tensors"].values())
+    assert verify_target(out_def)["ok"] is True
 
+    # 2) Explicit --rot-in-max 16 with plain8 -> rotated plain8 with SignVector
+    out_rot = tmp_path / "drafter_rot16.fitq"
+    assert fitq_drafter.main([
+        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_rot),
+        "--rot-in-max", "16", "--device", "cpu",
+    ]) == 0
+    with hx.read(out_rot) as f:
+        assert f.meta["rotation"] == {"rht": True, "had_block_in": 16, "had_block_out": None}
+        q_ent = f.header["tensors"]["layers.0.self_attn.q_proj.weight"]
+        assert q_ent["kind"] == "plain8" and q_ent["rot_in"] == 16 and q_ent["sign_in"] is not None
+        assert any(e["kind"] == "signs" for e in f.header["tensors"].values())
+    assert verify_target(out_rot)["ok"] is True
 
+    # 3) Explicit --linear t6 -> rotated packed t6 (backwards-compatible)
+    out_t6 = tmp_path / "drafter_t6.fitq"
+    assert fitq_drafter.main([
+        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_t6),
+        "--linear", "t6", "--effort", "keep16", "--device", "cpu",
+    ]) == 0
+    with hx.read(out_t6) as f:
+        assert f.meta["drafter"]["linear"] == "t6"
+        assert f.meta["rotation"]["rht"] is True and f.meta["rotation"]["had_block_in"] is None
+        q_ent = f.header["tensors"]["layers.0.self_attn.q_proj.weight"]
+        assert q_ent["kind"] == "packed" and q_ent["code"] == "t6" and q_ent["rot_in"] == 32 and q_ent["sign_in"] is not None
+    assert verify_target(out_t6)["ok"] is True
+
+    # 4) memory.py plain8 drafter preset + plan.py CLI exposure
+    for hid, exp_plain8 in [(2048, 0.49 + 0.039), (4096, 1.25 + 0.039)]:
+        v_none = mem.drafter_footprint_gib("none", users=1, hidden_size=hid)
+        v_t6 = mem.drafter_footprint_gib("t6", users=1, hidden_size=hid)
+        v_p8 = mem.drafter_footprint_gib("plain8", users=1, hidden_size=hid)
+        v_bf = mem.drafter_footprint_gib("bf16", users=1, hidden_size=hid)
+        assert v_none == 0.0
+        assert abs(v_p8 - exp_plain8) < 1e-9
+        assert v_none < v_t6 < v_p8 < v_bf
+    a_plan = fq_plan.parser().parse_args(["--model", str(dsrc), "--drafter", "plain8"])
+    opts = fq_plan.parse_targeting_options(a_plan)
+    assert opts["drafter"] == "plain8"
+    assert "plain8" in fq_plan.parser().format_help()
+
+    # 5) clear_workspaces() invokes clear_workspace() on loaded extensions that have it and ignores others
+    calls = []
+    fake_with = types.SimpleNamespace(clear_workspace=lambda: calls.append("cleared"))
+    fake_without = types.SimpleNamespace()
+    monkeypatch.setattr(rt_build, "_LOADED", {("hx_pmfast32", (8, 0)): fake_with, ("hx_pmvit", (8, 0)): fake_without})
+    assert pmvit.clear_workspaces() == 1
+    assert calls == ["cleared"]

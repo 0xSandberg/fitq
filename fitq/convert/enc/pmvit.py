@@ -34,6 +34,21 @@ _ENCODE_TLS = threading.local()
 _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 
+def clear_workspaces() -> int:
+    """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
+    (``hx_pmfast32``, ``hx_pmsplit``). Guarded with ``hasattr``; never builds or imports new extensions."""
+    from fitq.convert.runtime import build as _build
+
+    cleared = 0
+    with _build._LOAD_LOCK:
+        loaded = list(_build._LOADED.values())
+    for ext in loaded:
+        if hasattr(ext, "clear_workspace") and callable(ext.clear_workspace):
+            ext.clear_workspace()
+            cleared += 1
+    return cleared
+
+
 def _get_split_streams(dev: torch.device) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
     """Lazily create and cache one (st_a, st_b) CUDA stream pair per device."""
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -378,11 +393,28 @@ class PMCode:
         LB = self.LG - self.kS
         return all((prmt(1 << j) * C) & 0xFFFFFF == 0 for j in range(self.kS + LB, self.L) for C in (self.C0, self.C1))
 
+    def syav_fast_ok(self) -> bool:
+        """pmfast32's specialized multi-arch SyAv path (syav_fast::run_syav_fast, ~78 KiB SMEM at K=2048):
+        mode 5, ADD='r1' (A1), M2 == 0, C2 == 0, R == 0, L == 32, kS in (8, 10, 12)."""
+        es5 = getattr(self, "es5", None)
+        return (
+            self.mode == 5
+            and isinstance(es5, dict)
+            and bool(es5.get("A1"))
+            and int(es5.get("M2", -1)) == 0
+            and int(es5.get("C2", -1)) == 0
+            and int(es5.get("R", -1)) == 0
+            and self.L == 32
+            and self.kS in (8, 10, 12)
+        )
+
     def fast32_max(self) -> int:
         """the largest keep pmfast32 runs: 4096 for mode 4 with the L3 table and a compact layout (u16
-        groups, LG <= 16, LB <= 8; or u32 groups and 17-bit u, LG 17, LB <= 10), else 2048 on >=115 KiB
-        opt-in SMEM GPUs (sm_80/sm_90) or 1024 on 99 KiB consumer GPUs (sm_86/sm_89/sm_120: K=2048 plain layout needs
-        ~104-112 KiB, so K=2048 routes cleanly and bit-identically to pm_viterbi)."""
+        groups, LG <= 16, LB <= 8; or u32 groups and 17-bit u, LG 17, LB <= 10); 2048 for syav_fast-eligible
+        FITQ 1.0 SyAv codes (t2/t2p5/t3, ~78 KiB SMEM at K=2048) on >= 80 KiB opt-in SMEM GPUs (including 99 KiB
+        consumer GPUs sm_86/sm_89/sm_120); else 2048 on >= 115 KiB opt-in SMEM GPUs (sm_80/sm_90) or 1024 on
+        smaller opt-in SMEM GPUs (legacy K=2048 plain layout needs ~104-112 KiB, so K=2048 routes cleanly and
+        bit-identically to pm_viterbi)."""
         LB = self.LG - self.kS
         cw = (self.LG <= 16 and LB <= 8) or (self.LG == 17 and LB <= 10)
         if self.tab4_ok() and cw:
@@ -390,7 +422,8 @@ class PMCode:
         if torch.cuda.is_available():
             try:
                 optin = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
-                if optin < 115000:
+                min_optin = 80000 if self.syav_fast_ok() else 115000
+                if optin < min_optin:
                     return 1024
             except Exception:
                 pass

@@ -82,8 +82,8 @@ def add_targeting_arguments(
                        help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
     g_adv.add_argument("--reserve", default="2.0GiB", metavar="SIZE",
                        help="Per-card safety reserve; raise to leave extra VRAM for on-GPU prompt/prefix caches (default: 2.0GiB)")
-    g_adv.add_argument("--drafter", default="none", metavar="none|t6|bf16|SIZE",
-                       help="Optional speculative drafter VRAM footprint: none (default), t6, bf16, or explicit size (e.g. 1.2GiB)")
+    g_adv.add_argument("--drafter", default="none", metavar="none|plain8|t6|bf16|SIZE",
+                       help="Optional speculative drafter VRAM footprint: none (default), plain8 (default drafter format), t6, bf16, or explicit size (e.g. 1.2GiB)")
     g_adv.add_argument("--include-vision-vram", action="store_true",
                        help="Count vision-tower weights inside GPU VRAM budget (default: text-only GPU VRAM)")
     g_adv.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",

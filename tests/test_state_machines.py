@@ -445,9 +445,16 @@ def test_r3_h1_blockfp_2d_fp8_slice_non128_perrow_scalar_empty(tmp_path):
 
 
 def test_r3_h2_h3_driver_coverage_auto_and_dense_only_with_round_from():
+    from fitq.convert.driver import resolve_moe_cover_stop_at
+
     src = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "driver.py").read_text(encoding="utf-8")
-    # H2: sharded_capture uses exact same 256 coverage-auto threshold as serial capture
-    assert src.count('256 if a.coverage == "auto" else 2 * ex.gate_up_proj.shape[2]') >= 2
+    # H2: sharded_capture and serial capture both use resolve_moe_cover_stop_at
+    assert src.count("resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])") >= 2
+    assert resolve_moe_cover_stop_at(None, "auto", 64) == 256
+    assert resolve_moe_cover_stop_at(None, "auto", 512) == 1024
+    assert resolve_moe_cover_stop_at(None, "auto", 2048) == 4096
+    assert resolve_moe_cover_stop_at(512, "auto", 2048) == 512
+    assert resolve_moe_cover_stop_at(None, "/some/dir", 64) == 128
     # H3: --round-from --dense-only reaches DENSE_CHECKED return
     assert "    if a.dense_only:\n        set_phase(RunPhase.DENSE_CHECKED)" in src
 

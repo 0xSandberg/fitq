@@ -955,6 +955,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         eff_calib_rows = DEFAULT_DENSE_CALIB_ROWS
 
     hout_rows: int | None = None
+    eff_base_rows: int = eff_calib_rows
+    eff_extra_cov: int = 0
     eff_seq_len: int = int(a.seq_len)
     if text_is_prebuilt:
         effective_text_dir = Path(parsed_text[0][1])
@@ -965,8 +967,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         # hout MUST run on exact base_rows matching driver.py's calib_n!
         if is_moe and eff_coverage == "auto" and pre_base is not None:
             hout_rows = pre_base
+            eff_base_rows = pre_base
+            eff_extra_cov = max(0, pre_total - pre_base) if pre_total is not None else 0
         elif pre_total is not None:
             hout_rows = pre_total
+            eff_base_rows = pre_total
         # Surface any recorded cross-document stitching in a prebuilt calibration manifest.
         try:
             _pm = json.loads((effective_text_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -984,6 +989,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     else:
         effective_text_dir = work_dir / "calib"
         hout_rows = eff_calib_rows
+        eff_base_rows = eff_calib_rows
         if is_moe and eff_coverage == "auto":
             if getattr(a, "coverage_rows", None) is not None:
                 eff_extra_cov = int(a.coverage_rows)
@@ -1236,6 +1242,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv += ["--model-settings", opts["model_settings"]]
     if eff_coverage is not None:
         conv_argv += ["--coverage", str(eff_coverage)]
+        if is_moe and eff_coverage == "auto":
+            if eff_base_rows > 0:
+                eff_cover_cap = 1.0 + float(eff_extra_cov) / float(eff_base_rows)
+                conv_argv += ["--moe-cover-cap", f"{eff_cover_cap:.12g}"]
+            d_in_cov = int(info.get("hidden_size") or 0)
+            if d_in_cov > 0:
+                conv_argv += ["--moe-cover-n", str(max(256, 2 * d_in_cov))]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:

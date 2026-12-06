@@ -10,12 +10,12 @@ Two sources, one file layout:
 - a drafter built into a model's own checkpoint: ``--prefix`` selects its tensors.
 
 Rounding (H = I, no input statistics):
-- ``plain8``: rotated basis W U^T (one input sign vector per matrix, key 'DRAFT.in.<module>',
-  Hadamard block = largest power of two dividing K capped by ``--rot-in-max``; ``rot_out = 1``),
+- ``plain8`` (default): unrotated by default (``rot_in = 1``, ``rot_out = 1``, zero sign vectors;
+  pass ``--rot-in-max`` to enable rotated basis W U^T with input sign key ``DRAFT.in.<module>``),
   rounded to nearest per row with ``Plain8Quantizer`` (fp16 row scale).
-- ``t4`` / ``t5`` / ``t6`` (split-trellis V=4 packed codes): same rotated basis W U^T
-  (``rot_out = 1``), fp16 RMS row scale, tail-biting beam Viterbi with H = I (no tap capture needed,
-  zero target KL impact).
+- ``t4`` / ``t5`` / ``t6`` (split-trellis V=4 packed codes): rotated basis W U^T
+  (``rot_out = 1``, Hadamard block = largest power of two dividing K capped by ``--rot-in-max``),
+  fp16 RMS row scale, tail-biting beam Viterbi with H = I (no tap capture needed, zero target KL impact).
 - Optional ``--hot-vocab FILE.bin`` (``uint32[K]``, K > 0 and K % 128 == 0, unique token ids):
   embeds the hot vocabulary table as an exact U32 record ``hot_vocab`` (role ``drafter``) and
   records ``meta.drafter.hot_vocab``.
@@ -348,7 +348,7 @@ def convert(
     model,
     target,
     out,
-    linear: str = "t6",
+    linear: str = "plain8",
     prefix: str = "",
     linear_re: str = LINEAR_RE,
     seed: int = 0,
@@ -466,7 +466,8 @@ def convert(
                 else "lm_head.weight"
             )
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
-        rots = Rotations(seed, dev, rot_in_max, None)
+        eff_rot_in_max = 1 if (rot_in_max is None and linear == "plain8") else rot_in_max
+        rots = Rotations(seed, dev, eff_rot_in_max, None)
         choice = CodeChoice(linear, effort=effort, snapshot=fmt) if linear in PACKED_KINDS else None
         recs, nlin = [], 0
         for k in names:
@@ -494,7 +495,7 @@ def convert(
             converter=converter or converter_version(),
             partial=None,
             drafter=drafter_meta,
-            rotation={"rht": True, "had_block_in": rot_in_max, "had_block_out": None},
+            rotation={"rht": eff_rot_in_max != 1, "had_block_in": eff_rot_in_max, "had_block_out": None},
             seeds={"rotation": seed},
             snapshot=fmt,
             names=file_names.as_dict(),
@@ -520,6 +521,8 @@ def convert(
         return res
     finally:
         set_snapshot(old_snap)
+        from fitq.convert.enc.pmvit import clear_workspaces
+        clear_workspaces()
 
 
 def parser() -> argparse.ArgumentParser:
@@ -528,7 +531,7 @@ def parser() -> argparse.ArgumentParser:
     g_core.add_argument("--model", required=True, help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
     g_core.add_argument("--target", required=True, help="target FITQ file (or model folder) this drafter pairs with")
     g_core.add_argument("--out", required=True, help=f"output drafter folder or {FILE_EXT} file")
-    g_core.add_argument("--linear", default="t6", choices=KINDS, help="linear weight code: t6 (default) | t5 | t4 | plain8")
+    g_core.add_argument("--linear", default="plain8", choices=KINDS, help="linear weight code: plain8 (default, unrotated) | t6 | t5 | t4")
     g_core.add_argument("--hot-vocab", default=None, help="optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 
     g_adv = ap.add_argument_group("Advanced")
@@ -537,7 +540,12 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
     g_adv.add_argument("--format", default="1.0", choices=("1.0",), help="FITQ container format (default: 1.0)")
     g_adv.add_argument("--seed", type=int, default=0)
-    g_adv.add_argument("--rot-in-max", type=int, default=None)
+    g_adv.add_argument(
+        "--rot-in-max",
+        type=int,
+        default=None,
+        help="cap input Hadamard block size (default: 1 unrotated for plain8; largest power-of-2 divisor of K for t4/t5/t6)",
+    )
     g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     g_adv.add_argument(
         "--pin-target-weights",
