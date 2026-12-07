@@ -429,11 +429,6 @@ def _matches(pattern: str, name: str) -> bool:
     return re.search(pattern, name) is not None
 
 
-def _matches(pattern: str, name: str) -> bool:
-    import re
-    return re.search(pattern, name) is not None
-
-
 @register_family("inkling2_small")
 class Inkling2SmallArch(Inkling2LoopArch):
     """Inkling-2-Small (transformers 5.24 inkling2, unlooped 48-layer text model), one decoder layer at a time."""
@@ -516,6 +511,14 @@ class Inkling2SmallArch(Inkling2LoopArch):
         d.update(carry_width=self.W)
         return d
 
+    def is_loop(self, l: int) -> bool:
+        return False
+
+    def app_of(self, l: int, app: int | None) -> int:
+        if app not in (None, l):
+            raise ValueError(f"inkling2_small: application {app} does not match layer {l}")
+        return l
+
     def new_layer(self, l: int) -> nn.Module:
         kind = "sliding" if self.tc.layer_types[l] == self.st.arch["sliding_type"] else "full"
         return self.layer_classes[kind](self.tc, l)
@@ -526,6 +529,7 @@ class Inkling2SmallArch(Inkling2LoopArch):
 
     def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
                   app: int | None = None) -> torch.Tensor:
+        self.app_of(l, app)
         nb = (l + self.block - 1) // self.block
         B, S, _ = x.shape
         x = x.to(self.dev)
