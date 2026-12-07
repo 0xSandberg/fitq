@@ -425,6 +425,14 @@ def _pipelined(groups, tr: int):
                 t.record_stream(main)
 
 
+def _quantizer_group_key(q):
+    """Canonical value-equality grouping key for lockstep batching (independent of CodeChoice object identity)."""
+    fn = getattr(q, "batch_key", None)
+    if callable(fn):
+        return fn()
+    return type(q)
+
+
 def ldlq2_multi(specs, damp: float, tr: int = 16):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
@@ -435,8 +443,9 @@ def ldlq2_multi(specs, damp: float, tr: int = 16):
         _Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=(sp[5] if len(sp) > 5 else None))
         for sp in specs
     ]
+    k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
-        assert type(j.q) is type(jobs[0].q) and j.d == jobs[0].d
+        assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
     ng = min(PIPE_GROUPS, len(jobs)) if jobs[0].W.is_cuda else 1
     if ng <= 1:
         _lockstep(jobs, tr)
@@ -607,10 +616,10 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     """round_items in storage order (the decided recipe)."""
     out: dict[str, Result] = {}
     two = [it for it in items if it.Hop is not None]
-    # lockstep needs one quantiser class (one code): with --role-code the items are rounded per code, in first-seen order
+    # lockstep groups by canonical encoder value key (never fragile CodeChoice object identity)
     by_code: dict = {}
     for it in two:
-        by_code.setdefault(type(it.q), []).append(it)
+        by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
     for part in by_code.values():
         t0 = time.time()
         res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
@@ -621,25 +630,33 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     one = [it for it in items if it.Hop is None]
     units: list[list[Item]] = []
     for it in one:
+        it_key = _quantizer_group_key(it.q)
         grp = next((u for u in units if it.group is not None and u[0].group == it.group
                     and getattr(it.q, "row_separable", False) and getattr(u[0].q, "row_separable", False)
-                    and type(u[0].q) is type(it.q)),   # one class per CodeChoice: never stacks two codes (--role-code)
+                    and _quantizer_group_key(u[0].q) == it_key),
                    None)
         if grp is None:
             units.append([it])
         else:
             grp.append(it)
     # rows are independent given H for a row-separable quantiser: a unit of several items = one stacked matrix,
-    # identical result. Units whose quantisers are of one tile-code class (one code) run in lockstep: one
-    # encoder call per column block over all of them to maximise GPU utilisation; the others one by one
+    # identical result. Units sharing the same canonical encoder value key run in lockstep: one encoder call per
+    # column block over all of them to maximise GPU utilisation; the others one by one
     batches: list[list[list[Item]]] = []
+    batch_by_key: dict = {}
     for u in units:
-        cls = type(u[0].q)
-        b = next((b for b in batches if hasattr(cls, "quantize_many") and type(b[0][0].q) is cls), None)
-        if b is None:
-            batches.append([u])
+        q0 = u[0].q
+        if hasattr(type(q0), "quantize_many"):
+            gkey = _quantizer_group_key(q0)
+            b = batch_by_key.get(gkey)
+            if b is None:
+                b = [u]
+                batch_by_key[gkey] = b
+                batches.append(b)
+            else:
+                b.append(u)
         else:
-            b.append(u)
+            batches.append([u])
     res: dict[str, Result] = {}
     for b in batches:
         t0 = time.time()

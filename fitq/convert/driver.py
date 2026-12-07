@@ -183,7 +183,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
     from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, cover_summary, drop_spill,
                           format_coverage_warning, load_calls, merge_results, spill_dir)
-    from fitq.format.codes import CodeChoice, default_code
+    from fitq.format.codes import CodeChoice, default_code, resolve_effort
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, round_dense, round_experts
@@ -232,8 +232,9 @@ def main(argv=None, *, hout_legacy: str | None = None):
         raise SystemExit("--capture-spill: --mode streamed only (the in-memory chunks record their calls in memory)")
     if a.hout_labels < 1:
         raise SystemExit(f"--hout-labels {a.hout_labels}: must be >= 1")
-    try:   # an --end / --effort the code does not have (e.g. --end widened with a constrained-only 0.2 code)
-        choice = CodeChoice(a.code or default_code(a.bits), a.effort, a.end, a.kernel)
+    try:   # an --end / --effort the code does not have (e.g. --end widened with a constrained-only code)
+        base_code = a.code or default_code(a.bits)
+        choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel)
     except ValueError as e:
         raise SystemExit(f"--code / --bits / --effort / --end: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
@@ -711,8 +712,12 @@ def main(argv=None, *, hout_legacy: str | None = None):
         streams = {}
     floors = [parse_floor(s) for s in a.disk_floor]
     mk = effective_moe_keep(a)
-    explicit_exp_effort = (a.effort is not None
-                           or any(s.startswith("experts=") and ":" in s.partition("=")[2] for s in (a.role_code or ())))
+    # Only an explicit per-role :EFFORT pin on `experts=` bypasses --moe-keep; run-level --effort (e.g. 2x under
+    # --quality max) stays decoupled from --moe-keep so unmapped / fixed-bits MoE runs keep the routed-expert cap
+    # unless explicitly disabled with --moe-keep 0.
+    explicit_role_exp_effort = any(
+        s.startswith("experts=") and ":" in s.partition("=")[2] for s in (a.role_code or ())
+    )
     ctx = LayerCtx(choice=choice, rots=rots, device=dev, damp=a.damp, damp_out=a.damp_out, lazy=a.lazy,
                    onesided=tuple(x for x in a.onesided.split(",") if x) + arch.no_grad_linears,
                    twosided=a.rounding == "twosided",
@@ -723,7 +728,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                    role_choice=role_choice, width_choice=width_choice, protect=prot,
                    expert_stats=a.expert_stats, experts_twosided=effective_moe_experts(a) == "twosided",
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
-                   up_ridge=a.upstream_ridge, moe_keep=(0 if explicit_exp_effort else mk), settings=st)
+                   up_ridge=a.upstream_ridge, moe_keep=(0 if explicit_role_exp_effort else mk), settings=st)
     from fitq.convert.quality import LayerQuality
     # the quality line follows the forward: opt-in (--layer-diag, --check-text, or --dense-only); off in a worker / recording
     layer_diag_on = bool(a.layer_diag or a.check_text is not None or a.dense_only)

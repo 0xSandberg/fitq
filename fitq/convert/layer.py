@@ -64,7 +64,7 @@ class LayerCtx:
     up_lambda: float = 0.0          # --upstream-lambda / --upstream-rho: earlier layers' error (study option; both 0 = off,
     up_rho: float = 0.0             # the decided recipe bit for bit): see upstream_metric
     up_ridge: float | None = None   # --upstream-ridge: relative ridge of the correction (None: damp)
-    moe_keep: int = 0               # --moe-keep: routed-expert t3p5/t4/t5 keep cap for unmapped experts (0 = off)
+    moe_keep: int = 0               # --moe-keep: routed-expert t3p5/t4/t5/t6 keep cap for unmapped experts (0 = off)
 
     @property
     def up_on(self) -> bool:
@@ -378,8 +378,10 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
         if two or plain is not None:
             groups.append({"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": two})
         else:
-            desc = c.describe()
-            gkey = (key, desc.get("code"), desc.get("effort"), desc.get("end"), desc.get("kernel"))
+            bk = c.batch_key() if hasattr(c, "batch_key") else (
+                c.describe().get("code"), c.describe().get("effort"), c.describe().get("end"), c.describe().get("kernel")
+            )
+            gkey = (key, bk)
             grp = one_groups.get(gkey)
             if grp is None:
                 grp = {"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": False}
@@ -532,10 +534,10 @@ def asis_record(ex, kind: str, e: int, name: str, l: int, n, orig, got):
 
 
 def _max_onesided_expert_batch(I: int, D: int, dev) -> int:
-    """Compute the VRAM-safe maximum number of one-sided MoE experts to group into one round_items() call (Win #3).
+    """Compute the VRAM-safe maximum number of one-sided MoE experts to group into one round_items() call.
     Accounts for peak live per-expert fp32 tensors across prep_sub + ldlq_multi (Ws, Wr, W, Q, capture states, Hq,
     R, Hr, U): (14 * I * D + 4 * D * D + 4 * I * I) * 4 bytes. On CUDA uses 45% of free device memory; on non-CUDA
-    uses 1.5 GiB. Clamped to [1, 64]."""
+    uses 1.5 GiB. Clamped to [1, 256]."""
     true_per_exp_b = (14 * I * D + 4 * D * D + 4 * I * I) * 4
     dev_obj = torch.device(dev)
     if dev_obj.type == "cuda":
@@ -543,7 +545,21 @@ def _max_onesided_expert_batch(I: int, D: int, dev) -> int:
         vram_budget = int(0.45 * free_b)
     else:
         vram_budget = int(1.5 * (1 << 30))
-    return max(1, min(64, vram_budget // max(1, true_per_exp_b)))
+    return max(1, min(256, vram_budget // max(1, true_per_exp_b)))
+
+
+def _max_twosided_expert_batch(I: int, D: int, dev, min_chunk: int) -> int:
+    """Compute the VRAM-safe maximum number of two-sided MoE experts to group into one round_items() call.
+    Accounts for peak live per-expert fp32 tensors + block-diagonal output factors across PIPE_GROUPS=2 streams.
+    Clamped to [min_chunk, 64]."""
+    per_exp_b = (24 * I * D + 6 * D * D + 6 * I * I + (2 * I + D) * BLK * 4) * 4
+    dev_obj = torch.device(dev)
+    if dev_obj.type == "cuda":
+        free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+        vram_budget = int(0.35 * free_b)
+    else:
+        vram_budget = int(1.0 * (1 << 30))
+    return max(int(min_chunk), min(64, vram_budget // max(1, per_exp_b)))
 
 
 @torch.no_grad()
@@ -633,28 +649,47 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 cached_hall = eres["Hall"]
             del tap
             prof.stop(_ps)
-        max_batch_exps = _max_onesided_expert_batch(I, D, dev) if not two else ctx.expert_chunk
-        si = 0
-        while si < len(starts):
-            e0_first = starts[si]
-            if saved[e0_first] is not None:
-                outs.setdefault(c0, []).append(saved[e0_first])
-                si += 1
-                continue
-            # Win #3: For one-sided routed experts, group consecutive unsaved expert_chunks (<= 64 experts,
-            # VRAM-bounded) into ONE round_items() call, then slice & save each exact e####.pt sub-chunk!
-            run_e0 = [e0_first]
-            n_run_exps = min(len(es_tap), e0_first + ctx.expert_chunk) - e0_first
-            si += 1
-            if not two:
-                while si < len(starts) and saved[starts[si]] is None:
-                    e0_next = starts[si]
-                    n_next = min(len(es_tap), e0_next + ctx.expert_chunk) - e0_next
-                    if n_run_exps + n_next > max_batch_exps:
-                        break
-                    run_e0.append(e0_next)
-                    n_run_exps += n_next
-                    si += 1
+        max_batch_exps = (
+            _max_onesided_expert_batch(I, D, dev)
+            if not two
+            else _max_twosided_expert_batch(I, D, dev, ctx.expert_chunk)
+        )
+        got_by_e0: dict[int, dict] = {e0: saved[e0] for e0 in starts if saved[e0] is not None}
+        unsaved_e0 = [e0 for e0 in starts if saved[e0] is None]
+        if unsaved_e0:
+            total_unsaved = sum(min(len(es_tap), e0 + ctx.expert_chunk) - e0 for e0 in unsaved_e0)
+            if total_unsaved > max_batch_exps and len(unsaved_e0) > 1:
+                # Order unsaved sub-chunks by dominant (code, keep) signature when splitting into multiple
+                # VRAM-bounded batches so minority-code experts group together rather than fragmenting.
+                def _sub_code_sig(e0: int):
+                    counts: dict[tuple, int] = {}
+                    for pos in range(e0, min(len(es_tap), e0 + ctx.expert_chunk)):
+                        e = es_tap[pos]
+                        for kind in ("gate_up", "down"):
+                            c = ctx.choice_of("experts", f"{pfx}{xm}.{e}.{kind}")
+                            ck = (c, 0) if isinstance(c, str) else (c.name, int(c.keep))
+                            counts[ck] = counts.get(ck, 0) + 1
+                    dom = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if counts else ("", 0)
+                    return (dom, e0)
+
+                unsaved_e0 = sorted(unsaved_e0, key=_sub_code_sig)
+            run_batches: list[list[int]] = []
+            cur_batch: list[int] = []
+            cur_exps = 0
+            for e0 in unsaved_e0:
+                n_e = min(len(es_tap), e0 + ctx.expert_chunk) - e0
+                if cur_batch and cur_exps + n_e > max_batch_exps:
+                    run_batches.append(cur_batch)
+                    cur_batch = [e0]
+                    cur_exps = n_e
+                else:
+                    cur_batch.append(e0)
+                    cur_exps += n_e
+            if cur_batch:
+                run_batches.append(cur_batch)
+        else:
+            run_batches = []
+        for run_e0 in run_batches:
             if chunks is not None:
                 chunks.before()
             _pc = prof.start("experts.chunk")
@@ -793,8 +828,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 else:
                     for key, got_sub in batch_items:
                         chunks.save(key, got_sub)
-            for _pos_sub, _es_sub, got_sub in sub_entries:
-                outs.setdefault(c0, []).append(got_sub)
+            for e0, (_pos_sub, _es_sub, got_sub) in zip(run_e0, sub_entries):
+                got_by_e0[e0] = got_sub
+        outs[c0] = [got_by_e0[e0] for e0 in starts]
         del eres
     for c0 in sorted(outs):
         for got in outs[c0]:

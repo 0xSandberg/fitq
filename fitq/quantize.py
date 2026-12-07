@@ -35,7 +35,7 @@ from pathlib import Path
 
 from fitq.budget import automap, rules
 from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.format.codes import LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
+from fitq.format.codes import ASYM_MAX_EFFORT, LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
 from fitq.text import ingest as text_ingest
 
@@ -1326,7 +1326,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     applied_effort: str | None = None
     if eff_effort is not None:
         base_code = default_code(sizing["bits"])
-        if (not effort_auto) or (base_code is not None and effort_ok(base_code, eff_effort)):
+        eff_supported = (eff_effort == "2x" and base_code in ASYM_MAX_EFFORT) or (
+            base_code is not None and effort_ok(base_code, eff_effort)
+        )
+        if (not effort_auto) or eff_supported:
             conv_argv += ["--effort", eff_effort]
             applied_effort = eff_effort
 
@@ -1519,7 +1522,8 @@ def parser() -> argparse.ArgumentParser:
     g_exec.add_argument("--dry-run", action="store_true", help="Validate inputs and print the stage plan JSON without running")
 
     g_adv.add_argument("--effort", default=None, metavar="EFFORT",
-                       help="Search effort label for trellis codes: 1x, 2x, or keep<N> "
+                       help="Search effort label for trellis codes: 1x, 2x (asymmetric max effort: t2=2048, "
+                            "t2p5=1024, t3=512 constrained, t3p5..t6=1024 dense / 512 routed), or keep<N> "
                             "(default: 2x on default/--quality max, 1x on explicit --quality standard/fast)")
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
     g_adv.add_argument("--hout", default=None, help="Precomputed H_out statistics dir (skips hout stage)")
@@ -1666,9 +1670,13 @@ def _patch_convert_argv_from_plan_map(
             new_code = default_code(rec["bits"])
             if "--effort" in out:
                 e_idx = out.index("--effort")
-                if new_code is not None and not effort_ok(new_code, out[e_idx + 1]):
+                cur_eff = out[e_idx + 1]
+                cur_ok = (cur_eff == "2x" and new_code in ASYM_MAX_EFFORT) or (
+                    new_code is not None and effort_ok(new_code, cur_eff)
+                )
+                if not cur_ok:
                     del out[e_idx : e_idx + 2]
-            elif new_code is not None and effort_ok(new_code, "2x"):
+            elif new_code is not None and (new_code in ASYM_MAX_EFFORT or effort_ok(new_code, "2x")):
                 out += ["--effort", "2x"]
     if rec.get("needs_lowbit") and "--allow-lowbit" not in out:
         out.append("--allow-lowbit")

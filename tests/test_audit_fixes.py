@@ -1430,7 +1430,8 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
         assert p_tier["effort"] is None
         assert "--effort" not in conv_t
 
-    # 4. --quality max with --bpw 2.0 (--allow-lowbit -> t2, which has no 2x) stays clean
+    # 4. --quality max with --bpw 2.0 (--allow-lowbit -> t2) passes --effort 2x cleanly
+    #    (driver resolves t2->1x keep=2048 while mixed t2p5/t3 tensors in the widthmap get Arm C-constrained effort)
     rc_t2 = fq_quantize.main([
         "--model", str(mdir), "--out", str(tmp_path / "out_t2"), "--text", str(calib),
         "--bpw", "2.0", "--allow-lowbit", "--quality", "max", "--device", "cpu", "--dry-run",
@@ -1438,20 +1439,27 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
     assert rc_t2 == 0
     p_t2 = json.loads(capsys.readouterr().out)
     conv_t2 = next(s["argv"] for s in p_t2["stages"] if s["name"] == "convert")
-    assert "--effort" not in conv_t2
+    assert "--effort" in conv_t2 and conv_t2[conv_t2.index("--effort") + 1] == "2x"
 
-    # 5. width_choice propagates default_effort_override="2x" to t3/t3p5/t4/t5/t6, keeps t2 at 1x, respects :1x pin
-    c4_2x = CodeChoice("t4", effort="2x")
-    c3 = fq_wm.width_choice("3", c4_2x, None, "auto", default_effort_override="2x")
-    c3_pin = fq_wm.width_choice("3:1x", c4_2x, None, "auto", default_effort_override="2x")
-    c2 = fq_wm.width_choice("2", c4_2x, None, "auto", default_effort_override="2x")
-    c5 = fq_wm.width_choice("t5", c4_2x, None, "auto", default_effort_override="2x")
-    c6 = fq_wm.width_choice("t6", c4_2x, None, "auto", default_effort_override="2x")
-    assert c3.name == "t3" and c3.effort == "2x" and c3.keep == 256
+    # 5. width_choice resolves default_effort_override="2x" via Arm C-constrained asymmetric table:
+    #    t2->2048, t2p5->1024, t3->512 (constrained), t3p5..t6->1024 dense, while respecting explicit :EFFORT pins
+    c4_1x = CodeChoice("t4", effort="1x")
+    c3 = fq_wm.width_choice("3", c4_1x, None, "auto", default_effort_override="2x")
+    c3_pin = fq_wm.width_choice("3:1x", c4_1x, None, "auto", default_effort_override="2x")
+    c2 = fq_wm.width_choice("2", c4_1x, None, "auto", default_effort_override="2x")
+    c25 = fq_wm.width_choice("2.5", c4_1x, None, "auto", default_effort_override="2x")
+    c35 = fq_wm.width_choice("3.5", c4_1x, None, "auto", default_effort_override="2x")
+    c5 = fq_wm.width_choice("t5", c4_1x, None, "auto", default_effort_override="2x")
+    c6 = fq_wm.width_choice("t6", c4_1x, None, "auto", default_effort_override="2x")
+    c4_pin = fq_wm.width_choice("4:2x", c4_1x, None, "auto", default_effort_override="2x")
+    assert c3.name == "t3" and c3.effort == "4x" and c3.keep == 512 and c3.end == "constrained"
     assert c3_pin.name == "t3" and c3_pin.effort == "1x" and c3_pin.keep == 128
     assert c2.name == "t2" and c2.effort == "1x" and c2.keep == 2048
-    assert c5.name == "t5" and c5.effort == "2x" and c5.keep == 2048
-    assert c6.name == "t6" and c6.effort == "2x" and c6.keep == 2048
+    assert c25.name == "t2p5" and c25.effort == "2x" and c25.keep == 1024
+    assert c35.name == "t3p5" and c35.effort == "1x" and c35.keep == 1024
+    assert c5.name == "t5" and c5.effort == "1x" and c5.keep == 1024
+    assert c6.name == "t6" and c6.effort == "1x" and c6.keep == 1024
+    assert c4_pin.name == "t4" and c4_pin.effort == "2x" and c4_pin.keep == 2048
 
 
 def test_format_9_3_signed_int8_and_syav_shift_add_exact_identity():
@@ -1844,10 +1852,10 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert rc_ov == 0 and doc_ov is not None
     assert doc_ov["effort"] == "1x"
 
-    # Omitted --quality + --bits 2 --allow-lowbit (t2 has no 2x) stays clean without failing
+    # Omitted --quality + --bits 2 --allow-lowbit emits asymmetric --effort 2x (driver maps t2->1x keep=2048 cleanly)
     rc_b2, doc_b2, _ = _run_q("--bits", "2", "--allow-lowbit")
     assert rc_b2 == 0 and doc_b2 is not None
-    assert doc_b2["quality"] == "standard" and doc_b2["effort"] is None
+    assert doc_b2["quality"] == "standard" and doc_b2["effort"] == "2x"
 
     # fitq plan with omitted --quality + --bits 4 succeeds with quality=standard
     rc_pb = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
