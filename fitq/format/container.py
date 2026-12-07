@@ -273,6 +273,7 @@ from fitq.format.writer import (
     _try_plan_sidecar,
     _plan_source,
     _pwrite_all,
+    _unlink_source_with_sidecars,
     _put_source,
     _THREAD_ENV,
     _thread_env,

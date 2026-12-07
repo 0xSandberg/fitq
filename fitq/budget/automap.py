@@ -302,12 +302,27 @@ def _extract_loop_passes(cfg: dict, st, n_layers: int) -> dict[int, int]:
     return {l: p_i for l in range(ls_i, le_i)}
 
 
-def _extract_loop_carry_mult(cfg: dict, st, n_layers: int, loop_passes: dict[int, int], hc_mult: int) -> int:
-    """Compute exact carried-stream width multiplier W/D for looped models (inkling2.py:125-141), else hc_mult."""
-    if not loop_passes:
-        return max(1, int(hc_mult))
+def _extract_has_history(cfg: dict, st, loop_passes: dict[int, int]) -> bool:
+    """True when the architecture carries block-history states (looped or unlooped AttnRes)."""
+    if loop_passes:
+        return True
     tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
     lc = tc.get("loop_config") or {}
+    block = tc.get("n_layers_per_attn_res_block", lc.get("n_layers_per_attn_res_block"))
+    return block is not None and not isinstance(block, bool) and int(block) >= 1
+
+
+def _extract_loop_carry_mult(cfg: dict, st, n_layers: int, loop_passes: dict[int, int], hc_mult: int) -> int:
+    """Compute exact carried-stream width multiplier W/D for looped or unlooped AttnRes models, else hc_mult."""
+    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
+    lc = tc.get("loop_config") or {}
+    block = tc.get("n_layers_per_attn_res_block", lc.get("n_layers_per_attn_res_block"))
+    if not loop_passes:
+        if block is not None and not isinstance(block, bool) and int(block) >= 1 and n_layers >= 1:
+            blk_i = int(block)
+            final_blocks = (int(n_layers) + blk_i - 1) // blk_i
+            return max(1, 1 + final_blocks)
+        return max(1, int(hc_mult))
     ls = tc.get("loop_layer_index_start")
     if ls is None:
         ls = tc.get("core_start", lc.get("core_start"))
@@ -317,7 +332,6 @@ def _extract_loop_carry_mult(cfg: dict, st, n_layers: int, loop_passes: dict[int
     passes = tc.get("loop_num_passes")
     if passes is None:
         passes = tc.get("num_passes", lc.get("num_passes"))
-    block = tc.get("n_layers_per_attn_res_block", lc.get("n_layers_per_attn_res_block"))
     if ls is not None and le is not None and passes is not None and block is not None:
         ls_i, le_i, p_i, blk_i = int(ls), int(le), int(passes), int(block)
         if 0 < ls_i <= le_i <= n_layers and p_i >= 1 and blk_i >= 1:
@@ -715,6 +729,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
     max_layer_p = max(layer_params.values(), default=0)
     hc_mult = max(1, int(tc.get("hc_count") or tc.get("hc_mult") or 1))
     n_apps = sum(int(loop_passes.get(l, 1)) for l in range(n_layers))
+    has_history = _extract_has_history(cfg, st, loop_passes)
     carry_mult = _extract_loop_carry_mult(cfg, st, n_layers, loop_passes, hc_mult)
 
     return {
@@ -726,6 +741,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         "n_layers": n_layers,
         "n_apps": n_apps,
         "hc_mult": hc_mult,
+        "has_history": has_history,
         "carry_mult": carry_mult,
         "hidden_size": hidden_size,
         "is_moe": is_moe,
@@ -2185,6 +2201,7 @@ def generate(
         n_apps=info.get("n_apps"),
         hc_mult=int(info.get("hc_mult") or 1),
         carry_mult=info.get("carry_mult"),
+        has_history=bool(info.get("has_history", False)),
     )
 
     code_shares = {

@@ -1075,11 +1075,15 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     # layer, the same steps, files and states as before.
     sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(L)])
     looped = [j for j, _ in sched] != list(range(L))
+    has_history = _has_history(arch)
+    compact_history = looped or has_history
     A = len(sched)
     app_kw = (lambda a: {"app": a}) if looped else (lambda a: {})
     if looped and (K > 1 or segment > 1 or (row_chunk is not None and row_chunk < N)):
         raise HoutError(f"looped layers ({A} applications of {L} layers): one label draw, one layer step at a time and "
                         f"one row chunk only (--hout-labels 1, --segment 1, no --row-chunk)")
+    if compact_history and segment > 1:
+        raise HoutError(f"history-carried architecture ({L} layers): one layer step at a time (--segment 1)")
 
     man_p = out / "manifest.json"
     if man_p.exists():
@@ -1145,17 +1149,37 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     SEG = st["segment"]
     if SEG > 1 and nchunks > 1:
         raise HoutError(f"--segment {SEG} with row chunks ({nchunks} chunks of {C} rows): segments are one pass only")
+    if SEG > 1 and compact_history:
+        raise HoutError(f"--segment {SEG} with history-carried architecture: one layer step at a time (--segment 1)")
     if nchunks > 1 and st["phase"] in (HoutPhase.FWD.value, HoutPhase.HEAD.value, HoutPhase.MTP.value, HoutPhase.BWD.value):
         ph_cur = HoutPhase(st["phase"])
         need_files: list[Path] = []
         if ph_cur == HoutPhase.FWD and st["next"] > 0:
-            need_files.append(wdir / f"x{st['next']:03d}.bin")
+            if compact_history:
+                need_files.extend(
+                    wdir / f"x{j:03d}.bin"
+                    for j in sorted({j for js in arch.history_refs(st["next"]).values() for j in js if j > 0})
+                )
+            else:
+                need_files.append(wdir / f"x{st['next']:03d}.bin")
         elif ph_cur in (HoutPhase.HEAD, HoutPhase.MTP):
-            need_files.append(wdir / f"x{A:03d}.bin")
+            if compact_history:
+                need_files.extend(
+                    wdir / f"x{j:03d}.bin"
+                    for j in sorted({j for js in arch.history_refs(A).values() for j in js if j > 0})
+                )
+            else:
+                need_files.append(wdir / f"x{A:03d}.bin")
         elif ph_cur == HoutPhase.BWD:
             need_files.append(gdir / f"g{st['gpar']}.bin")
             if st["next"] > 0:
-                need_files.append(wdir / f"x{st['next']:03d}.bin")
+                if compact_history:
+                    need_files.extend(
+                        wdir / f"x{j:03d}.bin"
+                        for j in sorted({j for js in arch.history_refs(st["next"]).values() for j in js if j > 0})
+                    )
+                else:
+                    need_files.append(wdir / f"x{st['next']:03d}.bin")
         missing_ephemeral = [p for p in need_files if not p.exists()]
         if missing_ephemeral:
             if K > 1 and st["draw"] > 0:
@@ -1185,9 +1209,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         return f" [rows {r0}-{r0 + n - 1}, chunk {st['chunk'] + 1}/{nchunks}]" if nchunks > 1 else ""
 
     def X(l: int, create=False) -> _Rows:
-        # looped layers: x<j> holds only history entry j (application j-1's output hidden state, width D): every
-        # application's input state is rebuilt from the history (arch.history_refs / history_pack), not stored whole
-        return _Rows(wdir / f"x{l:03d}.bin", (span()[1], S, arch.D if looped else CW), arch.dtype, create, dev=dev)
+        # history-carried layers (looped or unlooped AttnRes): x<j> holds only history entry j
+        # (application j-1's output hidden state, width D); every application's input state is
+        # rebuilt from the history (arch.history_refs / history_pack), not stored at full width CW.
+        return _Rows(wdir / f"x{l:03d}.bin", (span()[1], S, arch.D if compact_history else CW), arch.dtype, create, dev=dev)
 
     def G(par: int, create=False) -> _Rows:
         return _Rows(gdir / f"g{par}.bin", (span()[1], S, CW), arch.dtype, create, dev=dev)
@@ -1341,9 +1366,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
     def inputs(src, a: int):
         """Application (= layer without a loop) a's input rows of the current chunk: the embedding (the first,
-        recomputed) or the stored hidden states (read ahead); looped layers: the state rebuilt from the history."""
+        recomputed) or the stored hidden states (read ahead); history-carried layers: rebuilt from the history."""
         r0, n = span()
-        if looped:
+        if compact_history:
             return state_rows(a)
         return (arch.embed(ids[r0 + i:r0 + i + 1]) for i in range(n)) if a == 0 else src.rows(dev)
 
@@ -1356,10 +1381,12 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         its = {j: rd.rows(dev) for j, rd in readers.items()}
         try:
             for i in range(n):
-                hist = {j: next(it) for j, it in its.items()}
-                if 0 in need:
-                    hist[0] = arch.history_out(arch.embed(ids[r0 + i:r0 + i + 1]))
-                yield arch.history_pack(a, hist)
+                with torch.no_grad():
+                    hist = {j: next(it) for j, it in its.items()}
+                    if 0 in need:
+                        hist[0] = arch.history_out(arch.embed(ids[r0 + i:r0 + i + 1]))
+                    packed = arch.history_pack(a, hist)
+                yield packed
         finally:
             for rd in readers.values():
                 rd.close()
@@ -1544,7 +1571,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
                 def done(i, y):
                     fin.add(i, y)
-                    dst.put(i, arch.history_out(y) if looped else y)
+                    dst.put(i, arch.history_out(y) if compact_history else y)
 
                 r0, n = span()
                 with torch.no_grad(), arch.ple_cache([l], ids[r0:r0 + n]):
@@ -1577,9 +1604,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     ce = st["ce_acc"][k] if st["chunk"] else 0.0   # the earlier chunks' sum: one sum in row order
                     r0 = span()[0]
                     fin_h = _FiniteRows("head row {i}: non-finite gradient at the head's input")
-                    for i, x in enumerate(state_rows(A) if looped else src.rows(dev)):
+                    for i, x in enumerate(state_rows(A) if compact_history else src.rows(dev)):
                         row_guard("head gradient")
-                        x.requires_grad_(True)
+                        x = x.detach().requires_grad_(True)
                         with torch.enable_grad():
                             logits = arch.logits(arch.final(x), W)[0]       # [S, V] model dtype, as the HF head
                         grad, c = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD,
@@ -1620,7 +1647,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     ce = st["ce_mtp_acc"][k] if st["chunk"] else 0.0
                     r0 = span()[0]
                     fin_m = _FiniteRows("MTP row {i}: non-finite gradient")
-                    for i, h in enumerate(src.rows(dev)):
+                    for i, h in enumerate(state_rows(A) if compact_history else src.rows(dev)):
                         row_guard("MTP statistics")
                         with torch.no_grad():
                             hf = arch.mtp_input(h)                           # the MTP's trunk input (no gradient)
@@ -2121,6 +2148,10 @@ def _is_looped(arch) -> bool:
     return [j for j, _ in sched] != list(range(L))
 
 
+def _has_history(arch) -> bool:
+    return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
+
+
 def chunk_plan(a, arch, n_rows: int, seq_len: int, log=print) -> tuple[int | None, Path | None]:
     """(rows per chunk, chunk work dir) of the CLI's --row-chunk / --chunk-mem-gib / --chunk-dir: a chunk's work files
     are its rows' hidden states at every layer boundary (L + 1) and two gradient files, rows x S x W x itemsize each;
@@ -2142,7 +2173,10 @@ def chunk_plan(a, arch, n_rows: int, seq_len: int, log=print) -> tuple[int | Non
             except ValueError:
                 pass
     item = torch.empty((), dtype=arch.dtype).element_size()
-    per_row = (arch.n_layers + 3) * seq_len * arch.W * item
+    if _has_history(arch):
+        per_row = (arch.n_layers * arch.D + 2 * arch.W) * seq_len * item
+    else:
+        per_row = (arch.n_layers + 3) * seq_len * arch.W * item
     if a.row_chunk == "auto":
         avail = _mem_available()
         mem_div = max(1, int(getattr(a, "mem_divisor", 1) or 1))
@@ -2203,8 +2237,8 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     if chunk_active:
         log("hout: --segment auto -> 1 (row-chunking is active)")
         return 1
-    if _is_looped(arch):
-        log("hout: --segment auto -> 1 (looped architecture)")
+    if _is_looped(arch) or _has_history(arch):
+        log("hout: --segment auto -> 1 (looped / history-carried architecture)")
         return 1
     dev = torch.device(arch.dev)
     if dev.type != "cuda" or not torch.cuda.is_available():

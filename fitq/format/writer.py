@@ -858,8 +858,18 @@ def _pwrite_all(fd: int, b: memoryview, off: int):
         b, off = b[n:], off + n
 
 
+def _unlink_source_with_sidecars(path) -> None:
+    """Remove a finished work-directory source file and its metadata sidecars if present."""
+    src = Path(path)
+    for p in (src, plan_sidecar_path(src), Path(str(src) + ".meta.json")):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names, reuse=None,
-                verify_prepacked: bool = True) -> list:
+                verify_prepacked: bool = True, delete_after: bool = False) -> list:
     """DirectWriter.put() of a file source's records on this process's own handle of <path>.partial. planned: {name:
     (entry, part sizes, sha256, {part: offset in the data region})} of exactly this source's records. PrepackedRecords
     stream directly to ``tmp`` with ZERO bit-packing (and single streaming SHA-256 verification when
@@ -921,6 +931,8 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
     missing = sorted(set(planned) - done)
     if missing:
         raise HxFormatError(f"{len(missing)} planned tensor(s) not in the source at put, e.g. {missing[:3]}")
+    if delete_after:
+        _unlink_source_with_sidecars(path)
     return sorted(done)
 
 
@@ -997,6 +1009,7 @@ def _drain(job: str, sources: list, arg, counter=None, stop=None) -> dict:
                 else _put_source(
                     sources[i], *arg[:2], arg[2][i], tm, arg[3], arg[4],
                     verify_prepacked=(arg[5] if len(arg) > 5 else True),
+                    delete_after=(i in arg[6] if len(arg) > 6 else False),
                 )
             )
         except BaseException as e:
@@ -1124,8 +1137,10 @@ class WritePool:
         self._phase = _PoolPhase.PLANNED
         return len(self.w.entries)
 
-    def put(self, main):
-        """Pass 2 (after the DirectWriter's begin(), before its finish()): every record written at its offset."""
+    def put(self, main, *, delete_sources=False):
+        """Pass 2 (after the DirectWriter's begin(), before its finish()): every record written at its offset.
+        When ``delete_sources`` is True or a collection of source paths, each matching source file (and its
+        metadata sidecars) is removed immediately after its payload bytes have been written and verified."""
         if self._phase != _PoolPhase.PLANNED:
             raise HxFormatError(f"WritePool.put() in phase {self._phase.value!r} (expected 'planned')")
         w = self.w
@@ -1133,7 +1148,18 @@ class WritePool:
             raise HxFormatError("WritePool.put() before plan() and the DirectWriter's begin()")
         w._f.flush()
         plans = {i: {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n]) for n in self.src[i]} for i in self.src}
-        got = self._run("put", main, (str(w.tmp), w.base, plans, w.names, w.reuse_path, w.verify_prepacked))
+        if delete_sources is True:
+            del_indices: frozenset[int] = frozenset(range(len(self.sources)))
+        elif delete_sources:
+            del_paths = {str(Path(p).resolve()) for p in delete_sources}
+            del_indices = frozenset(
+                i for i, s in enumerate(self.sources) if str(Path(s).resolve()) in del_paths
+            )
+        else:
+            del_indices = frozenset()
+        got = self._run(
+            "put", main, (str(w.tmp), w.base, plans, w.names, w.reuse_path, w.verify_prepacked, del_indices)
+        )
         for i in range(len(self.sources)):
             if sorted(got[i]) != sorted(self.src[i]):
                 raise HxFormatError(f"write pool: {self.sources[i]}: put {len(got[i])} records, planned "

@@ -3,6 +3,7 @@
 """Final FITQ container assembly: table encoding, ends quantization, sidecars, DirectWriter/WritePool, and verification."""
 from __future__ import annotations
 
+import gc
 import os
 import platform
 import shutil
@@ -22,12 +23,213 @@ from fitq.format.container import (
     DirectWriter,
     Names,
     WritePool,
+    _unlink_source_with_sidecars,
     copy_source_files,
     read as fitq_read,
     source_files_meta,
     write_stats_sidecar,
 )
 from fitq.format.records import ExactTensor
+
+DELETE_AS_WRITTEN_FREE_RATIO = 1.25
+
+
+def _dir_bytes(path: Path) -> int:
+    """Return total logical byte size of a file or directory tree (0 if missing)."""
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += int((Path(root) / fn).stat().st_size)
+            except OSError:
+                pass
+    return total
+
+
+def _path_overlaps(target: Path, protected: list[Path]) -> bool:
+    """Return True if deleting ``target`` could delete or contain any path in ``protected`` (or filesystem root)."""
+    try:
+        tres = target.resolve()
+        if tres == tres.parent:
+            return True
+        for p in protected:
+            pres = p.resolve()
+            if tres == pres or pres.is_relative_to(tres):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _reclaim_pre_assembly_scratch(
+    *,
+    work: Path,
+    tdir: Path,
+    capd: Path,
+    folder: Path,
+    model_dir: Path,
+    streams: dict,
+    hsrc=None,
+    hout_dir: Path | None = None,
+    hout_internal: bool = False,
+    round_from: str | None = None,
+    record_to: str | None = None,
+    keep_work: bool = False,
+    partial: bool = False,
+    log=print,
+) -> int:
+    """Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE final model.fitq assembly.
+
+    Never deletes anything when ``keep_work`` or ``partial`` is True, never deletes a ``--round-from`` /
+    ``--record-to`` recording, never deletes a user-supplied external ``--hout`` directory, and never touches
+    any path that overlaps the output folder or source model directory. Returns reclaimed bytes.
+    """
+    if keep_work or partial:
+        return 0
+
+    protected = [folder, model_dir]
+    reclaimed = 0
+    removed_labels: list[str] = []
+
+    # 1. Close stream mmaps so Linux reclaims disk blocks immediately on unlink, then remove stream files/dir.
+    extra_stream_files: list[Path] = []
+    if streams:
+        for st_obj in list(streams.values()):
+            if hasattr(st_obj, "path") and callable(st_obj.path):
+                for p_idx in (0, 1):
+                    try:
+                        extra_stream_files.append(Path(st_obj.path(p_idx)))
+                    except Exception:
+                        pass
+            if hasattr(st_obj, "h") and isinstance(st_obj.h, dict):
+                st_obj.h.clear()
+        streams.clear()
+        gc.collect()
+
+    sdir = tdir / "streams"
+    stream_reclaimed = 0
+    if sdir.is_dir() and not _path_overlaps(sdir, protected):
+        stream_reclaimed += _dir_bytes(sdir)
+        shutil.rmtree(sdir, ignore_errors=True)
+    for sf in extra_stream_files:
+        if sf.is_file() and not _path_overlaps(sf, protected):
+            stream_reclaimed += _dir_bytes(sf)
+            try:
+                sf.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if stream_reclaimed > 0:
+        reclaimed += stream_reclaimed
+        removed_labels.append("streams")
+
+    # 2. Remove transient capture directory (NEVER when --round-from / --record-to).
+    if not round_from and not record_to:
+        tcap = tdir / "capture"
+        try:
+            same_cap = capd.resolve() == tcap.resolve()
+        except OSError:
+            same_cap = False
+        if same_cap and tcap.is_dir() and not _path_overlaps(tcap, protected):
+            cap_b = _dir_bytes(tcap)
+            shutil.rmtree(tcap, ignore_errors=True)
+            reclaimed += cap_b
+            if cap_b > 0:
+                removed_labels.append("capture")
+
+    # 3. Close HoutSource and remove internal hout directory ONLY when built internally for this run.
+    if hsrc is not None and hasattr(hsrc, "close") and callable(hsrc.close):
+        hsrc.close()
+    if hout_internal and hout_dir is not None:
+        hpath = Path(hout_dir)
+        try:
+            wres = work.resolve()
+            hres = hpath.resolve()
+            in_work = hres != wres and hres.is_relative_to(wres)
+        except OSError:
+            in_work = False
+        if in_work and hpath.is_dir() and not _path_overlaps(hpath, protected):
+            hb = _dir_bytes(hpath)
+            shutil.rmtree(hpath, ignore_errors=True)
+            reclaimed += hb
+            if hb > 0:
+                removed_labels.append("hout")
+        for aux_root, aux_name in ((work, "hout_in"), (tdir, "hout_work")):
+            aux = aux_root / aux_name
+            try:
+                aux_ok = aux.is_dir() and aux.resolve() != aux_root.resolve() and aux.resolve().is_relative_to(aux_root.resolve())
+            except OSError:
+                aux_ok = False
+            if aux_ok and not _path_overlaps(aux, protected):
+                reclaimed += _dir_bytes(aux)
+                shutil.rmtree(aux, ignore_errors=True)
+
+    if reclaimed > 0:
+        detail = f" ({', '.join(removed_labels)})" if removed_labels else ""
+        log(f"pre-assembly cleanup: reclaimed {reclaimed / 1e9:.3f} GB of finished scratch{detail}")
+    return reclaimed
+
+
+def _should_delete_layers_as_written(
+    *,
+    layers_dir: Path,
+    out_dir: Path,
+    planned_bytes: int,
+    keep_work: bool,
+    partial: bool,
+    save_orig: bool,
+    fingerprint: bool,
+    free_bytes_override: int | None = None,
+    same_fs_override: bool | None = None,
+) -> tuple[bool, int | None, bool]:
+    """Return ``(enabled, free_bytes, same_fs)`` for tight-disk delete-as-written mode.
+
+    Enabled ONLY when all safety guards pass, ``layers_dir`` and ``out_dir`` reside on the same filesystem,
+    and ``free_bytes < int(1.25 * planned_bytes)``.
+    """
+    if keep_work or partial or save_orig or fingerprint or int(planned_bytes) <= 0:
+        return False, free_bytes_override, False
+    if same_fs_override is not None:
+        same_fs = bool(same_fs_override)
+    else:
+        try:
+            same_fs = (
+                layers_dir.exists()
+                and out_dir.exists()
+                and os.stat(layers_dir).st_dev == os.stat(out_dir).st_dev
+            )
+        except OSError:
+            same_fs = False
+    if not same_fs:
+        return False, free_bytes_override, False
+    if free_bytes_override is not None:
+        free_bytes = int(free_bytes_override)
+    else:
+        try:
+            free_bytes = int(shutil.disk_usage(out_dir).free)
+        except OSError:
+            return False, None, same_fs
+    threshold = int(DELETE_AS_WRITTEN_FREE_RATIO * int(planned_bytes))
+    return (free_bytes < threshold), free_bytes, same_fs
+
+
+def _format_low_disk_warning(free_bytes: int, planned_bytes: int) -> str:
+    free_gb = free_bytes / 1e9
+    plan_gb = planned_bytes / 1e9
+    thresh_gb = (DELETE_AS_WRITTEN_FREE_RATIO * planned_bytes) / 1e9
+    return (
+        f"WARNING: LOW FREE DISK DETECTED ({free_gb:.2f} GB free vs {plan_gb:.2f} GB planned {WEIGHTS_NAME}, "
+        f"< {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x threshold of {thresh_gb:.2f} GB).\n"
+        f"WARNING: Each work/layers/*.pt file will be deleted immediately after its bytes are written into "
+        f"{WEIGHTS_NAME} to prevent running out of space.\n"
+        f"WARNING: Resuming from layer checkpoints will NOT be possible if interrupted during final assembly."
+    )
 
 
 def table_key(k: str, unique_leaf: bool) -> str:
@@ -128,6 +330,10 @@ def assemble_and_write(
     atomic_write_json,
     log,
     verify_prepacked: bool = False,
+    hout_dir: Path | None = None,
+    hout_internal: bool = False,
+    free_bytes_override: int | None = None,
+    same_fs_override: bool | None = None,
     on_head_done=None,
     on_done=None,
 ) -> None:
@@ -184,6 +390,23 @@ def assemble_and_write(
     if a.stop_before_write and dev != "cpu":   # release the GPU: the rest is disk and CPU (rerun with --device cpu)
         log("rounding complete; stopping before the write (exit 4): rerun the same command with --device cpu")
         sys.exit(4)
+    # Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE DirectWriter writes model.fitq.
+    _reclaim_pre_assembly_scratch(
+        work=work,
+        tdir=tdir,
+        capd=capd,
+        folder=folder,
+        model_dir=Path(a.model),
+        streams=streams,
+        hsrc=hsrc,
+        hout_dir=hout_dir,
+        hout_internal=hout_internal,
+        round_from=getattr(a, "round_from", None),
+        record_to=getattr(a, "record_to", None),
+        keep_work=bool(a.keep_work),
+        partial=bool(partial),
+        log=log,
+    )
     with clock.phase("writing"):
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
@@ -194,6 +417,36 @@ def assemble_and_write(
             files.append(work / "layers" / "MTP.pt")
         tparts = ([work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt" for k in tables]
                   if ends_too and a.table != "exact" else [])
+
+        def _resolve_deletable_sources(planned_bytes: int) -> set[Path]:
+            enabled, free_b, _same_fs = _should_delete_layers_as_written(
+                layers_dir=work / "layers",
+                out_dir=out.parent,
+                planned_bytes=planned_bytes,
+                keep_work=bool(a.keep_work),
+                partial=bool(partial),
+                save_orig=bool(a.save_orig),
+                fingerprint=bool(a.fingerprint),
+                free_bytes_override=free_bytes_override,
+                same_fs_override=same_fs_override,
+            )
+            if not enabled or free_b is None:
+                return set()
+            log(_format_low_disk_warning(free_b, planned_bytes))
+            layers_root = (work / "layers").resolve()
+            reuse_res = Path(a.write_reuse).resolve() if a.write_reuse else None
+            out_set: set[Path] = set()
+            for p in files + tparts:
+                try:
+                    pres = p.resolve()
+                except OSError:
+                    continue
+                if pres == layers_root or not pres.is_relative_to(layers_root):
+                    continue
+                if reuse_res is not None and pres == reuse_res:
+                    continue
+                out_set.add(p)
+            return out_set
 
         def records_out():
             """Every record of the file, same sequence on every call; raises if a checkpoint tensor would be missing."""
@@ -273,7 +526,28 @@ def assemble_and_write(
             copy_source_files(a.model, folder, src_files)
             try:
                 w.begin(meta)
-                for r in records_out():
+                deletable = _resolve_deletable_sources(int(w.total))
+                names_done = set()
+                for f in files:
+                    d = torch.load(f, weights_only=False)
+                    for r in d["records"]:
+                        names_done.add(getattr(r, "name", None))
+                        w.put(r)
+                    del d
+                    if f in deletable:
+                        w._f.flush()
+                        _unlink_source_with_sidecars(f)
+                for r in ends["records"]:
+                    names_done.add(getattr(r, "name", None))
+                    w.put(r)
+                if ends_too and a.table != "exact":
+                    for k, tp in zip(tables, tparts):
+                        names_done.add(k)
+                        w.put(torch.load(tp, weights_only=False))
+                        if tp in deletable:
+                            w._f.flush()
+                            _unlink_source_with_sidecars(tp)
+                for r in exact_records(names_done):
                     w.put(r)
                 w.finish()
             finally:
@@ -291,7 +565,8 @@ def assemble_and_write(
                     log(f"write pool {pool.summary('plan')}")
                     copy_source_files(a.model, folder, src_files)
                     w.begin(meta)
-                    pool.put(main_records)
+                    deletable = _resolve_deletable_sources(int(w.total))
+                    pool.put(main_records, delete_sources=(deletable if deletable else False))
                     log(f"write pool {pool.summary('put')}")
                     wstats = pool.stats
                 w.finish()
@@ -316,8 +591,11 @@ def assemble_and_write(
                    work=str(work), transient=str(tdir)),
         clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
         capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
-    _cleanup_work_after_verify(out, folder, work, tdir, keep_work=(a.keep_work or partial or a.save_orig or a.fingerprint),
-                               log=log)
+    _cleanup_work_after_verify(
+        out, folder, work, tdir,
+        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.save_orig or a.fingerprint),
+        log=log,
+    )
 
 
 def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,

@@ -466,6 +466,7 @@ def _estimate_hout_segment(
     hidden_size: int,
     total_params: int = 0,
     is_looped: bool = False,
+    has_history: bool = False,
     gpus: list[str] | None = None,
     stage_device: str = "auto",
     free_vram_bytes_override: int | None = None,
@@ -476,7 +477,7 @@ def _estimate_hout_segment(
     physical GPU IDs even when ``CUDA_VISIBLE_DEVICES`` remaps logical indices).
     """
     n_l = max(1, int(n_layers))
-    if is_looped:
+    if is_looped or has_history:
         return 1
     free_vram = free_vram_bytes_override
     if free_vram is None:
@@ -512,20 +513,22 @@ def _hout_scratch_per_row_bytes(
     hidden_size: int,
     hc_mult: int = 1,
     is_looped: bool = False,
+    has_history: bool = False,
     carry_mult: int | None = None,
     segment: int = 1,
 ) -> int:
     """Transient disk scratch bytes per row for ``hout --row-chunk off`` (with 1.25x safety margin).
 
-    On looped models: ``(n_apps * D + 2 * W + D) * seq_len * 2`` where ``W = D * carry_mult``
-    (accounts for ``x0..xA`` history files of width ``D`` plus ``g0, g1`` carried gradient files of width ``W``!).
-    On non-looped models with ``--segment S``: ``(ceil(n_apps / S) + 3) * (D * hc_mult) * seq_len * 2``
+    On history-carried models (looped or unlooped AttnRes): ``(n_apps * D + 2 * W + D) * seq_len * 2``
+    where ``W = D * carry_mult`` (accounts for ``x0..xA`` compact history files of width ``D`` plus
+    ``g0, g1`` carried gradient files of width ``W``).
+    On other non-looped models with ``--segment S``: ``(ceil(n_apps / S) + 3) * (D * hc_mult) * seq_len * 2``
     (only segment boundary hidden-state files ``x0, xS, ..., xA`` plus ``g0, g1`` are stored on disk).
     """
     d_i = max(1, int(hidden_size))
     s_i = max(1, int(seq_len))
     a_i = max(1, int(n_apps))
-    if is_looped:
+    if is_looped or has_history:
         cm = max(1, int(carry_mult)) if carry_mult is not None else max(int(hc_mult), 9)
         w_i = d_i * cm
         raw = (a_i * d_i + 2 * w_i + d_i) * s_i * 2
@@ -545,7 +548,9 @@ def _select_hout_row_chunk(
     n_rows: int,
     seq_len: int,
     is_looped: bool,
+    has_history: bool = False,
     hc_mult: int = 1,
+    carry_mult: int | None = None,
     n_apps: int | None = None,
     segment: int = 1,
 ) -> str:
@@ -553,10 +558,14 @@ def _select_hout_row_chunk(
     if is_looped:
         return "off"
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
-    seg = max(1, int(segment))
-    eff_hidden = int(hidden_size) * max(1, int(hc_mult))
-    n_files = math.ceil(eff_apps / seg) + 3
-    est_bytes = max(1, n_files * int(n_rows) * int(seq_len) * eff_hidden * 2)
+    if has_history:
+        cm = max(1, int(carry_mult)) if carry_mult is not None else max(int(hc_mult), 9)
+        est_bytes = max(1, (eff_apps * int(hidden_size) + 2 * int(hidden_size) * cm + int(hidden_size)) * int(n_rows) * int(seq_len) * 2)
+    else:
+        seg = max(1, int(segment))
+        eff_hidden = int(hidden_size) * max(1, int(hc_mult))
+        n_files = math.ceil(eff_apps / seg) + 3
+        est_bytes = max(1, n_files * int(n_rows) * int(seq_len) * eff_hidden * 2)
     free_bytes = _free_disk_bytes(work_dir)
     if free_bytes is None:
         return "off"
@@ -581,6 +590,7 @@ def _build_hout_waves_plan(
     hc_mult: int,
     is_looped: bool,
     model_settings: str | None,
+    has_history: bool = False,
     carry_mult: int | None = None,
     segment: int = 1,
     free_bytes_override: int | None = None,
@@ -602,8 +612,8 @@ def _build_hout_waves_plan(
     if hout_row_chunk == "off":
         per_row_b = _hout_scratch_per_row_bytes(
             n_apps=n_apps, seq_len=seq_len, hidden_size=hidden_size,
-            hc_mult=hc_mult, is_looped=is_looped, carry_mult=carry_mult,
-            segment=segment,
+            hc_mult=hc_mult, is_looped=is_looped, has_history=has_history,
+            carry_mult=carry_mult, segment=segment,
         )
         free_b = _free_disk_bytes(work_dir) if free_bytes_override is None else int(free_bytes_override)
         if free_b is not None:
@@ -710,6 +720,7 @@ def _build_hout_waves_plan(
             "seq_len": int(seq_len),
             "hidden_size": int(hidden_size),
             "hc_mult": int(hc_mult),
+            "has_history": bool(has_history),
             "carry_mult": carry_mult,
             "segment": int(max(1, segment)),
             "is_looped": bool(is_looped),
@@ -1141,6 +1152,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     lp_dict = lp_info if isinstance(lp_info, dict) else {}
     n_apps_i = int(info.get("n_apps") or sum(int(lp_dict.get(l, 1)) for l in range(n_layers_i)))
     hc_mult = int(info.get("hc_mult") or 1)
+    has_history = bool(info.get("has_history", False))
     carry_mult = info.get("carry_mult")
     if hc_mult <= 1:
         try:
@@ -1155,6 +1167,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hidden_size=int(info.get("hidden_size") or 4096),
             total_params=int(total_params or 0),
             is_looped=is_looped,
+            has_history=has_history,
             gpus=gpus,
             stage_device=stage_device,
         )
@@ -1165,7 +1178,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             n_rows=n_est_rows,
             seq_len=eff_seq_len,
             is_looped=is_looped,
+            has_history=has_history,
             hc_mult=hc_mult,
+            carry_mult=carry_mult,
             n_apps=n_apps_i,
             segment=est_hout_seg,
         )
@@ -1204,6 +1219,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hc_mult=hc_mult,
             is_looped=is_looped,
             model_settings=opts["model_settings"],
+            has_history=has_history,
             carry_mult=carry_mult,
             segment=est_hout_seg,
             defer_disk_error=defer_hout_disk,
@@ -1245,7 +1261,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--vision", _VISION_TO_DRIVER[opts["vision"]],
         "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
         "--quality-rows", "0",
-        "--keep-work",
+        "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
     if is_moe and not is_looped:
         conv_argv.append("--capture-spill")
@@ -1265,7 +1281,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
-            conv_argv += ["--hout-sums", "split"]
+            conv_argv += ["--hout-sums", "split", "--hout-internal"]
         else:
             # A-P1-1: Auto-detect --hout-sums mode from precomputed --hout DIR's manifest.json
             man_h = Path(hout_dir) / "manifest.json"
@@ -1653,6 +1669,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
                 hc_mult=int(wpp["hc_mult"]),
                 is_looped=bool(wpp["is_looped"]),
                 model_settings=wpp.get("model_settings"),
+                has_history=bool(wpp.get("has_history", False)),
                 carry_mult=wpp.get("carry_mult"),
                 segment=int(wpp.get("segment", 1)),
             )

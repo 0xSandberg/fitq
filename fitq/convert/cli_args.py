@@ -136,10 +136,12 @@ def parser():
     p.add_argument("--sampletext-root", default=None,
                    help="optional external text-pack package directory (for legacy manifest readers)")
     p.add_argument("--hout", default=None, help="output statistics from fitq.convert.hout (default: built in --work)")
+    p.add_argument("--hout-internal", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--work", default=None, help="work directory (default: <out>.work); place on fast local storage")
     p.add_argument("--keep-work", action="store_true",
                    help="retain the <out>.work directory after final model.fitq write and verification succeed "
                         "(default: remove <out>.work after verification; never deleted on partial/budget exit 3 or error)")
+    p.add_argument("--defer-work-cleanup", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--transient", default=None,
                    help="directory for transient layer data (hidden-state streams, expert-call files, in-run "
                         "statistics scratch; default: --work); keep fixed across resumes")

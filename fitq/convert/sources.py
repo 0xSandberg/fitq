@@ -313,3 +313,7 @@ class HoutSource:
         man = None if self.manifest is None else {k: v for k, v in pathfree(self.manifest).items()
                                                   if k not in ("jobs", "seconds")}
         return {"legacy": self.legacy, "manifest": man, "files_read": dict(self.read)}
+
+    def close(self) -> None:
+        """Release any held state before the underlying output-statistics directory is removed."""
+        self.manifest = None

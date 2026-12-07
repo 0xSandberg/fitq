@@ -847,6 +847,7 @@ def estimate_conversion_resources(
     n_apps: int | None = None,
     hc_mult: int = 1,
     carry_mult: int | None = None,
+    has_history: bool = False,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and transient scratch disk (GB) for conversion (D4)."""
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
@@ -854,10 +855,11 @@ def estimate_conversion_resources(
     base_hidden = max(int(hidden_size), 1024)
     eff_hidden = base_hidden * eff_hc
     is_looped = eff_apps > int(n_layers)
+    uses_history = bool(has_history or is_looped)
     eff_carry = (
         max(1, int(carry_mult))
         if carry_mult is not None
-        else (max(eff_hc, 9) if is_looped else eff_hc)
+        else (max(eff_hc, 9) if uses_history else eff_hc)
     )
     carry_width = base_hidden * eff_carry
 
@@ -881,9 +883,10 @@ def estimate_conversion_resources(
     host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
 
     # Transient disk: hidden state streams (2x parity for convert + hout boundary/gradient files if twosided).
-    # Looped hout stores (n_apps + 1) history files of width D plus 2 carried gradient files of width W = D * carry_mult.
+    # History-carried hout (looped or unlooped AttnRes) stores compact history files of width D plus 2 carried
+    # gradient files of width W = D * carry_mult.
     if twosided:
-        if is_looped:
+        if uses_history:
             hout_disk_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * calib_rows * seq_len * 2.0 * 1.25) / float(GB)
         else:
             hout_disk_gb = ((eff_apps + 3) * calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
@@ -905,6 +908,6 @@ def estimate_conversion_resources(
         "estimated_gpu_vram_gib": round(peak_gpu_vram_gib, 1),
         "estimated_scratch_disk_gb": round(scratch_disk_gb, 1),
         "recommended_row_chunk": "off" if is_looped else "auto",
-        "recommended_segment": "1" if (is_looped or peak_gpu_vram_gib >= 16.0) else "auto",
+        "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",
     }

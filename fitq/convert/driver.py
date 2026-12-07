@@ -539,6 +539,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
         raise SystemExit("--hout and --hout-legacy are exclusive")
     rows_text = {"text_id": text.get("text_id"), "ids_sha256": text["ids_sha256"], "rows": calib_n,
                  "base_ids_sha256": ids_sha256(base)}
+    hdir: Path | None = None
+    hout_internal = False
     if a.rounding == "onesided":
         if a.hout or a.hout_legacy:
             raise SystemExit("--rounding onesided reads no output statistics: drop --hout")
@@ -547,47 +549,54 @@ def main(argv=None, *, hout_legacy: str | None = None):
         hsrc = HoutSource(Path(a.hout_legacy), legacy=True)
     else:
         hdir = Path(a.hout) if a.hout else work / "hout"
-        if not a.hout and not (hdir / "manifest.json").exists():
-            if a.worker:
-                raise SystemExit("--worker: the output statistics are not built yet (start workers after the lead "
-                                 "has built them)")
-            # in a child process: the statistics need deterministic GPU algorithms (CUBLAS_WORKSPACE_CONFIG set before
-            # CUDA starts), the conversion keeps the default cuBLAS settings of the reference stores (fitq/convert/hout_run.py)
-            log(f"building output statistics in {hdir} (seed {a.hout_seed}, {a.hout_labels} label draw(s), {calib_n} "
-                f"rows; child process)")
-            (work / "hout_in").mkdir(exist_ok=True)
-            atomic_torch_save(base.clone(), work / "hout_in" / "ids.pt")
-            atomic_write_json(work / "hout_in" / "text.json", rows_text)
-            # this tree first; the caller's other entries kept after it (e.g. a newer transformers for a model type the
-            # venv lacks: inkling2_loop needs >= 5.24)
-            pp = [str(ROOT)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(ROOT)]
-            env = dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8", PYTHONPATH=os.pathsep.join(pp))
-            cmd = [sys.executable, "-m", "fitq.convert.hout_run", "--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
-                   "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
-                   str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
-                   "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
-                   "--device", dev] + (["--model-settings", a.model_settings] if a.model_settings else [])
-            if a.budget_min is not None:
-                cmd += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
-            with clock.phase("statistics"):
-                rc = subprocess.run(cmd, env=env).returncode
-            if rc == 3:
-                log("budget reached while building the output statistics: rerun to resume")
-                sys.exit(3)
-            if rc != 0:
-                raise SystemExit(f"output statistics failed (fitq.convert.hout_run exit {rc})")
-        exp_opt = effective_moe_experts(a) == "onesided" and a.hout_experts is None
-        hsrc = HoutSource(hdir, legacy=False,
-                          expect=hout_expect(model_id, rows_text, a.hout_seed, a.hout_labels,
-                                             None, effective_hout_experts(a), a.hout_sums),
-                          experts_optional=exp_opt)
+        hout_internal = bool(a.hout is None or getattr(a, "hout_internal", False))
+        if (resumed and hout_internal and state.get("phase") in (RunPhase.WRITE.value, RunPhase.DONE.value)
+                and state.get("hout") is not None and not (hdir / "manifest.json").exists()):
+            hsrc = None
+        else:
+            if not a.hout and not (hdir / "manifest.json").exists():
+                if a.worker:
+                    raise SystemExit("--worker: the output statistics are not built yet (start workers after the lead "
+                                     "has built them)")
+                # in a child process: the statistics need deterministic GPU algorithms (CUBLAS_WORKSPACE_CONFIG set before
+                # CUDA starts), the conversion keeps the default cuBLAS settings of the reference stores (fitq/convert/hout_run.py)
+                log(f"building output statistics in {hdir} (seed {a.hout_seed}, {a.hout_labels} label draw(s), {calib_n} "
+                    f"rows; child process)")
+                (work / "hout_in").mkdir(exist_ok=True)
+                atomic_torch_save(base.clone(), work / "hout_in" / "ids.pt")
+                atomic_write_json(work / "hout_in" / "text.json", rows_text)
+                # this tree first; the caller's other entries kept after it (e.g. a newer transformers for a model type the
+                # venv lacks: inkling2_loop needs >= 5.24)
+                pp = [str(ROOT)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(ROOT)]
+                env = dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8", PYTHONPATH=os.pathsep.join(pp))
+                cmd = [sys.executable, "-m", "fitq.convert.hout_run", "--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
+                       "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
+                       str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
+                       "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
+                       "--device", dev] + (["--model-settings", a.model_settings] if a.model_settings else [])
+                if a.budget_min is not None:
+                    cmd += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
+                with clock.phase("statistics"):
+                    rc = subprocess.run(cmd, env=env).returncode
+                if rc == 3:
+                    log("budget reached while building the output statistics: rerun to resume")
+                    sys.exit(3)
+                if rc != 0:
+                    raise SystemExit(f"output statistics failed (fitq.convert.hout_run exit {rc})")
+            exp_opt = effective_moe_experts(a) == "onesided" and a.hout_experts is None
+            hsrc = HoutSource(hdir, legacy=False,
+                              expect=hout_expect(model_id, rows_text, a.hout_seed, a.hout_labels,
+                                                 None, effective_hout_experts(a), a.hout_sums),
+                              experts_optional=exp_opt)
 
     def hout_state():
         """the output statistics' record for the state and the file: this process's reads merged with those the state
         holds (an earlier job's, when resumed), so a resumed conversion records the same files_read as an uninterrupted
         one."""
-        hd = hsrc.describe() if hsrc is not None else None
-        if hd is not None and state.get("hout"):
+        if hsrc is None:
+            return dict(state["hout"]) if state.get("hout") else None
+        hd = hsrc.describe()
+        if state.get("hout"):
             hd["files_read"] = {**state["hout"].get("files_read", {}), **hd["files_read"]}
         return hd
 
@@ -2600,6 +2609,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
         chunk_store_cls=ChunkStore, shared_chunk_store_cls=SharedChunkStore,
         embedding_record=embedding_record, atomic_write_json=atomic_write_json, log=log,
         verify_prepacked=resumed,
+        hout_dir=hdir,
+        hout_internal=hout_internal,
         on_head_done=_on_head_done,
         on_done=_on_done,
     )
