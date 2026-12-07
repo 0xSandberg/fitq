@@ -39,12 +39,17 @@ def hadamard_matrix(b: int, device, dtype=None) -> torch.Tensor:
     return _HCACHE[key]
 
 
-TP_COL_SHARDED_SUFFIXES = (".o_proj", ".down_proj", ".out_proj", ".down", ".wo_ud", ".wo", ".shared_down_proj")
+TP_COL_SHARDED_SUFFIXES = (
+    ".o_proj", ".down_proj", ".out_proj", ".down", ".wo_ud", ".wo",
+    ".shared_down_proj", ".w2", ".wo_b",
+)
 TP_ROW_SHARDED_SUFFIXES = (
     ".q_proj", ".k_proj", ".v_proj", ".qkv_proj",
+    ".q_b_proj", ".kv_b_proj",
     ".gate_proj", ".up_proj", ".gate_up_proj",
     ".in_proj_qkv", ".in_proj_z",
-    ".wq", ".wk", ".wv", ".wqkv", ".w1", ".w3", ".w13",
+    ".wq", ".wq_b", ".wk", ".wv", ".wqkv", ".w1", ".w3", ".w13",
+    ".wo_a",
     ".wq_du", ".wk_dv", ".wv_dv",
     ".up", ".shared_up_proj", ".gate", ".gate_up",
     ".lm_head",

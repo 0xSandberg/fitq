@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import copy
 import gc
 import hashlib
@@ -1744,73 +1745,75 @@ def evaluate_checkpoint(
             for step_idx, (phys_l, _pass_idx) in enumerate(schedule):
                 rem_uses[phys_l] -= 1
                 keep_after = rem_uses[phys_l] > 0
-                if phys_l in orig_cache and phys_l in quant_cache:
-                    orig_layer = orig_cache[phys_l].to(dev)
+                ple_ctx = arch.ple_cache([phys_l], ids) if hasattr(arch, "ple_cache") else contextlib.nullcontext()
+                with ple_ctx:
+                    if phys_l in orig_cache and phys_l in quant_cache:
+                        orig_layer = orig_cache[phys_l].to(dev)
+                        orig_h = _run_batched_layer(
+                            arch, orig_layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
+                        )
+                        if noise_h is not None and noise_ids is not None:
+                            noise_h = _run_batched_layer(
+                                arch, orig_layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
+                            )
+                        if keep_after:
+                            orig_layer.to("cpu")
+                        else:
+                            cached_bytes -= _module_bytes(orig_layer)
+                            del orig_cache[phys_l], orig_layer
+                        quant_layer = quant_cache[phys_l].to(dev)
+                        quant_h = _run_batched_layer(
+                            arch, quant_layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app
+                        )
+                        if keep_after:
+                            quant_layer.to("cpu")
+                        else:
+                            cached_bytes -= _module_bytes(quant_layer)
+                            del quant_cache[phys_l], quant_layer
+                        if not keep_after:
+                            _maybe_clear_cuda(dev)
+                        continue
+
+                    skip_p = phys_l if (keep_after and max_cache_bytes > 0) else None
+                    if pf_item is not None and pf_item[0] == phys_l:
+                        raw = pf_item[1].result()  # type: ignore[attr-defined]
+                        pf_item = None
+                        _kick_prefetch(step_idx, skip_phys=skip_p)
+                        layer = arch.build_layer(phys_l, raw=raw)
+                        del raw
+                    else:
+                        layer = arch.build_layer(phys_l)
+                        _kick_prefetch(step_idx, skip_phys=skip_p)
                     orig_h = _run_batched_layer(
-                        arch, orig_layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
+                        arch, layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
                     )
                     if noise_h is not None and noise_ids is not None:
                         noise_h = _run_batched_layer(
-                            arch, orig_layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
+                            arch, layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
                         )
-                    if keep_after:
-                        orig_layer.to("cpu")
-                    else:
-                        cached_bytes -= _module_bytes(orig_layer)
-                        del orig_cache[phys_l], orig_layer
-                    quant_layer = quant_cache[phys_l].to(dev)
+                    lbytes = _module_bytes(layer) if keep_after and max_cache_bytes > 0 else 0
+                    will_cache = keep_after and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
+                    if will_cache:
+                        orig_cpu = copy.deepcopy(layer).to("cpu")
+                        orig_cache[phys_l] = orig_cpu
+                        cached_bytes += _module_bytes(orig_cpu)
+                    n_swapped, n_a8 = _apply_hx_layer(
+                        arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables
+                    )
+                    if phys_l not in seen_phys:
+                        tensors_applied += n_swapped
+                        a8_matrices += n_a8
+                        seen_phys.add(phys_l)
                     quant_h = _run_batched_layer(
-                        arch, quant_layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app
+                        arch, layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app
                     )
-                    if keep_after:
-                        quant_layer.to("cpu")
+                    if will_cache:
+                        layer.to("cpu")
+                        quant_cache[phys_l] = layer
+                        cached_bytes += _module_bytes(layer)
                     else:
-                        cached_bytes -= _module_bytes(quant_layer)
-                        del quant_cache[phys_l], quant_layer
-                    if not keep_after:
-                        _maybe_clear_cuda(dev)
-                    continue
-
-                skip_p = phys_l if (keep_after and max_cache_bytes > 0) else None
-                if pf_item is not None and pf_item[0] == phys_l:
-                    raw = pf_item[1].result()  # type: ignore[attr-defined]
-                    pf_item = None
-                    _kick_prefetch(step_idx, skip_phys=skip_p)
-                    layer = arch.build_layer(phys_l, raw=raw)
-                    del raw
-                else:
-                    layer = arch.build_layer(phys_l)
-                    _kick_prefetch(step_idx, skip_phys=skip_p)
-                orig_h = _run_batched_layer(
-                    arch, layer, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app
-                )
-                if noise_h is not None and noise_ids is not None:
-                    noise_h = _run_batched_layer(
-                        arch, layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
-                    )
-                lbytes = _module_bytes(layer) if keep_after and max_cache_bytes > 0 else 0
-                will_cache = keep_after and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
-                if will_cache:
-                    orig_cpu = copy.deepcopy(layer).to("cpu")
-                    orig_cache[phys_l] = orig_cpu
-                    cached_bytes += _module_bytes(orig_cpu)
-                n_swapped, n_a8 = _apply_hx_layer(
-                    arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables
-                )
-                if phys_l not in seen_phys:
-                    tensors_applied += n_swapped
-                    a8_matrices += n_a8
-                    seen_phys.add(phys_l)
-                quant_h = _run_batched_layer(
-                    arch, layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app
-                )
-                if will_cache:
-                    layer.to("cpu")
-                    quant_cache[phys_l] = layer
-                    cached_bytes += _module_bytes(layer)
-                else:
-                    del layer
-                _maybe_clear_cuda(dev)
+                        del layer
+                    _maybe_clear_cuda(dev)
         finally:
             if pf_item is not None:
                 try:

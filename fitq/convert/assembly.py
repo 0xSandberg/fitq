@@ -619,7 +619,11 @@ def assemble_and_write(
                     if role == "vision" and a.vision != "exact":
                         yield vision_record(k, arch.ck.get(k), a.vision)
                     else:
-                        yield ExactTensor(name=k, tensor=arch.ck.get(k), role="mtp" if role == "mtp_experts" else role)
+                        yield ExactTensor(
+                            name=k,
+                            tensor=arch.ck.get(k),
+                            role="mtp" if role in ("mtp_experts", "mtp_fc") else role,
+                        )
                 elif role in ("experts", "mtp_experts"):
                     continue    # fused / per-expert source tensors: stored per expert, gate and up stacked
                 elif (k not in names_done

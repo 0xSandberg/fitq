@@ -263,12 +263,17 @@ class _EngramHasher:
         vocab_size = int(tc.vocab_size)
         comp_vocab = int(getattr(tc, "engram_compressed_vocab_size", 0) or vocab_size)
         pad_tok = int(getattr(tc, "engram_pad_token_id", 2))
-        tok_map = None
         if comp_vocab != vocab_size:
             tok_map = self._try_build_compressed_map(model_dir, comp_vocab)
-        if tok_map is None:
+            if tok_map is None:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 Engram requires a compressed token map "
+                    f"(engram_compressed_vocab_size={comp_vocab} != vocab_size={vocab_size}) "
+                    f"from {model_dir / 'tokenizer.json'}, but construction returned None; "
+                    f"refusing to silently fall back to uncompressed token ids"
+                )
+        else:
             tok_map = np.arange(vocab_size, dtype=np.int64)
-            comp_vocab = vocab_size
         self.token_map = tok_map
         self.pad_id = int(self.token_map[pad_tok]) if pad_tok < len(self.token_map) else 0
         flat = [[p for per_ngram in layer for p in per_ngram] for layer in layout.primes]
@@ -284,14 +289,20 @@ class _EngramHasher:
         self.multipliers = np.stack(mults, axis=0)  # [n_engram_layers, max_ngram_size]
 
     @staticmethod
-    def _try_build_compressed_map(model_dir: Path, expected_vocab: int) -> np.ndarray | None:
+    def _try_build_compressed_map(model_dir: Path, expected_vocab: int) -> np.ndarray:
         try:
             from tokenizers import Regex, Tokenizer, normalizers
-        except Exception:
-            return None
+        except Exception as e:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 Engram compressed token map (expected_vocab={expected_vocab}) "
+                f"requires the `tokenizers` package: {e}"
+            ) from e
         tj = model_dir / "tokenizer.json"
         if not tj.is_file():
-            return None
+            raise RuntimeError(
+                f"DeepSeek-V4.1 Engram compressed token map (expected_vocab={expected_vocab}) "
+                f"requires {tj}, but the file was not found"
+            )
         try:
             backend = Tokenizer.from_file(str(tj))
             v = backend.get_vocab_size(with_added_tokens=True)
@@ -320,11 +331,17 @@ class _EngramHasher:
                     nid = len(key_to_new)
                     key_to_new[key] = nid
                 lookup[tid] = nid
-            if len(key_to_new) == expected_vocab:
-                return lookup
-        except Exception:
-            return None
-        return None
+        except Exception as e:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 Engram failed to build compressed token map from {tj} "
+                f"(expected_vocab={expected_vocab}): {e}"
+            ) from e
+        if len(key_to_new) != expected_vocab:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 Engram compressed token map size mismatch from {tj}: "
+                f"got {len(key_to_new)} unique normalized tokens, expected {expected_vocab}"
+            )
+        return lookup
 
     def hash_layer(self, input_ids: torch.Tensor, layer_hash_idx: int) -> np.ndarray:
         """Returns [B, S, n_hash_cols] int64 table row indices for engram layer `layer_hash_idx`."""

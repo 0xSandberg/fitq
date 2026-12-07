@@ -1721,9 +1721,9 @@ def test_pytorch_compat_max_smem_optin_fallback_and_pmvit_dispatch(monkeypatch):
 def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     """Default --quality max behavior across every targeting flag combination in fitq plan and fitq quantize:
       1. Omitted --quality + --bpw / --vram / --target-gb -> max + effort 2x + sensitivity + 256 dense rows + banner.
-      2. Omitted --quality + --bits / --width-map -> fixed-width max (standard + two-sided + effort 2x, no sensitivity) + banner.
+      2. Omitted --quality + --bits / --width-map -> fixed-width max (two-sided + effort 2x, no sensitivity) + banner.
       3. Omitted --quality + --sensitivity DIR -> max + reuses --sensitivity + effort 2x (no sensitivity stage) + banner.
-      4. Explicit --quality max + --bits / --width-map -> refused loudly in both plan & quantize.
+      4. Explicit --quality max + --bits / --width-map -> resolves cleanly (matching --help); --sensitivity + fixed refused.
       5. Explicit --quality standard & --quality fast -> unchanged (1x effort, 128 dense rows, fast skips hout, no default banner).
     """
     from safetensors.torch import save_file
@@ -1836,7 +1836,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         rc, doc, err = _run_q(*fixed_args, use_raw=True)
         assert rc == 0, f"{fixed_args}: err={err}"
         assert doc is not None
-        assert doc["quality"] == "standard"
+        assert doc["quality"] == "max"
         assert doc["effort"] == "2x"
         snames = [s["name"] for s in doc["stages"]]
         assert snames == ["ingest", "hout", "convert", "verify"]
@@ -1855,13 +1855,13 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     # Omitted --quality + --bits 2 --allow-lowbit emits asymmetric --effort 2x (driver maps t2->1x keep=2048 cleanly)
     rc_b2, doc_b2, _ = _run_q("--bits", "2", "--allow-lowbit")
     assert rc_b2 == 0 and doc_b2 is not None
-    assert doc_b2["quality"] == "standard" and doc_b2["effort"] == "2x"
+    assert doc_b2["quality"] == "max" and doc_b2["effort"] == "2x"
 
-    # fitq plan with omitted --quality + --bits 4 succeeds with quality=standard
+    # fitq plan with omitted --quality + --bits 4 succeeds with quality=max (consistent with quantize)
     rc_pb = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     cap_pb = capsys.readouterr()
     assert rc_pb == 0, cap_pb.err
-    assert json.loads(cap_pb.out)["quality"] == "standard"
+    assert json.loads(cap_pb.out)["quality"] == "max"
 
     # 3. Omitted --quality + --sensitivity DIR -> max + reuses --sensitivity + 2x effort (no sensitivity stage)
     rc_s, doc_s, err_s = _run_q("--bpw", "4.0", "--sensitivity", str(sens_dir), use_raw=True)
@@ -1883,19 +1883,33 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert ps_doc["summary"]["alloc"] == "sensitivity"
     assert ps_doc["summary"]["allocation_source"] == "sensitivity_measured"
 
-    # 4. Explicit --quality max + --bits / --width-map -> refused loudly!
-    for bad_args in (
+    # 4. Explicit --quality max + --bits / --width-map resolves cleanly (matches --help and omitted --quality);
+    #    --sensitivity DIR + --bits / --width-map is still refused loudly!
+    for exp_args in (
         ("--bits", "4", "--quality", "max"),
         ("--width-map", str(wmap_path), "--quality", "max"),
     ):
-        rc_bad, _, err_bad = _run_q(*bad_args)
+        rc_exp, doc_exp, err_exp = _run_q(*exp_args, use_raw=True)
+        assert rc_exp == 0, f"{exp_args}: err={err_exp}"
+        assert doc_exp is not None
+        assert doc_exp["quality"] == "max"
+        assert doc_exp["effort"] == "2x"
+        assert [s["name"] for s in doc_exp["stages"]] == ["ingest", "hout", "convert", "verify"]
+    rc_pexp = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "max", "--json"])
+    cap_pexp = capsys.readouterr()
+    assert rc_pexp == 0, cap_pexp.err
+    assert json.loads(cap_pexp.out)["quality"] == "max"
+    for bad_sens in (
+        ("--bits", "4", "--sensitivity", str(sens_dir)),
+        ("--width-map", str(wmap_path), "--sensitivity", str(sens_dir)),
+    ):
+        rc_bad, _, err_bad = _run_q(*bad_sens)
         assert rc_bad == 2
-        assert "--quality max" in err_bad and "cannot be combined with fixed" in err_bad
-
-    rc_pbad = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "max"])
+        assert "--sensitivity DIR" in err_bad and "cannot be combined with fixed" in err_bad
+    rc_pbad = fq_plan.main(["--model", str(mdir), "--bits", "4", "--sensitivity", str(sens_dir)])
     err_pbad = capsys.readouterr().err
     assert rc_pbad == 2
-    assert "--quality max" in err_pbad and "cannot be combined with fixed" in err_pbad
+    assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
 
     # 5. Explicit --quality standard and --quality fast -> unchanged
     rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--quality", "standard", use_raw=True)

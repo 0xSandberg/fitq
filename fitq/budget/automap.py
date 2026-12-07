@@ -575,6 +575,17 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             continue
 
         max_layer = max(max_layer, layer)
+        if st is not None and st.arch.get("code_path") == "ergo" and len(shape) >= 2:
+            rel = name[len(layer_pfx):] if name.startswith(layer_pfx) else name
+            if rel in ("feed_forward.shared_up_proj", "feed_forward.shared_down_proj"):
+                shape = [*shape[:-2], shape[-1], shape[-2]]
+            elif rel in ("feed_forward.up_proj", "feed_forward.down_proj"):
+                has_bfp = (
+                    any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
+                    or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
+                )
+                if not has_bfp:
+                    shape = [*shape[:-2], shape[-1], shape[-2]]
         if len(shape) >= 2:
             max_linear_dim = max(max_linear_dim, int(shape[-1]), int(shape[-2]))
 

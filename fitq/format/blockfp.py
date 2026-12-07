@@ -169,6 +169,12 @@ def _mul_2d_block_scale(v: np.ndarray, s: np.ndarray, br: int, bc: int) -> np.nd
     if N == sr * br and K == sc * bc:
         out = v.reshape(sr, br, sc, bc) * s[:, None, :, None]
         return out.reshape(N, K)
+    if br == 1 and sr == N:
+        out = np.empty_like(v, dtype=np.float32)
+        for c_i in range(sc):
+            c0, c1 = c_i * bc, min(K, (c_i + 1) * bc)
+            out[:, c0:c1] = v[:, c0:c1] * s[:, c_i : c_i + 1]
+        return out
     # Partial edge block fallback (in-place per row-block strip to keep peak memory small)
     out = np.empty_like(v, dtype=np.float32)
     for r_i in range(sr):
@@ -441,18 +447,16 @@ class BlockSource:
                 if r1 == r0:
                     return np.empty((0, int(d_view.shape[1])), dtype=np.float32)
                 if r1 > r0:
-                    if s_view.size == 1:
+                    if s_view.size == 1 and self.kind != "fp8_e8m0_2d":
                         d_e = np.array(d_view[r0:r1], order="C")
                         s_e = np.array(s_view, order="C")
-                        return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=self.block_size)
-                                if self.kind == "fp8_e8m0_2d"
-                                else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size))
+                        return fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size)
                     if (s_view.ndim == 1 and int(s_view.shape[0]) == N_tot) or (
                         s_view.ndim == 2 and int(s_view.shape[0]) == N_tot and int(s_view.shape[1]) == 1
                     ):
                         d_e = np.array(d_view[r0:r1], order="C")
                         s_e = np.array(s_view[r0:r1], order="C")
-                        return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=self.block_size)
+                        return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(1, int(d_view.shape[1])))
                                 if self.kind == "fp8_e8m0_2d"
                                 else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size))
                     if s_view.ndim == 2:
@@ -471,6 +475,61 @@ class BlockSource:
                             return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(br, bc))
                                     if self.kind == "fp8_e8m0_2d"
                                     else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=(br, bc)))
+            # Bounded 1D row-gather fast path (indexed arrays, lists, or unaligned/strided slices):
+            # gathers only d_view[idx] and matching block-row scales before dequantization (never copies full table).
+            if rows is not None:
+                N_tot = int(d_view.shape[0])
+                K_tot = int(d_view.shape[1])
+                idx_1d: np.ndarray | None = None
+                if isinstance(rows, slice):
+                    idx_1d = np.arange(*rows.indices(N_tot), dtype=np.int64)
+                else:
+                    raw_idx = np.asarray(rows)
+                    if raw_idx.ndim == 1:
+                        if raw_idx.dtype == np.bool_:
+                            if raw_idx.shape[0] != N_tot:
+                                raise IndexError(
+                                    f"boolean index did not match indexed array along axis 0; "
+                                    f"size of axis is {N_tot} but size of corresponding boolean axis is {raw_idx.shape[0]}"
+                                )
+                            idx_1d = np.flatnonzero(raw_idx).astype(np.int64, copy=False)
+                        elif np.issubdtype(raw_idx.dtype, np.integer):
+                            idx_1d = raw_idx.astype(np.int64, copy=False)
+                if idx_1d is not None:
+                    if idx_1d.size == 0:
+                        return np.empty((0, K_tot), dtype=np.float32)
+                    idx_norm = np.where(idx_1d < 0, idx_1d + N_tot, idx_1d)
+                    if bool((idx_norm < 0).any() or (idx_norm >= N_tot).any()):
+                        bad = int(idx_1d[np.flatnonzero((idx_norm < 0) | (idx_norm >= N_tot))[0]])
+                        raise IndexError(f"index {bad} is out of bounds for axis 0 with size {N_tot}")
+                    if s_view.size == 1 and self.kind != "fp8_e8m0_2d":
+                        d_e = np.array(d_view[idx_norm], order="C")
+                        s_e = np.array(s_view, order="C")
+                        return fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size)
+                    if (s_view.ndim == 1 and int(s_view.shape[0]) == N_tot) or (
+                        s_view.ndim == 2 and int(s_view.shape[0]) == N_tot and int(s_view.shape[1]) == 1
+                    ):
+                        d_e = np.array(d_view[idx_norm], order="C")
+                        s_e = np.array(s_view[idx_norm], order="C")
+                        return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(1, K_tot))
+                                if self.kind == "fp8_e8m0_2d"
+                                else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size))
+                    if s_view.ndim == 2:
+                        sr, sc = int(s_view.shape[0]), int(s_view.shape[1])
+                        if self.block_size is not None:
+                            br, bc = int(self.block_size[0]), int(self.block_size[1])
+                        elif sr > 0 and sc > 0 and N_tot % sr == 0 and K_tot % sc == 0:
+                            br, bc = N_tot // sr, K_tot // sc
+                        else:
+                            br, bc = None, None
+                        if (br is not None and br > 0 and bc is not None and bc > 0
+                                and sr == (N_tot + br - 1) // br
+                                and sc == (K_tot + bc - 1) // bc):
+                            d_e = np.array(d_view[idx_norm], order="C")
+                            s_e = np.array(s_view[idx_norm // br], order="C")
+                            return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(1, bc))
+                                    if self.kind == "fp8_e8m0_2d"
+                                    else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=(1, bc)))
             d_e = np.array(d_view, order="C")
             s_e = np.array(s_view, order="C")
             if self.kind == "fp8_e8m0_2d":
