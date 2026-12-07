@@ -19,10 +19,25 @@ import numpy as np
 
 # Width ladder ordering from narrowest to exact (matches fitq.budget.rules.OPTION2_LADDER)
 ORDER: list[str] = ["2", "2.5", "3", "3.5", "4", "5", "6", "6p", "8", "exact"]
+_ORDER_BITS: dict[str, float] = {
+    "2": 2.0, "2.5": 2.5, "3": 3.0, "3.5": 3.5, "4": 4.0, "5": 5.0, "6": 6.0, "6p": 6.0, "8": 8.0, "exact": 16.0,
+}
+
+
+def _width_sort_key(w: str) -> tuple[float, int, str]:
+    if w in _ORDER_BITS:
+        return (_ORDER_BITS[w], ORDER.index(w), w)
+    try:
+        return (float(w), 50, w)
+    except ValueError:
+        return (99.0, 99, w)
 
 
 def _ladder(allowed) -> list:
-    return [w for w in ORDER if w in allowed]
+    in_ord = [w for w in ORDER if w in allowed]
+    if len(in_ord) == len(allowed):
+        return in_ord
+    return sorted(allowed, key=_width_sort_key)
 
 
 def dp(units: list, D: dict, cost, allowed: dict, budget: int, fixed: int, quantum: int | None = None) -> dict:

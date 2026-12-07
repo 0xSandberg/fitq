@@ -1073,6 +1073,133 @@ def _same_device(a: torch.device, b: torch.device) -> bool:
     return a.index == b.index
 
 
+def _extract_experts_inputs(
+    args: tuple,
+    kwargs: dict,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Extract ``(hidden_states, top_k_index, top_k_weights)`` from an MoE experts module call."""
+    x = args[0] if len(args) >= 1 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
+    idx: torch.Tensor | None = None
+    wts: torch.Tensor | None = None
+    for a in args[1:3]:
+        if not isinstance(a, torch.Tensor):
+            continue
+        if not a.is_floating_point() and idx is None:
+            idx = a
+        elif a.is_floating_point() and wts is None:
+            wts = a
+    if idx is None:
+        for k in ("top_k_index", "selected_experts", "router_indices"):
+            v = kwargs.get(k)
+            if isinstance(v, torch.Tensor) and not v.is_floating_point():
+                idx = v
+                break
+    if wts is None:
+        for k in ("top_k_weights", "routing_weights", "router_weights"):
+            v = kwargs.get(k)
+            if isinstance(v, torch.Tensor) and v.is_floating_point():
+                wts = v
+                break
+    return x, idx, wts
+
+
+def _apply_expert_gate(ex_mod: torch.nn.Module, gu: torch.Tensor, inter_dim: int) -> torch.Tensor:
+    """Apply an MoE expert module's native gating activation across all supported families."""
+    if hasattr(ex_mod, "_apply_gate"):
+        return ex_mod._apply_gate(gu)
+    act = getattr(ex_mod, "act_fn", F.silu)
+    if gu.shape[-1] == 2 * inter_dim:
+        g, u = gu.chunk(2, dim=-1)
+        return act(g) * u
+    return act(gu)
+
+
+def _accumulate_routed_energy_chunk(
+    ex_mod: torch.nn.Module,
+    kind: str,
+    orig_w: torch.Tensor,
+    x: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    chunk_dom_ids: list[int],
+    n_experts: int,
+    e_acc: torch.Tensor,
+    c_acc: torch.Tensor | None,
+) -> None:
+    """Accumulate per-domain per-expert residual-stream perturbation energy ``E_d[||g_e (y_{q,e} - y_{0,e})||^2]``.
+
+    Runs purely in the forward pass (zero backward pass), compatible with all MoE families (SwiGLU,
+    clamped/softcapped SwiGLU via ``_apply_gate``, ungated ReLU^2, and optional ``post_expert_norm``).
+    """
+    W_gu_cur = getattr(ex_mod, "gate_up_proj", None)
+    W_dn_cur = getattr(ex_mod, "down_proj", None)
+    if not (
+        isinstance(W_gu_cur, torch.Tensor) and W_gu_cur.ndim == 3
+        and isinstance(W_dn_cur, torch.Tensor) and W_dn_cur.ndim == 3
+    ):
+        return
+    b_cur = len(chunk_dom_ids)
+    if b_cur <= 0:
+        return
+    dev = x.device
+    x_flat = x.reshape(-1, x.shape[-1])
+    idx_flat = top_k_index.reshape(-1, top_k_index.shape[-1])
+    wts_flat = top_k_weights.reshape(-1, top_k_weights.shape[-1])
+    T, K = int(idx_flat.shape[0]), int(idx_flat.shape[1])
+    if T <= 0 or K <= 0 or T != int(x_flat.shape[0]) or (T % b_cur != 0):
+        return
+    tok_per_row = T // b_cur
+    tok_dom = torch.tensor(chunk_dom_ids, device=dev, dtype=torch.int64).repeat_interleave(tok_per_row)
+
+    flat_e = idx_flat.reshape(-1).long()
+    order = torch.argsort(flat_e, stable=True)
+    cnt_list = torch.bincount(flat_e, minlength=n_experts).tolist()
+    tok_idx = order // K
+    wts = wts_flat.reshape(-1)[order].float()
+    dom_ord = tok_dom[tok_idx]
+
+    W_gu_d = W_gu_cur.data
+    W_dn_d = W_dn_cur.data
+    inter_dim = int(W_dn_d.shape[-1])
+    post_norm = getattr(ex_mod, "post_expert_norm", None)
+    orig_same_dev = _same_device(orig_w.device, dev)
+
+    a0 = 0
+    for e_i, c in enumerate(cnt_list[:n_experts]):
+        if c == 0:
+            continue
+        t = tok_idx[a0 : a0 + c]
+        g = wts[a0 : a0 + c, None]
+        d_vec = dom_ord[a0 : a0 + c]
+        x_e = x_flat[t]
+
+        if kind == "gate_up":
+            w0_gu = orig_w[e_i] if orig_same_dev else orig_w[e_i].to(dev, W_gu_d.dtype)
+            h0 = _apply_expert_gate(ex_mod, F.linear(x_e, w0_gu), inter_dim)
+            hq = _apply_expert_gate(ex_mod, F.linear(x_e, W_gu_d[e_i]), inter_dim)
+            if post_norm is not None:
+                y0 = post_norm(F.linear(h0, W_dn_d[e_i]), e_i)
+                yq = post_norm(F.linear(hq, W_dn_d[e_i]), e_i)
+                dy = (yq - y0).float() * g
+            else:
+                dy = F.linear(hq - h0, W_dn_d[e_i]).float() * g
+        else:
+            w0_dn = orig_w[e_i] if orig_same_dev else orig_w[e_i].to(dev, W_dn_d.dtype)
+            h0 = _apply_expert_gate(ex_mod, F.linear(x_e, W_gu_d[e_i]), inter_dim)
+            if post_norm is not None:
+                y0 = post_norm(F.linear(h0, w0_dn), e_i)
+                yq = post_norm(F.linear(h0, W_dn_d[e_i]), e_i)
+                dy = (yq - y0).float() * g
+            else:
+                dy = F.linear(h0, W_dn_d[e_i] - w0_dn).float() * g
+
+        dy_sq = dy.pow(2).sum(dim=-1, dtype=torch.float64)
+        e_acc[e_i].scatter_add_(0, d_vec, dy_sq)
+        if c_acc is not None:
+            c_acc[e_i].scatter_add_(0, d_vec, torch.ones_like(d_vec, dtype=torch.int64))
+        a0 += c
+
+
 def _free_mem(dev: torch.device, *, force: bool = False) -> None:
     if not force and dev.type == "cuda" and torch.cuda.is_available():
         try:
@@ -1888,6 +2015,7 @@ def _assemble_sensitivity_doc(
     expert_errors: dict[str, list[float]] | None,
     sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
     route_rows: int | None = None,
+    routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
 ) -> dict:
     """Build the final ``fitq-sensitivity/1`` document from sublayer-isolated anchor map KL + RMS iso^2 + direct L0/L1 KL.
 
@@ -2014,6 +2142,20 @@ def _assemble_sensitivity_doc(
         doc["route_rows"] = int(route_rows if route_rows is not None else rows)
     if expert_errors:
         doc["expert_errors"] = dict(sorted(expert_errors.items()))
+    if routed_energy:
+        clean_re: dict[str, dict[str, dict[str, list[float | int]]]] = {}
+        for sec in ("gate_up", "down", "counts"):
+            sec_m = routed_energy.get(sec)
+            if isinstance(sec_m, dict):
+                dom_clean: dict[str, dict[str, list[float | int]]] = {}
+                for dom in sorted(sec_m.keys()):
+                    lm = sec_m.get(dom)
+                    if isinstance(lm, dict) and lm:
+                        dom_clean[dom] = {str(k): lm[k] for k in sorted(lm.keys(), key=lambda x: int(x))}
+                if dom_clean:
+                    clean_re[sec] = dom_clean
+        if clean_re:
+            doc["routed_energy"] = clean_re
     return doc
 
 
@@ -2063,6 +2205,11 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     head_curve_by_domain: dict[str, dict[str, float]] | None = None
     route_counts: dict[str, dict[str, list[int]]] | None = None
     expert_errors: dict[str, list[float]] = {}
+    routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {
+        "gate_up": {d: {} for d in domains},
+        "down": {d: {} for d in domains},
+        "counts": {d: {} for d in domains},
+    }
 
     for s in sorted(shards, key=lambda d: int(d["shard"])):
         for d in domains:
@@ -2082,11 +2229,22 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             route_counts = s["route_counts"]
         if s.get("expert_errors"):
             expert_errors.update(s["expert_errors"])
+        s_re = s.get("routed_energy")
+        if isinstance(s_re, dict):
+            for sec in ("gate_up", "down", "counts"):
+                sec_m = s_re.get(sec)
+                if isinstance(sec_m, dict):
+                    for d in domains:
+                        dm = sec_m.get(d)
+                        if isinstance(dm, dict):
+                            for lk, vec in dm.items():
+                                routed_energy[sec][d][str(lk)] = vec
 
     if route_counts:
         _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
 
     has_sub = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
+    has_re = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
     doc = _assemble_sensitivity_doc(
         model_path=ref["model"],
         rows=int(ref["rows"]),
@@ -2105,6 +2263,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         expert_errors=expert_errors if expert_errors else None,
         sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub else None,
         route_rows=ref.get("route_rows"),
+        routed_energy=routed_energy if has_re else None,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -2238,6 +2397,59 @@ def run_auto_sensitivity(
             extra_route_ids = None
             extra_route_domains = []
         expert_errors: dict[str, list[float]] = {}
+        dom_to_idx: dict[str, int] = {d: i for i, d in enumerate(domains)}
+        n_doms = len(domains)
+        routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {
+            "gate_up": {d: {} for d in domains},
+            "down": {d: {} for d in domains},
+            "counts": {d: {} for d in domains},
+        }
+        re_counts_done_layers: set[int] = set()
+
+        def _make_routed_energy_ctx(
+            layer_mod,
+            l: int,
+            u: automap.AllocUnit,
+            params: list[torch.nn.Parameter],
+            orig_w: torch.Tensor | None,
+        ) -> dict[str, Any] | None:
+            if not (is_moe and n_experts > 0 and u.role == "experts" and orig_w is not None and len(params) == 1 and params[0].ndim == 3):
+                return None
+            ex_mod = arch.experts(layer_mod) if hasattr(arch, "experts") else None
+            if ex_mod is None:
+                return None
+            kind = "down" if u.uid.endswith(".down") else "gate_up"
+            e_acc = torch.zeros((n_experts, n_doms), dtype=torch.float64, device=dev)
+            c_acc = (
+                torch.zeros((n_experts, n_doms), dtype=torch.int64, device=dev)
+                if (l not in re_counts_done_layers)
+                else None
+            )
+            return {
+                "ex_mod": ex_mod,
+                "kind": kind,
+                "orig_w": orig_w,
+                "e_acc": e_acc,
+                "c_acc": c_acc,
+            }
+
+        def _record_routed_energy(re_ctx: dict[str, Any] | None, l: int, uid: str) -> None:
+            if re_ctx is None:
+                return
+            e_acc = re_ctx["e_acc"]
+            if not bool(torch.isfinite(e_acc).all()):
+                raise AutoSensitivityError(f"non-finite routed output-perturbation energy on {uid}")
+            e_mat = e_acc.detach().cpu().tolist()
+            kind = str(re_ctx["kind"])
+            l_key = str(l)
+            for di, d in enumerate(domains):
+                routed_energy[kind][d][l_key] = [float(e_mat[e_i][di]) for e_i in range(n_experts)]
+            c_acc = re_ctx["c_acc"]
+            if c_acc is not None:
+                c_mat = c_acc.detach().cpu().tolist()
+                for di, d in enumerate(domains):
+                    routed_energy["counts"][d][l_key] = [int(c_mat[e_i][di]) for e_i in range(n_experts)]
+                re_counts_done_layers.add(l)
 
         def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):
             if hasattr(arch, "ple_cache"):
@@ -2280,6 +2492,7 @@ def run_auto_sensitivity(
             *,
             tok_ids: torch.Tensor | None = None,
             tok_domains: list[str] | None = None,
+            routed_energy_ctx: dict[str, Any] | None = None,
         ) -> torch.Tensor:
             cur_ids = ids if tok_ids is None else tok_ids
             cur_doms = row_domains if tok_domains is None else tok_domains
@@ -2288,6 +2501,7 @@ def run_auto_sensitivity(
             hook_handles: list = []
             ex_captured: list[torch.Tensor] = []
             rtr_captured: list[torch.Tensor] = []
+            re_chunk_dom_ids: list[int] = []
             if record_routes and is_moe and n_experts > 0:
                 ex_mod = arch.experts(layer_mod) if hasattr(arch, "experts") else None
                 rtr_mod = arch.router(layer_mod) if hasattr(arch, "router") else None
@@ -2305,6 +2519,26 @@ def run_auto_sensitivity(
                             elif len(out) >= 2 and isinstance(out[1], torch.Tensor) and not out[1].is_floating_point():
                                 rtr_captured.append(out[1].detach().cpu())
                     hook_handles.append(rtr_mod.register_forward_hook(_post_rtr))
+            if routed_energy_ctx is not None:
+                re_ex_mod = routed_energy_ctx["ex_mod"]
+
+                def _pre_re(_mod, args, kwargs):
+                    xh, ti, tw = _extract_experts_inputs(args, kwargs)
+                    if xh is not None and ti is not None and tw is not None:
+                        _accumulate_routed_energy_chunk(
+                            re_ex_mod,
+                            routed_energy_ctx["kind"],
+                            routed_energy_ctx["orig_w"],
+                            xh,
+                            ti,
+                            tw,
+                            re_chunk_dom_ids,
+                            n_experts,
+                            routed_energy_ctx["e_acc"],
+                            routed_energy_ctx["c_acc"],
+                        )
+
+                hook_handles.append(re_ex_mod.register_forward_pre_hook(_pre_re, with_kwargs=True))
             n_chunks = 0
             try:
                 for c_idx, r0 in enumerate(range(0, cur_B, row_bs)):
@@ -2314,6 +2548,8 @@ def run_auto_sensitivity(
                     idsb = cur_ids[r0:r1]
                     ex_captured.clear()
                     rtr_captured.clear()
+                    if routed_energy_ctx is not None:
+                        re_chunk_dom_ids[:] = [dom_to_idx[cur_doms[i]] for i in range(r0, r1)]
                     if attn_memo is not None and attn_mode == "record" and attn_memo.can_record(app_idx):
                         yb = attn_memo.record_chunk(
                             app_idx, c_idx, lambda: _run_app(arch, layer_mod, l, xb, idsb, app_idx, is_looped)
@@ -2725,7 +2961,13 @@ def run_auto_sensitivity(
                             for idx_u, u in enumerate(probe_order):
                                 is_last_keep = keep_last_inplace and (idx_u == len(probe_order) - 1)
                                 params = matched_by_uid[u.uid]
+                                want_re = bool(need_iso and is_moe and n_experts > 0 and u.role == "experts")
                                 saved = None if is_last_keep else _save_params(params, dev)
+                                orig_re_w = (
+                                    saved[0]
+                                    if (want_re and saved is not None and len(saved) == 1)
+                                    else (_save_params(params, dev)[0] if (want_re and len(params) == 1) else None)
+                                )
                                 tot_err_sq = 0.0
                                 tot_norm_sq = 0.0
                                 u_seed = _unit_seed(u.uid, seed)
@@ -2744,6 +2986,7 @@ def run_auto_sensitivity(
                                     if need_iso and u.role == "experts" and per_exp_err is not None and len(per_exp_err) == n_experts:
                                         expert_errors[u.uid] = per_exp_err
 
+                                re_ctx = _make_routed_energy_ctx(layer_mod, l, u, params, orig_re_w) if want_re else None
                                 pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(params)
                                 if pure_mlp and attn_memo.has_app(l):
                                     a_mode = "replay"
@@ -2754,7 +2997,10 @@ def run_auto_sensitivity(
                                 y_q = _run_layer_batched(
                                     layer_mod, l, {l: h_cur_run}, l, record_routes=False,
                                     attn_memo=attn_memo if pure_mlp else None, attn_mode=a_mode,
+                                    routed_energy_ctx=re_ctx,
                                 )
+                                _record_routed_energy(re_ctx, l, u.uid)
+                                del re_ctx, orig_re_w
                                 if need_iso and y0_norm is not None:
                                     diff_norm = (y_q.float() - h_out_cpu.float()).reshape(B, -1).norm(dim=-1)
                                     iso_app = (diff_norm / y0_norm).double()
@@ -3044,7 +3290,13 @@ def run_auto_sensitivity(
                         for idx_u, u in enumerate(probe_order):
                             is_last_keep = keep_last_inplace and (idx_u == len(probe_order) - 1)
                             params = matched_by_uid[u.uid]
+                            want_re = bool(need_iso and is_moe and n_experts > 0 and u.role == "experts")
                             saved = None if is_last_keep else _save_params(params, dev)
+                            orig_re_w = (
+                                saved[0]
+                                if (want_re and saved is not None and len(saved) == 1)
+                                else (_save_params(params, dev)[0] if (want_re and len(params) == 1) else None)
+                            )
                             tot_err_sq = 0.0
                             tot_norm_sq = 0.0
                             u_seed = _unit_seed(u.uid, seed)
@@ -3066,6 +3318,7 @@ def run_auto_sensitivity(
                             apps_run = l_apps if need_iso else [l_apps[0]]
                             iso_sq_accum = torch.zeros(B, dtype=torch.float64)
                             first_y_q: torch.Tensor | None = None
+                            re_ctx = _make_routed_energy_ctx(layer_mod, l, u, params, orig_re_w) if want_re else None
                             pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(params)
                             for app_idx in apps_run:
                                 if pure_mlp and attn_memo.has_app(app_idx):
@@ -3077,6 +3330,7 @@ def run_auto_sensitivity(
                                 y_q = _run_layer_batched(
                                     layer_mod, l, hist_store, app_idx, record_routes=False,
                                     attn_memo=attn_memo if pure_mlp else None, attn_mode=a_mode,
+                                    routed_energy_ctx=re_ctx,
                                 )
                                 if first_y_q is None:
                                     first_y_q = y_q
@@ -3088,6 +3342,8 @@ def run_auto_sensitivity(
                                     iso_sq_accum += iso_app.pow(2)
                                 if y_q is not first_y_q:
                                     del y_q
+                            _record_routed_energy(re_ctx, l, u.uid)
+                            del re_ctx, orig_re_w
                             if need_iso:
                                 iso_sq_per_row = (iso_sq_accum / float(len(l_apps))).tolist()
                                 frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else WIDTH_MSE["t5"]
@@ -3386,6 +3642,7 @@ def run_auto_sensitivity(
     units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in units]
     out_path.mkdir(parents=True, exist_ok=True)
     has_sub_maps = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
+    has_routed_energy = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
 
     if num_shards > 1:
         shard_doc = {
@@ -3419,6 +3676,7 @@ def run_auto_sensitivity(
             "head_curve_by_domain": head_curve_by_domain,
             "route_counts": route_counts if route_counts else None,
             "expert_errors": expert_errors if expert_errors else None,
+            "routed_energy": routed_energy if has_routed_energy else None,
         }
         shard_file = out_path / f"shard_{shard_idx}_of_{num_shards}.json"
         atomic_write_json(shard_file, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -3442,6 +3700,7 @@ def run_auto_sensitivity(
         expert_errors=expert_errors if expert_errors else None,
         sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub_maps else None,
         route_rows=eff_route_rows,
+        routed_energy=routed_energy if has_routed_energy else None,
     )
     sens_file = out_path / "sensitivity.json"
     atomic_write_json(sens_file, doc, indent=2, sort_keys=True, trailing_newline=True)

@@ -60,6 +60,22 @@ _TO_SOLVE_W: dict[str, str] = {
     "2": "2", "2.5": "2.5", "3": "3", "3.5": "3.5", "4": "4", "t5": "5", "t6": "6p", "8": "8",
 }
 _FROM_SOLVE_W: dict[str, str] = {v: k for k, v in _TO_SOLVE_W.items()}
+# Intermediate fractional per-expert mean widths offered inside DP for skewed MoE units (exact half-bit sums)
+_PE_FRAC_MEAN_WIDTHS: tuple[str, ...] = ("2.25", "2.75", "3.125", "3.25", "3.375", "3.75", "4.5")
+
+
+def _width_bits(width: str) -> float:
+    """Bit width of a canonical FITQ width string or fractional per-expert mean width string."""
+    b = WIDTH_BITS.get(width)
+    return float(b) if b is not None else float(width)
+
+
+def _to_solve_w(width: str) -> str:
+    return _TO_SOLVE_W.get(width, width)
+
+
+def _from_solve_w(sw: str) -> str:
+    return _FROM_SOLVE_W.get(sw, sw)
 
 # Hardware-neutral role sensitivity weights:
 #   - On MoE: always-read dense layers get high priority (amplified by (E / topk)^0.85).
@@ -118,7 +134,7 @@ class AllocUnit:
         return self.out_rows * 2  # fp16 per-row scale
 
     def payload_bytes(self, width: str) -> float:
-        return self.numel * (WIDTH_BITS[width] / 8.0)
+        return self.numel * (_width_bits(width) / 8.0)
 
     def storage_bytes(self, width: str) -> float:
         return self.payload_bytes(width) + self.scale_bytes
@@ -1127,6 +1143,133 @@ _BITS_TO_WIDTH_STR: dict[float, str] = {
 }
 # M3: Smooth Empirical-Bayes / Dirichlet pseudocount fraction (eliminates 0-vs-1 routing cliff!)
 _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
+# Empirical-Bayes pseudo-hits for per-hit routed output-perturbation energy shrinkage
+_ROUTED_ENERGY_SHRINK_HITS: float = 16.0
+_EXPERT_ROLE_MSE_CACHE: dict[str, dict[str, float]] | None = None
+
+
+def _load_expert_role_mses() -> dict[str, dict[str, float]]:
+    """Load role-specific FITQ MSE curves from ``codes_fitq10.json`` for ``gate_up`` and ``down`` experts.
+
+    Normalized so ``t3`` equals ``WIDTH_MSE['3']`` (preserving sensitivity curve scale), with ``t2``
+    extrapolated cleanly from ``t2p5`` via ``WIDTH_MSE['2'] / WIDTH_MSE['2.5']``.
+    """
+    global _EXPERT_ROLE_MSE_CACHE
+    if _EXPERT_ROLE_MSE_CACHE is not None:
+        return _EXPERT_ROLE_MSE_CACHE
+    codes_path = Path(__file__).resolve().parent / "presets" / "codes_fitq10.json"
+    out: dict[str, dict[str, float]] = {}
+    try:
+        codes = json.loads(codes_path.read_text(encoding="utf-8")).get("codes") or {}
+        for kind, rkey in (("gate_up", "experts_gate_up"), ("down", "experts_down")):
+            r25 = float(codes["2.5"]["vs_plain6_role"][rkey])
+            r2 = r25 * (WIDTH_MSE["2"] / WIDTH_MSE["2.5"])
+            raw = {
+                "2": r2,
+                "2.5": r25,
+                "3": float(codes["3"]["vs_plain6_role"][rkey]),
+                "3.5": float(codes["3.5"]["vs_plain6_role"][rkey]),
+                "4": float(codes["4"]["vs_plain6_role"][rkey]),
+                "t5": float(codes["5"]["vs_plain6_role"][rkey]),
+                "t6": float(codes["6"]["vs_plain6_role"][rkey]),
+            }
+            scale = WIDTH_MSE["3"] / raw["3"]
+            out[kind] = {w: v * scale for w, v in raw.items()}
+    except Exception:
+        out = {
+            "gate_up": {w: float(WIDTH_MSE[w]) for w in _PEREXPERT_CAND_WIDTHS},
+            "down": {w: float(WIDTH_MSE[w]) for w in _PEREXPERT_CAND_WIDTHS},
+        }
+    _EXPERT_ROLE_MSE_CACHE = out
+    return out
+
+
+def _load_routed_energy(
+    sensitivity_dir: Path | str | None,
+) -> dict[str, dict[str, dict[int, list[float]]]] | None:
+    """Load optional per-domain, per-layer MoE routed output-perturbation energy from ``sensitivity_dir``.
+
+    Accepts canonical ``auto_sensitivity.py`` keys (``gate_up`` / ``down`` / optional ``counts``) as well as
+    ``gate_up_out`` / ``down_out`` aliases. Returns ``None`` when absent (backward compatible with older tables).
+    """
+    if sensitivity_dir is None:
+        return None
+    files = _collect_sensitivity_files(Path(sensitivity_dir))
+    if not files:
+        return None
+
+    merged: dict[str, dict[str, dict[int, list[float]]]] = {
+        "gate_up": {},
+        "down": {},
+        "counts": {},
+    }
+    key_map = (
+        ("gate_up", ("gate_up", "gate_up_out")),
+        ("down", ("down", "down_out")),
+        ("counts", ("counts",)),
+    )
+    for fp in files:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        re_doc = doc.get("routed_energy")
+        if not isinstance(re_doc, dict) or not re_doc:
+            continue
+        for dst_sec, src_keys in key_map:
+            sec_obj = None
+            for sk in src_keys:
+                cand = re_doc.get(sk)
+                if isinstance(cand, dict) and cand:
+                    sec_obj = cand
+                    break
+            if sec_obj is None:
+                continue
+            for dom, by_layer in sec_obj.items():
+                if not isinstance(by_layer, dict):
+                    continue
+                for lkey, vec in by_layer.items():
+                    if not isinstance(vec, list) or not vec:
+                        continue
+                    try:
+                        li = int(lkey)
+                        vals = [max(0.0, float(x)) for x in vec]
+                    except (TypeError, ValueError):
+                        continue
+                    if not all(math.isfinite(x) for x in vals):
+                        continue
+                    cur = merged[dst_sec].setdefault(str(dom), {}).get(li)
+                    if cur is None:
+                        merged[dst_sec][str(dom)][li] = vals
+                    elif len(cur) == len(vals):
+                        merged[dst_sec][str(dom)][li] = [a + b for a, b in zip(cur, vals)]
+
+    has_any = bool(merged["gate_up"] or merged["down"])
+    return merged if has_any else None
+
+
+def _combine_domain_vectors(
+    dom_vecs: list,
+    *,
+    combine: str = "blend",
+    max_weight: float = 0.7,
+):
+    import numpy as np
+
+    um = np.maximum.reduce(dom_vecs)
+    uw = np.mean(dom_vecs, axis=0)
+    if combine == "max":
+        v = um
+    elif combine == "blend":
+        a = float(max_weight)
+        v = a * (um / max(1e-12, float(um.mean()))) + (1.0 - a) * (uw / max(1e-12, float(uw.mean())))
+    elif combine == "pnorm":
+        v = (np.mean([vk ** 4.0 for vk in dom_vecs], axis=0)) ** 0.25
+    else:
+        v = uw
+    return v / max(1e-12, float(v.mean()))
 
 
 def _compute_per_expert_usage_and_shares(
@@ -1164,22 +1307,69 @@ def _compute_per_expert_usage_and_shares(
     if not dom_u:
         return None
 
-    um = np.maximum.reduce(dom_u)
-    uw = np.mean(dom_u, axis=0)
-    if combine == "max":
-        u = um
-    elif combine == "blend":
-        a = float(max_weight)
-        u = a * (um / max(1e-12, float(um.mean()))) + (1.0 - a) * (uw / max(1e-12, float(uw.mean())))
-    elif combine == "pnorm":
-        u = (np.mean([uk ** 4.0 for uk in dom_u], axis=0)) ** 0.25
-    else:
-        u = uw
-
-    u_norm = u / max(1e-12, float(u.mean()))
+    u_norm = _combine_domain_vectors(dom_u, combine=combine, max_weight=max_weight)
     p_true = np.mean(dom_p, axis=0)
     p_true = p_true / max(1e-12, float(p_true.sum()))
     return u_norm.tolist(), p_true.tolist()
+
+
+def _compute_per_expert_routed_energy_weight(
+    layer: int,
+    kind: str,
+    n_experts: int,
+    route_counts: dict[str, dict[int, list[float]]],
+    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None,
+    *,
+    combine: str = "blend",
+    max_weight: float = 0.7,
+) -> list[float] | None:
+    """Compute domain-balanced per-hit routed output-perturbation energy ``e_hit``.
+
+    Uses empirical-Bayes shrinkage (``16`` pseudo-hits toward the layer median per-hit energy) so low-hit
+    experts never spike from single-token noise while preserving true residual-stream output-perturbation spread.
+    """
+    if not routed_energy:
+        return None
+    re_kind = routed_energy.get(kind)
+    if not isinstance(re_kind, dict) or not re_kind:
+        return None
+    re_counts = routed_energy.get("counts") if isinstance(routed_energy.get("counts"), dict) else None
+
+    import numpy as np
+
+    dom_ehit: list[np.ndarray] = []
+    for dom in sorted(re_kind.keys()):
+        ene = re_kind[dom].get(layer)
+        if ene is None or len(ene) != n_experts:
+            continue
+        cnt = (
+            re_counts.get(dom, {}).get(layer)
+            if (re_counts and dom in re_counts)
+            else None
+        )
+        if cnt is None or len(cnt) != n_experts:
+            cnt = route_counts.get(dom, {}).get(layer)
+        if cnt is None or len(cnt) != n_experts:
+            continue
+        cnt_arr = np.maximum(np.asarray(cnt, dtype=float), 0.0)
+        ene_arr = np.maximum(np.asarray(ene, dtype=float), 0.0)
+        pos = cnt_arr > 0.0
+        if not pos.any():
+            continue
+        raw_hit = ene_arr[pos] / cnt_arr[pos]
+        med_hit = float(np.median(raw_hit))
+        if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
+            continue
+        hit_sm = (ene_arr + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
+        mean_sm = float(hit_sm.mean())
+        if mean_sm <= 1e-30:
+            continue
+        dom_ehit.append(hit_sm / mean_sm)
+    if not dom_ehit:
+        return None
+
+    e_hit = _combine_domain_vectors(dom_ehit, combine=combine, max_weight=max_weight)
+    return e_hit.tolist()
 
 
 def _evaluate_per_expert_option(
@@ -1190,30 +1380,35 @@ def _evaluate_per_expert_option(
     route_counts: dict[str, dict[int, list[float]]],
     *,
     expert_err_vec: list[float] | None = None,
+    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
+    routed_energy_weight: list[float] | None = None,
     unit_damage_curve: dict[str, float] | None = None,
     prefer_speed: bool = False,
     allow_lowbit: bool = True,
     combine: str = "blend",
     max_weight: float = 0.7,
-    beta: float = 0.35,
+    beta: float = 1.0,
     usage_res: tuple[list[float], list[float]] | None = None,
 ) -> dict | None:
-    """Solve & price a per-expert MoE option at mean width ``layer_width`` (H4 + M3).
+    """Solve & price a per-expert MoE option at mean width ``layer_width``.
 
     Uses:
       - Smooth Dirichlet-smoothed multi-domain ``u_norm`` (M3)
-      - Per-expert normalized error ``expert_err_vec`` when available from ``auto_sensitivity`` (H4)
-      - ``pe.solve_capped(..., max_codes=3 if prefer_speed else 4)`` (H4)
-      - ``allow_lowbit`` floor guard (``min_bits >= 3.0`` when ``allow_lowbit=False`` and ``target_mean >= 3.0``)
-      - ``pe.w_equiv`` + ``pe.d_at`` effective per-expert damage (strictly better on skewed layers -> DP shifts bytes!)
-      - Exact routing-weighted serving reads ``sum_e (1 - (1 - f_e)^N) * b_e / N``!
+      - True per-hit routed output-perturbation energy ``e_hit`` when present (falling back cleanly to
+        legacy ``expert_err_vec`` on older sensitivity tables lacking ``routed_energy``)
+      - Role-specific FITQ MSE curves from ``codes_fitq10.json`` (``experts_gate_up`` / ``experts_down``)
+      - ``pe.solve_capped(..., max_codes=3 if prefer_speed else 4)``
+      - Cliff-free ``min_bits`` floor (always permits at least 1 step below ``target_mean`` down to the
+        active floor ``2.0`` when ``allow_lowbit=True`` or ``3.0`` when ``allow_lowbit=False``)
+      - Exact byte-budget conservation (``sum_e WIDTH_BITS[w_e] == target_mean * n_experts``)
+      - ``pe.w_equiv`` + ``pe.d_at`` effective per-expert damage and routing-weighted serving reads.
     """
     import numpy as np
     from fitq.budget.tools import perexpert as pe
 
     if n_experts <= 1 or layer_width == "8":
         return None
-    target_mean = float(WIDTH_BITS[layer_width])
+    target_mean = _width_bits(layer_width)
 
     if usage_res is None:
         usage_res = _compute_per_expert_usage_and_shares(
@@ -1225,17 +1420,38 @@ def _evaluate_per_expert_option(
     u_norm = np.asarray(u_norm_list, dtype=float)
     p_true = np.asarray(p_true_list, dtype=float)
 
+    kind = "down" if u.uid.endswith(".down") else "gate_up"
+    e_hit_list = routed_energy_weight
+    if e_hit_list is None and routed_energy is not None:
+        e_hit_list = _compute_per_expert_routed_energy_weight(
+            u.layer,
+            kind,
+            n_experts,
+            route_counts,
+            routed_energy,
+            combine=combine,
+            max_weight=max_weight,
+        )
+
     weights_e = np.maximum(u_norm, 1e-6) ** float(beta)
-    if expert_err_vec is not None and len(expert_err_vec) == n_experts:
+    if e_hit_list is not None and len(e_hit_list) == n_experts:
+        eh = np.asarray(e_hit_list, dtype=float)
+        eh_mean = float(eh.mean())
+        if eh_mean > 1e-12:
+            weights_e = (np.maximum(eh, 1e-12) / eh_mean) * weights_e
+            weights_e = weights_e / max(1e-12, float(weights_e.mean()))
+    elif expert_err_vec is not None and len(expert_err_vec) == n_experts:
         ee = np.asarray(expert_err_vec, dtype=float)
         ee_mean = float(ee.mean())
         if ee_mean > 1e-12:
             weights_e = weights_e * (np.maximum(ee, 1e-12) / ee_mean)
+            weights_e = weights_e / max(1e-12, float(weights_e.mean()))
 
-    min_w_str = pe.auto_min_width(target_mean)
-    min_bits = min(pe.wnum(min_w_str), target_mean)
-    if not allow_lowbit and target_mean >= 3.0 - 1e-9:
-        min_bits = max(3.0, min_bits)
+    # Cliff-free min-width policy: always permit at least 1 step below target_mean down to the active floor
+    # (2.0 when allow_lowbit=True, 3.0 when allow_lowbit=False and target_mean >= 3.0).
+    floor_bits = 3.0 if (not allow_lowbit and target_mean >= 3.0 - 1e-9) else 2.0
+    auto_min = float(pe.wnum(pe.auto_min_width(target_mean)))
+    min_bits = max(floor_bits, min(target_mean - 0.5, auto_min))
     cands = [w for w in _PEREXPERT_CAND_WIDTHS if WIDTH_BITS[w] >= min_bits - 1e-9]
     if (
         len(cands) <= 1
@@ -1244,13 +1460,19 @@ def _evaluate_per_expert_option(
     ):
         return None
 
+    role_mse_map = _load_expert_role_mses().get(kind, WIDTH_MSE)
     ws = np.array([WIDTH_BITS[w] for w in cands], dtype=float)
-    mses = np.array([WIDTH_MSE[w] for w in cands], dtype=float)
+    mses = np.array([role_mse_map.get(w, WIDTH_MSE[w]) for w in cands], dtype=float)
     errs = weights_e[:, None] * mses[None, :]
     budget = target_mean * float(n_experts) + 1e-9
     max_codes = 3 if prefer_speed else 4
     idx = pe.solve_capped(errs, ws, budget, max_codes=max_codes)
     pe_widths = [cands[int(i)] for i in idx]
+
+    # Strict byte-budget conservation: mean width must match target_mean exactly (+0 B delta).
+    actual_sum_bits = sum(WIDTH_BITS[w_e] for w_e in pe_widths)
+    if abs(actual_sum_bits - target_mean * float(n_experts)) > 1e-6:
+        return None
 
     # Effective uniform-equivalent width w_equiv & per-expert damage via perexpert.py math
     rows_arr = np.arange(n_experts)
@@ -1264,6 +1486,8 @@ def _evaluate_per_expert_option(
         d_row = {_TO_SOLVE_W[wk]: float(val) for wk, val in unit_damage_curve.items() if wk in _TO_SOLVE_W and val > 0.0}
         if d_row:
             d_uni = float(unit_damage_curve.get(layer_width, 0.0))
+            if d_uni <= 0.0:
+                d_uni = pe.d_at(d_row, target_mean, above=True)
             d_pe = pe.d_at(d_row, w_eq, above=True)
             eff_damage = min(d_uni, d_pe) if d_uni > 0.0 else d_pe
 
@@ -1295,15 +1519,17 @@ def _allocate_per_expert_widths(
     route_counts: dict[str, dict[int, list[float]]],
     *,
     expert_err_vec: list[float] | None = None,
+    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
+    kind: str = "gate_up",
     prefer_speed: bool = False,
     allow_lowbit: bool = True,
     combine: str = "blend",
     max_weight: float = 0.7,
-    beta: float = 0.35,
+    beta: float = 1.0,
 ) -> list[str] | None:
-    """Allocate per-expert widths around a layer's width using smooth Dirichlet usage, optional ``err_e``,
-    ``perexpert.solve_capped`` (<=3 codes under ``prefer_speed``, <=4 otherwise), and ``allow_lowbit`` floor."""
-    dummy_u = AllocUnit(f"L{layer}.experts", layer, "experts", (), max(1, n_experts), 0, 1.0, is_expert=True)
+    """Allocate per-expert widths around a layer's width using smooth Dirichlet usage, true routed energy
+    when available (else optional ``err_e``), role MSEs, ``perexpert.solve_capped``, and ``allow_lowbit`` floor."""
+    dummy_u = AllocUnit(f"L{layer}.experts.{kind}", layer, "experts", (), max(1, n_experts), 0, 1.0, is_expert=True)
     res = _evaluate_per_expert_option(
         dummy_u,
         layer_width,
@@ -1311,6 +1537,7 @@ def _allocate_per_expert_widths(
         topk=1,
         route_counts=route_counts,
         expert_err_vec=expert_err_vec,
+        routed_energy=routed_energy,
         prefer_speed=prefer_speed,
         allow_lowbit=allow_lowbit,
         combine=combine,
@@ -1579,22 +1806,22 @@ def _solve_exact_dp_with_polish(
         # H3: Discretize to >= 100,000 quanta (4x finer than before) AND cross-check with exact 1-byte solve.greedy!
         quantum = max(1, slack // 100_000)
         D_solve = {
-            u.uid: {_TO_SOLVE_W[w]: obj_cost[u.uid][w] for w in allowed[u.uid]}
+            u.uid: {_to_solve_w(w): obj_cost[u.uid][w] for w in allowed[u.uid]}
             for u in units
         }
         allowed_solve = {
-            u.uid: [_TO_SOLVE_W[w] for w in allowed[u.uid]]
+            u.uid: [_to_solve_w(w) for w in allowed[u.uid]]
             for u in units
         }
 
         def cost_solve(uid: str, sw: str) -> int:
-            return byte_cost[uid][_FROM_SOLVE_W[sw]]
+            return byte_cost[uid][_from_solve_w(sw)]
 
         dp_asg = solve.dp(units, D_solve, cost_solve, allowed_solve, budget_int, fixed=0, quantum=quantum)
-        candidates.append({u.uid: allowed[u.uid].index(_FROM_SOLVE_W[dp_asg[u.uid]]) for u in units})
+        candidates.append({u.uid: allowed[u.uid].index(_from_solve_w(dp_asg[u.uid])) for u in units})
 
         gr_asg = solve.greedy(units, D_solve, cost_solve, allowed_solve, budget_int, fixed=0)
-        candidates.append({u.uid: allowed[u.uid].index(_FROM_SOLVE_W[gr_asg[u.uid]]) for u in units})
+        candidates.append({u.uid: allowed[u.uid].index(_from_solve_w(gr_asg[u.uid])) for u in units})
 
     best_res: tuple[float, float, dict[str, int]] | None = None
     for cand_pos in candidates:
@@ -1633,7 +1860,7 @@ def generate(
     model_settings: str | None = None,
     quality: str = "max",
     per_expert: bool | None = None,
-    per_expert_beta: float = 0.35,
+    per_expert_beta: float = 1.0,
     per_expert_max_weight: float = 0.7,
     per_expert_combine: str = "blend",
     allow_lowbit: bool = True,
@@ -1693,6 +1920,7 @@ def generate(
 
     sens_curves: dict[str, dict[str, float]] | None = None
     route_counts: dict[str, dict[int, list[float]]] | None = None
+    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None
     expert_errors: dict[str, list[float]] = {}
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
@@ -1703,6 +1931,7 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings")
         )
         route_counts = _load_route_counts(sensitivity_dir)
+        routed_energy = _load_routed_energy(sensitivity_dir)
         expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings"))
         alloc_source = ALLOCATION_SOURCE_SENS
         if (
@@ -1715,6 +1944,7 @@ def generate(
             head_in_solver = True
     elif sensitivity_dir is not None:
         route_counts = _load_route_counts(sensitivity_dir)
+        routed_energy = _load_routed_energy(sensitivity_dir)
         expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings"))
 
     if per_expert is True and not is_moe:
@@ -2005,6 +2235,17 @@ def generate(
 
         # H4: Precompute per-expert options BEFORE running DP so skewed MoE layers are priced with their true
         #     w_equiv damage and true routing-weighted read_1u / read_8u inside the knapsack!
+        #     If tight budget already forced < 3-bit options into the DP, allow < 3-bit inside per-expert too
+        #     so 3.0-bit units never hit a silent uniform cliff while 2.5-bit units split.
+        eff_pe_allow_lowbit = bool(
+            allow_lowbit
+            or any(
+                _width_bits(w) < 3.0 - 1e-9
+                for u in solve_units
+                if u.is_expert
+                for w in allowed[u.uid]
+            )
+        )
         if use_per_expert and route_counts is not None and n_experts > 1:
             for u in solve_units:
                 if not u.is_expert:
@@ -2012,7 +2253,24 @@ def generate(
                 u_curve = {w: base_q(u, w) for w in WIDTH_ORDER}
                 err_vec = expert_errors.get(u.uid)
                 u_res = usage_by_layer.get(u.layer)
-                for w in allowed[u.uid]:
+                kind_u = "down" if u.uid.endswith(".down") else "gate_up"
+                re_w = (
+                    _compute_per_expert_routed_energy_weight(
+                        u.layer,
+                        kind_u,
+                        n_experts,
+                        route_counts,
+                        routed_energy,
+                        combine=per_expert_combine,
+                        max_weight=per_expert_max_weight,
+                    )
+                    if routed_energy is not None
+                    else None
+                )
+                base_al = list(allowed[u.uid])
+                lo_b = _width_bits(base_al[0])
+                hi_b = _width_bits(base_al[-1])
+                for w in base_al:
                     if w == "8":
                         continue
                     pe_cache[(u.uid, w)] = _evaluate_per_expert_option(
@@ -2022,14 +2280,47 @@ def generate(
                         topk,
                         route_counts,
                         expert_err_vec=err_vec,
+                        routed_energy_weight=re_w,
                         unit_damage_curve=u_curve,
                         prefer_speed=prefer_speed,
-                        allow_lowbit=allow_lowbit,
+                        allow_lowbit=eff_pe_allow_lowbit,
                         combine=per_expert_combine,
                         max_weight=per_expert_max_weight,
                         beta=per_expert_beta,
                         usage_res=u_res,
                     )
+                # Unlock exact fractional per-expert mean steps strictly inside the unit's allowed interval so
+                # budgets near a floor (e.g. 3.20 bpw with allow_lowbit=False) split cleanly instead of snapping
+                # 80%+ of units to uniform 3.0.
+                if u.numel % n_experts == 0:
+                    extra_frac: list[str] = []
+                    for fm in _PE_FRAC_MEAN_WIDTHS:
+                        fb = float(fm)
+                        if not (lo_b + 1e-9 < fb < hi_b - 1e-9):
+                            continue
+                        if abs(2.0 * fb * n_experts - round(2.0 * fb * n_experts)) > 1e-9:
+                            continue
+                        pe_f = _evaluate_per_expert_option(
+                            u,
+                            fm,
+                            n_experts,
+                            topk,
+                            route_counts,
+                            expert_err_vec=err_vec,
+                            routed_energy_weight=re_w,
+                            unit_damage_curve=u_curve,
+                            prefer_speed=prefer_speed,
+                            allow_lowbit=eff_pe_allow_lowbit,
+                            combine=per_expert_combine,
+                            max_weight=per_expert_max_weight,
+                            beta=per_expert_beta,
+                            usage_res=u_res,
+                        )
+                        if pe_f is not None and pe_f.get("damage") is not None and len(set(pe_f["widths"])) > 1:
+                            pe_cache[(u.uid, fm)] = pe_f
+                            extra_frac.append(fm)
+                    if extra_frac:
+                        allowed[u.uid] = tuple(sorted(base_al + extra_frac, key=_width_bits))
 
         def raw_q(u: AllocUnit, w: str) -> float:
             pe_opt = pe_cache.get((u.uid, w))
@@ -2051,7 +2342,7 @@ def generate(
 
         # H5: Normalize s_q, s_r1, s_r8 independently AT THE OPERATING POINT target_bpw!
         op_w = {
-            u.uid: min(allowed[u.uid], key=lambda w: abs(WIDTH_BITS[w] - target_bpw))
+            u.uid: min(allowed[u.uid], key=lambda w: abs(_width_bits(w) - target_bpw))
             for u in solve_units
         }
         s_q = sum(raw_q(u, op_w[u.uid]) for u in solve_units) or 1.0
