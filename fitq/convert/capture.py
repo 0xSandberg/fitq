@@ -23,12 +23,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.runtime.compat import mm_f32
+
+
 def _mm32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """x [N, in] @ w[out, in]^T with fp32 output (bf16 inputs: exact products, fp32 accumulation). The fused
-    out_dtype form is required (no silent x.float() @ w.float() fallback)."""
+    """x [N, in] @ w[out, in]^T with fp32 output (bf16 inputs: exact products, fp32 accumulation). Uses fused
+    ``out_dtype=torch.float32`` on PyTorch >= 2.8 CUDA and cleanly falls back to ``mm(x.float(), w.T.float())`` on
+    PyTorch < 2.8."""
     if x.dtype == torch.float32:
         return x @ w.T
-    return torch.mm(x, w.T, out_dtype=torch.float32)
+    return mm_f32(x, w.T)
 
 
 class HessianHooks:

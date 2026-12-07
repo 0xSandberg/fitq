@@ -404,10 +404,11 @@ def _gram_add(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
         acc.addmm_(Xf.T, Xf)
         return
     hi, lo = _hilo(X, sums)
+    from fitq.convert.runtime.compat import mm_f32
     from fitq.convert.syrk import syrk_gram
     acc += syrk_gram(hi)
     if lo is not None:
-        c = torch.mm(hi.T, lo, out_dtype=torch.float32)
+        c = mm_f32(hi.T, lo)
         acc += c
         acc += c.T
 
@@ -418,11 +419,12 @@ def _blocks(X: torch.Tensor, b: int = BLK, sums: str = "ieee") -> torch.Tensor:
     if sums == "ieee" or not _tc_ok(X):
         Xb = X.float().view(T, m // b, b).transpose(0, 1)
         return torch.bmm(Xb.transpose(1, 2), Xb)
+    from fitq.convert.runtime.compat import bmm_f32
     hi, lo = _hilo(X, sums)
     hb = hi.reshape(T, m // b, b).transpose(0, 1)
-    out = torch.bmm(hb.transpose(1, 2), hb, out_dtype=torch.float32)
+    out = bmm_f32(hb.transpose(1, 2), hb)
     if lo is not None:
-        c = torch.bmm(hb.transpose(1, 2), lo.reshape(T, m // b, b).transpose(0, 1), out_dtype=torch.float32)
+        c = bmm_f32(hb.transpose(1, 2), lo.reshape(T, m // b, b).transpose(0, 1))
         out += c
         out += c.transpose(1, 2)
     return out
@@ -433,7 +435,8 @@ def _mm32(a: torch.Tensor, b: torch.Tensor, sums: str) -> torch.Tensor:
     GEMM with an fp32 result (the products of bf16 values are exact in fp32 either way)."""
     if sums == "ieee" or not _tc_ok(a, b):
         return a.float() @ b.float()
-    return torch.mm(a.to(torch.bfloat16), b.to(torch.bfloat16), out_dtype=torch.float32)
+    from fitq.convert.runtime.compat import mm_f32
+    return mm_f32(a.to(torch.bfloat16), b.to(torch.bfloat16))
 
 
 def _silu_grad(a: torch.Tensor) -> torch.Tensor:
@@ -579,26 +582,25 @@ def arith_record(experts: str, sums: str = "ieee") -> dict:
 
 class _Ieee:
     """fp32 precision of every matmul / convolution the build runs: IEEE (no TF32 anywhere). Set for
-    the build (cuBLAS, cuDNN conv and RNN, through PyTorch's fp32_precision API), checked in every statistics hook,
-    the caller's settings restored at the end."""
-
-    _MODS = (("cuda.matmul", torch.backends.cuda.matmul), ("cudnn.conv", torch.backends.cudnn.conv),
-             ("cudnn.rnn", torch.backends.cudnn.rnn))
+    the build (cuBLAS, cuDNN conv and RNN, through PyTorch's fp32_precision API on >= 2.9 or allow_tf32
+    on < 2.9), checked in every statistics hook, the caller's settings restored at the end."""
 
     def __init__(self):
-        self.saved = [m.fp32_precision for _, m in self._MODS]
-        for _, m in self._MODS:
-            m.fp32_precision = "ieee"
+        from fitq.convert.runtime.compat import save_fp32_state, set_ieee_fp32
+        self.saved = save_fp32_state()
+        set_ieee_fp32(set_=True)
         self.check()
 
     def check(self) -> None:
-        bad = [f"{n}={m.fp32_precision}" for n, m in self._MODS if m.fp32_precision != "ieee"]
+        from fitq.convert.runtime.compat import set_ieee_fp32
+        rec = set_ieee_fp32(set_=False)
+        bad = [f"{n}={v}" for n, v in rec.items() if v != "ieee"]
         if bad:
             raise HoutError(f"fp32 precision changed during the build ({', '.join(bad)}): the statistics are IEEE only")
 
     def restore(self) -> None:
-        for (_, m), v in zip(self._MODS, self.saved):
-            m.fp32_precision = v
+        from fitq.convert.runtime.compat import restore_fp32_state
+        restore_fp32_state(self.saved)
 
 
 class _ExpertStats:

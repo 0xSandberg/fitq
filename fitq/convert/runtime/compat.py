@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""PyTorch version compatibility helpers (PyTorch 2.3–2.15+).
+
+Centralises the three APIs that changed across PyTorch 2.7–2.9:
+  1. ``max_smem_optin(dev)`` — ``DeviceProperties.shared_memory_per_block_optin`` (added in PyTorch 2.7),
+     with an architecture-aware compute-capability fallback on PyTorch < 2.7 (never silently swallowing
+     ``AttributeError``).
+  2. ``set_ieee_fp32`` / ``set_tf32_fp32`` / ``save_fp32_state`` / ``restore_fp32_state`` — unified
+     ``fp32_precision`` API on PyTorch >= 2.9, falling back cleanly to ``allow_tf32`` on PyTorch < 2.9
+     without ever mixing the two APIs on PyTorch >= 2.9.
+  3. ``mm_f32`` / ``bmm_f32`` — fused ``out_dtype=torch.float32`` GEMM on PyTorch >= 2.8 CUDA, cleanly
+     cached and falling back to ``torch.mm(a.float(), b.float())`` / ``torch.bmm(a.float(), b.float())``
+     on PyTorch < 2.8 (or non-CUDA / non-bf16/fp16 inputs).
+"""
+from __future__ import annotations
+
+import torch
+
+# Architecture-aware opt-in SMEM per block (bytes) for PyTorch < 2.7 where
+# DeviceProperties.shared_memory_per_block_optin is unavailable.
+_OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
+    (8, 0): 167936,   # A100 / CMP 170HX (164 KiB; opt-in 166,912..167,936 B)
+    (8, 6): 101376,   # RTX 3090 / GA102 (99 KiB)
+    (8, 7): 167936,   # Orin (164 KiB)
+    (8, 9): 101376,   # RTX 4090 / L40S / Ada (99 KiB)
+    (9, 0): 233472,   # H100 / H200 / Hopper (228 KiB)
+    (10, 0): 233472,  # B200 / Blackwell datacenter (228 KiB)
+    (12, 0): 101376,  # RTX 5090 / RTX PRO 6000 Blackwell (99 KiB)
+    (12, 1): 101376,  # GB10 / Blackwell workstation (99 KiB)
+}
+
+_MM_OUT_DTYPE_OK: bool | None = None
+_BMM_OUT_DTYPE_OK: bool | None = None
+
+
+def max_smem_optin(dev=None) -> int:
+    """Return the CUDA device's opt-in dynamic shared memory limit per block (bytes).
+
+    Uses ``torch.cuda.get_device_properties(dev).shared_memory_per_block_optin`` on PyTorch >= 2.7,
+    and falls back to an architecture-aware lookup by compute capability on PyTorch < 2.7.
+    """
+    d = torch.cuda.current_device() if dev is None else dev
+    props = torch.cuda.get_device_properties(d)
+    optin = getattr(props, "shared_memory_per_block_optin", None)
+    if optin is not None and int(optin) > 0:
+        return int(optin)
+    major = getattr(props, "major", None)
+    minor = getattr(props, "minor", None)
+    if isinstance(major, int) and isinstance(minor, int):
+        cc = (major, minor)
+    else:
+        cc = tuple(int(x) for x in torch.cuda.get_device_capability(d))
+    if cc in _OPTIN_SMEM_BY_CC:
+        return _OPTIN_SMEM_BY_CC[cc]
+    if cc[0] >= 8:
+        return 101376
+    base = getattr(props, "shared_memory_per_block", None)
+    return int(base) if base is not None and int(base) > 0 else 49152
+
+
+def _has_fp32_precision_api() -> bool:
+    """True when PyTorch exposes the >= 2.9 ``fp32_precision`` API across cuBLAS and cuDNN."""
+    matmul = getattr(torch.backends.cuda, "matmul", None)
+    cudnn = getattr(torch.backends, "cudnn", None)
+    conv = getattr(cudnn, "conv", None)
+    rnn = getattr(cudnn, "rnn", None)
+    return (
+        matmul is not None
+        and conv is not None
+        and rnn is not None
+        and hasattr(matmul, "fp32_precision")
+        and hasattr(conv, "fp32_precision")
+        and hasattr(rnn, "fp32_precision")
+    )
+
+
+def _fp32_mods():
+    return (
+        ("cuda.matmul", torch.backends.cuda.matmul),
+        ("cudnn.conv", torch.backends.cudnn.conv),
+        ("cudnn.rnn", torch.backends.cudnn.rnn),
+    )
+
+
+def set_ieee_fp32(set_: bool = True) -> dict[str, str]:
+    """Set (if ``set_``) and read IEEE FP32 precision state (TF32 off everywhere).
+
+    Uses PyTorch >= 2.9's ``fp32_precision`` API exclusively when available, and cleanly falls back
+    to ``allow_tf32`` on PyTorch < 2.9. Always returns ``{"cuda.matmul", "cudnn.conv", "cudnn.rnn"}``
+    mapped to ``"ieee"`` (or the live non-IEEE setting).
+    """
+    if _has_fp32_precision_api():
+        mods = _fp32_mods()
+        if set_:
+            for _, m in mods:
+                m.fp32_precision = "ieee"
+        return {n: str(m.fp32_precision) for n, m in mods}
+    if set_:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    mm_p = "tf32" if bool(torch.backends.cuda.matmul.allow_tf32) else "ieee"
+    cd_p = "tf32" if bool(torch.backends.cudnn.allow_tf32) else "ieee"
+    return {"cuda.matmul": mm_p, "cudnn.conv": cd_p, "cudnn.rnn": cd_p}
+
+
+def save_fp32_state() -> dict[str, object]:
+    """Capture current cuBLAS/cuDNN FP32 precision settings using the active PyTorch API."""
+    if _has_fp32_precision_api():
+        return {"_api": "fp32_precision", **{n: m.fp32_precision for n, m in _fp32_mods()}}
+    return {
+        "_api": "allow_tf32",
+        "cuda.matmul": bool(torch.backends.cuda.matmul.allow_tf32),
+        "cudnn": bool(torch.backends.cudnn.allow_tf32),
+    }
+
+
+def set_tf32_fp32() -> dict[str, object]:
+    """Enable TF32 for FP32 GEMMs/convs using the active PyTorch API; return saved state for restore."""
+    saved = save_fp32_state()
+    if saved["_api"] == "fp32_precision":
+        for _, m in _fp32_mods():
+            m.fp32_precision = "tf32"
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    return saved
+
+
+def restore_fp32_state(saved: dict[str, object]) -> None:
+    """Restore cuBLAS/cuDNN FP32 precision settings captured by ``save_fp32_state()``."""
+    if saved.get("_api") == "fp32_precision":
+        for n, m in _fp32_mods():
+            m.fp32_precision = saved[n]
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = bool(saved["cuda.matmul"])
+        torch.backends.cudnn.allow_tf32 = bool(saved["cudnn"])
+
+
+def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Compute ``a @ b`` with FP32 output.
+
+    Uses fused ``torch.mm(a, b, out_dtype=torch.float32)`` on CUDA fp16/bf16 when supported
+    (PyTorch >= 2.8), caching support once and cleanly falling back to ``torch.mm(a.float(), b.float())``
+    on PyTorch < 2.8 (or non-CUDA / non-half inputs).
+    """
+    global _MM_OUT_DTYPE_OK
+    if a.dtype == torch.float32 and b.dtype == torch.float32:
+        return torch.mm(a, b)
+    if a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16):
+        if _MM_OUT_DTYPE_OK is not False:
+            try:
+                out = torch.mm(a, b, out_dtype=torch.float32)
+                _MM_OUT_DTYPE_OK = True
+                return out
+            except TypeError as exc:
+                if "out_dtype" not in str(exc):
+                    raise
+                _MM_OUT_DTYPE_OK = False
+    return torch.mm(a.float(), b.float())
+
+
+def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Compute batched ``a @ b`` with FP32 output.
+
+    Uses fused ``torch.bmm(a, b, out_dtype=torch.float32)`` on CUDA fp16/bf16 when supported
+    (PyTorch >= 2.8), caching support once and cleanly falling back to ``torch.bmm(a.float(), b.float())``
+    on PyTorch < 2.8 (or non-CUDA / non-half inputs).
+    """
+    global _BMM_OUT_DTYPE_OK
+    if a.dtype == torch.float32 and b.dtype == torch.float32:
+        return torch.bmm(a, b)
+    if a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16):
+        if _BMM_OUT_DTYPE_OK is not False:
+            try:
+                out = torch.bmm(a, b, out_dtype=torch.float32)
+                _BMM_OUT_DTYPE_OK = True
+                return out
+            except TypeError as exc:
+                if "out_dtype" not in str(exc):
+                    raise
+                _BMM_OUT_DTYPE_OK = False
+    return torch.bmm(a.float(), b.float())

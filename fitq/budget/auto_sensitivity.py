@@ -2173,11 +2173,8 @@ def run_auto_sensitivity(
         dev = torch.device("cuda", torch.cuda.current_device())
     # H1 (SENSFAST.md:94,121): ALWAYS run sensitivity in FP32 with TF32 enabled on CUDA (never BF16!)
     dtype = torch.float32
-    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32 if dev.type == "cuda" else None
-    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32 if dev.type == "cuda" else None
-    if dev.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+    from fitq.convert.runtime.compat import restore_fp32_state, set_tf32_fp32
+    prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
 
     from fitq.convert.arch import load_arch
     arch = None
@@ -3379,9 +3376,8 @@ def run_auto_sensitivity(
             if arch is not None:
                 arch.read_pool = None
         del arch
-        if dev.type == "cuda" and prev_matmul_tf32 is not None:
-            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
-            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        if dev.type == "cuda" and prev_fp32_state is not None:
+            restore_fp32_state(prev_fp32_state)
         _free_mem(dev, force=True)
 
     if shard_idx == 0 and route_counts:

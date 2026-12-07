@@ -813,15 +813,16 @@ def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
 
 def _a8_matmul_hilo(a: torch.Tensor, w_hi: torch.Tensor, w_lo: torch.Tensor | None, scale: torch.Tensor) -> torch.Tensor:
     """FORMAT.md §9.2 exact A8 matmul: ``(fl32(a @ hi^T) + fl32(a @ lo^T)) * scale`` (fp32 output before rescale)."""
+    from fitq.convert.runtime.compat import mm_f32
     if w_lo is not None:
         if a.is_cuda and w_hi.dtype == torch.bfloat16:
             a2 = a.reshape(-1, a.shape[-1]).to(torch.bfloat16)
-            y2 = torch.mm(a2, w_hi.T, out_dtype=torch.float32) + torch.mm(a2, w_lo.T, out_dtype=torch.float32)
+            y2 = mm_f32(a2, w_hi.T) + mm_f32(a2, w_lo.T)
             return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
         return (F.linear(a, w_hi.float()) + F.linear(a, w_lo.float())) * scale
     if a.is_cuda and w_hi.dtype == torch.bfloat16:
         a2 = a.reshape(-1, a.shape[-1]).to(torch.bfloat16)
-        y2 = torch.mm(a2, w_hi.T, out_dtype=torch.float32)
+        y2 = mm_f32(a2, w_hi.T)
         return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
     return F.linear(a.to(w_hi.dtype), w_hi).float() * scale
 

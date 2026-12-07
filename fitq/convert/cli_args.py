@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from fitq import __version__ as fitq_version
+from fitq.convert.runtime.compat import set_ieee_fp32
 from fitq.format.codes import canonical_value
 
 
@@ -743,12 +744,7 @@ def fp32_ieee(set_: bool = True) -> dict:
     """Every fp32 matmul / convolution of the conversion in IEEE arithmetic (TF32 off everywhere; the old
     hout.py's TF32 distorted the low layers' statistics). Sets (set_) and asserts; the record goes into the signature.
     Called again before the file is written (set_=False): a library that switched TF32 on mid-run is a hard error."""
-    mods = (("cuda.matmul", torch.backends.cuda.matmul), ("cudnn.conv", torch.backends.cudnn.conv),
-            ("cudnn.rnn", torch.backends.cudnn.rnn))   # PyTorch's fp32_precision API only (mixing in allow_tf32 raises)
-    if set_:
-        for _, m in mods:
-            m.fp32_precision = "ieee"
-    rec = {n: m.fp32_precision for n, m in mods}
+    rec = set_ieee_fp32(set_=set_)
     if any(v != "ieee" for v in rec.values()):
         raise SystemExit(f"fp32 arithmetic is not IEEE: {rec}")
     return rec

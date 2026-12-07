@@ -363,7 +363,8 @@ def syrk_gram(X: torch.Tensor, *, mode: str | None = None) -> torch.Tensor:
         return triton_syrk(X, layout="sym")
     if X.dtype == torch.float32:
         return X.T @ X
+    from fitq.convert.runtime.compat import mm_f32
     if X.is_cuda and X.dtype in (torch.bfloat16, torch.float16):
-        return torch.mm(X.T, X, out_dtype=torch.float32)
+        return mm_f32(X.T, X)
     Xt = X.T.contiguous()
-    return torch.mm(Xt, Xt.T, out_dtype=torch.float32) if X.dtype != torch.float32 else Xt @ Xt.T
+    return mm_f32(Xt, Xt.T)

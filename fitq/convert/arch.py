@@ -27,6 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.convert.ckpt import Checkpoint
+from fitq.convert.runtime.compat import mm_f32
 from fitq.convert.settings import CODE_PATHS, ModelSettings, discover_family_code_paths, for_model, register_code_path
 
 
@@ -73,7 +74,7 @@ def _route_sigmoid_bias(self, hidden_states):
     renormalised only when norm_topk_prob."""
     x = hidden_states.reshape(-1, self.weight.shape[1])
     if x.is_cuda and x.dtype == self.weight.dtype and not torch.is_grad_enabled():
-        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+        logits = mm_f32(x, self.weight.t())
     else:
         logits = F.linear(x.float(), self.weight.float())
     idx = topk_lowest(logits + self.e_score_correction_bias, self.top_k)[1]

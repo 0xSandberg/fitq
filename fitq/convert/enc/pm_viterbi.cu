@@ -32,6 +32,17 @@
 // the exact tie selection (VArgs::tsel) on / off (tests; default on) and the count of steps where it ran
 static bool g_tiesel = true;
 void set_tiesel(bool on) { g_tiesel = on; }
+// Optional opt-in SMEM cap override (0 = real hardware opt-in; >0 = min(hw_optin, cap) for tests).
+static int g_smem_cap = 0;
+void set_smem_cap(int64_t cap) {
+  TORCH_CHECK(cap >= 0, "smem cap must be >= 0");
+  g_smem_cap = (int)cap;
+}
+// Clear the thread-local CUDA error before throwing so an SMEM/attribute refusal never poisons subsequent CUDA calls.
+static inline cudaError_t check_cuda_clear(cudaError_t err) {
+  if (err != cudaSuccess) (void)cudaGetLastError();
+  return err;
+}
 __device__ unsigned long long g_tsel;
 
 struct VArgs {
@@ -140,7 +151,7 @@ __device__ __forceinline__ uint32_t fkey(float f) {  // order-preserving for non
 
 __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, const int* __restrict__ cstart,
                                                const int* __restrict__ cend, int B, int n, int L, int kS, int K,
-                                               int par0, VArgs a, float tau0, uint32_t* __restrict__ gl,
+                                               int bufn, int par0, VArgs a, float tau0, uint32_t* __restrict__ gl,
                                                uint16_t* __restrict__ gp, int* __restrict__ status,
                                                float* __restrict__ gc) {
   const int b = blockIdx.x;
@@ -149,8 +160,8 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
   const int LG = L - kS, LB = LG - kS, NBK = 1 << LB, R = 1 << kS;
   const uint32_t maskL = L >= 32 ? 0xFFFFFFFFu : ((1u << L) - 1u), maskG = (1u << LG) - 1u;
   extern __shared__ unsigned char smem_raw[];
-  unsigned long long* buf = reinterpret_cast<unsigned long long*>(smem_raw);       // [BUFN]
-  float* xs = reinterpret_cast<float*>(buf + BUFN);                                  // [n * 4]
+  unsigned long long* buf = reinterpret_cast<unsigned long long*>(smem_raw);       // [bufn]
+  float* xs = reinterpret_cast<float*>(buf + bufn);                                // [n * 4]
   uint32_t* kept = reinterpret_cast<uint32_t*>(xs + n * 4);                          // [K]
   float* Mk = reinterpret_cast<float*>(kept + K);                                    // [K]
   int* blist = reinterpret_cast<int*>(Mk + K);                                       // [K] beam indices by bucket
@@ -253,7 +264,7 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
       if (tid == 0) { sc[0] = 0; sc[1] = 0; }
       for (int i = tid; i < NBIN; i += nt) hist[i] = 0;
       __syncthreads();
-      const float T = nitems <= BUFN ? QINF : sf[1];   // every candidate fits the buffer (L24: 4096): one pass
+      const float T = nitems <= bufn ? QINF : sf[1];   // every candidate fits the buffer (L24: 4096): one pass
       for (long long it = tid; it < nitems + ((nt - nitems % nt) % nt); it += nt) {   // whole warps for ballots
         uint32_t u = 0;
         float best = QINF;
@@ -271,19 +282,19 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
           int bin = (int)((best - Mmin) / T * NBIN);
           bin = bin < 0 ? 0 : bin >= NBIN ? NBIN - 1 : bin;
           atomicAdd(&hist[bin], 1);
-          if (idx < BUFN)
+          if (idx < bufn)
             buf[idx] = ((unsigned long long)fkey(best) << 32) | (unsigned long long)u;
         }
       }
       __syncthreads();
       const int cnt = sc[0], nval = sc[1];
       const int need = K < nval ? K : nval;
-      if (cnt >= need && cnt <= BUFN) break;
+      if (cnt >= need && cnt <= bufn) break;
       if (tid == 0) {
         if (cnt < need) {
           sf[1] = T * 4.f;
         } else {   // too many: the histogram bin whose cumulative count reaches K (at least 1.5 K when possible)
-          const int want = K + K / 2 < BUFN ? K + K / 2 : K;
+          const int want = K + K / 2 < bufn ? K + K / 2 : K;
           int acc = 0, e = NBIN - 1;
           for (int i = 0; i < NBIN; i++) { acc += hist[i]; if (acc >= want) { e = i; break; } }
           sf[1] = T * (float)(e + 1) / NBIN;
@@ -297,7 +308,7 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
     // exact radix select (8 counting passes of one byte each over the re-evaluated candidates, high byte first), then
     // one pass storing every valid key <= it, i.e. exactly need keys, sorted below as usual. Only this branch is new:
     // every step that did not overflow is untouched.
-    if (a.tsel && sc[0] > BUFN) {
+    if (a.tsel && sc[0] > bufn) {
       const int need = K < sc[1] ? K : sc[1];
       unsigned long long pre = 0ull;   // the bytes of the need-th smallest key found so far
       int rank = need;                 // its rank (1-based) among the keys with that prefix
@@ -332,7 +343,7 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
           const unsigned long long k = ((unsigned long long)fkey(best) << 32) | (unsigned long long)u;
           if (k <= pre) {
             const int idx = atomicAdd(&sc[0], 1);
-            if (idx < BUFN) buf[idx] = k;
+            if (idx < bufn) buf[idx] = k;
           }
         }
       }
@@ -340,10 +351,10 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
       if (tid == 0) atomicAdd(&g_tsel, 1ull);
     }
     // ---- sort the buffer (bitonic, padded to a power of two) and take the first K
-    const int cnt = sc[0] < BUFN ? sc[0] : BUFN;
+    const int cnt = sc[0] < bufn ? sc[0] : bufn;
     // ConvBuild (kernel-review 7): more candidates below the threshold than the buffer holds after 24 passes = the beam
     // would continue with an arbitrary subset; recorded and returned as status -100000 - t (a hard error upstream)
-    if (tid == 0 && sc[0] > BUFN && sc[5] < 0) sc[5] = t;
+    if (tid == 0 && sc[0] > bufn && sc[5] < 0) sc[5] = t;
     int P2 = 1;
     while (P2 < cnt) P2 <<= 1;
     for (int i = cnt + tid; i < P2; i += nt) buf[i] = ~0ull;
@@ -788,32 +799,65 @@ std::vector<torch::Tensor> forward(torch::Tensor X, torch::Tensor cstart, torch:
   TORCH_CHECK(L - kS <= 24, "group bits L - kS must be <= 24");
   TORCH_CHECK(K >= 1 && K <= 4096, "keep K in [1, 4096]");
   const int B = X.size(0), n = X.size(1);
+  int dev = 0, optin = 0;
+  {
+    cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
+    TORCH_CHECK(e1 == cudaSuccess, "pm_viterbi: cudaGetDevice failed: ", cudaGetErrorString(e1));
+    cudaError_t e2 = check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    TORCH_CHECK(e2 == cudaSuccess, "pm_viterbi: cudaDeviceGetAttribute(optin) failed: ", cudaGetErrorString(e2));
+  }
+  if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
+  // Choose the largest power-of-two candidate buffer <= BUFN (8192) and >= next_pow2(K) that fits optin SMEM.
+  // On 99 KiB consumer GPUs (sm_86/sm_89/sm_120, optin=101,376 B), K=2048 n=64 cleanly uses bufn=4096 (75,860 B)
+  // while sm_80/sm_90 (>= 163 KiB) keep bufn=8192 (108,628 B) — 100% bit-identical outputs on every arch.
+  int p2k = 1;
+  while (p2k < (int)K) p2k <<= 1;
+  const size_t base_sm = sizeof(float) * ((size_t)n * 4 + 2 * (size_t)K) +
+                         sizeof(int) * (3 * (size_t)K + 1 + NBIN + 16) + sizeof(float) * 4;
+  int bufn = BUFN;
+  while (bufn > p2k && sizeof(unsigned long long) * (size_t)bufn + base_sm > (size_t)optin) {
+    bufn >>= 1;
+  }
+  const size_t sm = sizeof(unsigned long long) * (size_t)bufn + base_sm;
+  TORCH_CHECK(sm <= (size_t)optin, "pm_viterbi: shared memory request too large: ", sm, " > optin ", optin,
+              " (K=", K, ", n=", n, ", bufn=", bufn, ")");
   auto gl = torch::empty({B, n, K}, X.options().dtype(torch::kInt32));
   auto gp = torch::empty({B, n, K}, X.options().dtype(torch::kInt16));
   auto status = torch::zeros({B}, X.options().dtype(torch::kInt32));
   auto gc = torch::empty({B, K}, X.options());
-  const size_t sm = sizeof(unsigned long long) * BUFN + sizeof(float) * (n * 4 + 2 * K) +
-                    sizeof(int) * (3 * K + 1 + NBIN + 16) + sizeof(float) * 4;
   auto k = pm_fwd;
-  TORCH_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess,
-              "shared memory request too large: ", sm);
+  {
+    cudaError_t attr_err = check_cuda_clear(
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+    TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
+                " (", cudaGetErrorString(attr_err), ")");
+  }
   auto stream = at::cuda::getCurrentCUDAStream();
-  k<<<B, 1024, sm, stream>>>(X.data_ptr<float>(), cstart.numel() ? cstart.data_ptr<int>() : nullptr,
-                              cend.numel() ? cend.data_ptr<int>() : nullptr, B, n, (int)L, (int)kS, (int)K,
-                              (int)par0, vargs(C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv), (float)tau0,
-                              reinterpret_cast<uint32_t*>(gl.data_ptr<int>()),
-                              reinterpret_cast<uint16_t*>(gp.data_ptr<int16_t>()), status.data_ptr<int>(),
-                              gc.data_ptr<float>());
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "pm_fwd launch failed");
+  if (B > 0) {
+    k<<<B, 1024, sm, stream>>>(X.data_ptr<float>(), cstart.numel() ? cstart.data_ptr<int>() : nullptr,
+                                cend.numel() ? cend.data_ptr<int>() : nullptr, B, n, (int)L, (int)kS, (int)K, bufn,
+                                (int)par0, vargs(C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv), (float)tau0,
+                                reinterpret_cast<uint32_t*>(gl.data_ptr<int>()),
+                                reinterpret_cast<uint16_t*>(gp.data_ptr<int16_t>()), status.data_ptr<int>(),
+                                gc.data_ptr<float>());
+  }
+  {
+    cudaError_t launch_err = cudaGetLastError();
+    TORCH_CHECK(launch_err == cudaSuccess, "pm_fwd launch failed: ", cudaGetErrorString(launch_err));
+  }
   return {gl, gp, status, gc};
 }
 
 int64_t tiesel_count(bool reset) {
   unsigned long long h = 0;
-  TORCH_CHECK(cudaMemcpyFromSymbol(&h, g_tsel, sizeof(h)) == cudaSuccess);
+  {
+    cudaError_t err = check_cuda_clear(cudaMemcpyFromSymbol(&h, g_tsel, sizeof(h)));
+    TORCH_CHECK(err == cudaSuccess, "tiesel_count read failed: ", cudaGetErrorString(err));
+  }
   if (reset) {
     const unsigned long long z = 0;
-    TORCH_CHECK(cudaMemcpyToSymbol(g_tsel, &z, sizeof(z)) == cudaSuccess);
+    cudaError_t err = check_cuda_clear(cudaMemcpyToSymbol(g_tsel, &z, sizeof(z)));
+    TORCH_CHECK(err == cudaSuccess, "tiesel_count reset failed: ", cudaGetErrorString(err));
   }
   return (int64_t)h;
 }
@@ -824,10 +868,15 @@ torch::Tensor decode(torch::Tensor S, int64_t par0, int64_t C0, int64_t C1, int6
   const int B = S.size(0), n = S.size(1);
   auto Q = torch::empty({B, n, 4}, S.options().dtype(torch::kInt16));
   const long long N = (long long)B * n;
-  pm_dec<<<(unsigned)((N + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      S.data_ptr<int64_t>(), B, n, (int)par0, vargs(C0, C1, em, esh, oadd, XR, xre, x17, 0., 1., fv),
-      Q.data_ptr<int16_t>());
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "pm_dec launch failed");
+  if (N > 0) {
+    pm_dec<<<(unsigned)((N + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        S.data_ptr<int64_t>(), B, n, (int)par0, vargs(C0, C1, em, esh, oadd, XR, xre, x17, 0., 1., fv),
+        Q.data_ptr<int16_t>());
+  }
+  {
+    cudaError_t launch_err = cudaGetLastError();
+    TORCH_CHECK(launch_err == cudaSuccess, "pm_dec launch failed: ", cudaGetErrorString(launch_err));
+  }
   return Q;
 }
 
@@ -860,9 +909,13 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
   const uint32_t maskL = L >= 32 ? 0xFFFFFFFFu : ((1u << L) - 1u), maskG = (uint32_t)(NG - 1);
   CloseArgs ca{n, T, (int)K, (int)kS, (int)L, LG, LB, c1, (int)count0, (int)par0, NSL, maskL, maskG};
   int dev = 0, nsm = 0, optin = 0;
-  TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess &&
-              cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-              cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess);
+  {
+    cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
+    cudaError_t e2 = e1 == cudaSuccess ? check_cuda_clear(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev)) : e1;
+    cudaError_t e3 = e2 == cudaSuccess ? check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) : e2;
+    TORCH_CHECK(e3 == cudaSuccess, "close_widen: device query failed: ", cudaGetErrorString(e3));
+  }
+  if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
   const size_t sm = 8 * (NI + 1) + 4 * NI + 4 * 3 * K + 4 * (NSL + 1) + 4 * NSL + 4 * (1 << LB) + 4 * (256 + 16) + 4 * 12 + 4 * 256 + 8 * ((1 << LB) + 1) + 4 * 1024;
   TORCH_CHECK(sm <= (size_t)optin, "close_widen: shared memory ", sm, " > ", optin);
   const int grid = std::min(B, 2 * nsm);
@@ -872,8 +925,12 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
   auto Psc = torch::empty({(long long)grid * NSL << kS}, X.options().dtype(torch::kInt16));
   auto Lsc = torch::empty({(long long)grid * count0}, X.options().dtype(torch::kInt32));
   auto k = pm_close;
-  TORCH_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess,
-              "shared memory request too large: ", sm);
+  {
+    cudaError_t attr_err = check_cuda_clear(
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+    TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
+                " (", cudaGetErrorString(attr_err), ")");
+  }
   if (B > 0)
     k<<<grid, NTC, sm, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), g.data_ptr<int>(), reinterpret_cast<const uint32_t*>(gl.data_ptr<int>()),
@@ -881,7 +938,10 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
         vargs(C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv), reinterpret_cast<uint32_t*>(Dsc.data_ptr<int>()),
         reinterpret_cast<uint16_t*>(Psc.data_ptr<int16_t>()), Lsc.data_ptr<int>(), states.data_ptr<int64_t>(),
         status.data_ptr<int>());
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "pm_close launch failed");
+  {
+    cudaError_t launch_err = cudaGetLastError();
+    TORCH_CHECK(launch_err == cudaSuccess, "pm_close launch failed: ", cudaGetErrorString(launch_err));
+  }
   return {states, status};
 }
 
@@ -891,4 +951,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("close_widen", &close_widen, "the widened closure (last three steps) on the card, torch's rule");
   m.def("set_tiesel", &set_tiesel, "exact selection under threshold ties on / off (default on; tests)");
   m.def("tiesel_count", &tiesel_count, "steps where the exact tie selection ran since the last reset");
+  m.def("set_smem_cap", &set_smem_cap, "optional opt-in SMEM cap in bytes (0 = hardware default; tests)");
 }

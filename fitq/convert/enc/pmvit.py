@@ -18,6 +18,7 @@ import threading
 import torch
 
 from fitq.convert.runtime.build import load
+from fitq.convert.runtime.compat import max_smem_optin
 
 M32 = 0xFFFFFFFF
 END_RULES = ("constrained", "widened")
@@ -443,13 +444,10 @@ class PMCode:
         if self.tab4_ok() and cw:
             return 4096
         if torch.cuda.is_available():
-            try:
-                optin = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
-                min_optin = 80000 if self.syav_fast_ok() else 115000
-                if optin < min_optin:
-                    return 1024
-            except Exception:
-                pass
+            optin = max_smem_optin()
+            min_optin = 80000 if self.syav_fast_ok() else 115000
+            if optin < min_optin:
+                return 1024
         return 2048
 
     def prune_ok(self, K) -> bool:

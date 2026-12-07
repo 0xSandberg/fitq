@@ -1883,6 +1883,11 @@ static DevInfo get_dev_info(int dev) {
   return di;
 }
 
+static inline cudaError_t check_cuda_clear_split(cudaError_t err) {
+  if (err != cudaSuccess) (void)cudaGetLastError();
+  return err;
+}
+
 static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes) {
   int want_carveout = (int)cudaSharedmemCarveoutDefault;
   if (smem_bytes > 65536) {
@@ -1897,8 +1902,17 @@ static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes)
     return;
   }
   const int set_smem = (it != g_attr_cache.end()) ? max(it->second.first, smem_bytes) : smem_bytes;
-  cudaFuncSetAttribute(kern_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, set_smem);
-  cudaFuncSetAttribute(kern_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, want_carveout);
+  {
+    cudaError_t e = check_cuda_clear_split(
+        cudaFuncSetAttribute(kern_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, set_smem));
+    TORCH_CHECK(e == cudaSuccess, "pmsplit: shared memory request too large: ", set_smem,
+                " (", cudaGetErrorString(e), ")");
+  }
+  {
+    cudaError_t e = check_cuda_clear_split(
+        cudaFuncSetAttribute(kern_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, want_carveout));
+    TORCH_CHECK(e == cudaSuccess, "pmsplit: carveout attribute failed (", cudaGetErrorString(e), ")");
+  }
   g_attr_cache[key] = std::make_pair(set_smem, want_carveout);
 }
 

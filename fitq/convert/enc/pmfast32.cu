@@ -5231,6 +5231,11 @@ static DevInfo get_dev_info(int dev) {
   return di;
 }
 
+static inline cudaError_t check_cuda_clear_syav(cudaError_t err) {
+  if (err != cudaSuccess) (void)cudaGetLastError();
+  return err;
+}
+
 static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes, int target_blks) {
   const int want_carveout = (smem_bytes > 65536 || smem_bytes * target_blks > 65536)
                                 ? (int)cudaSharedmemCarveoutMaxShared
@@ -5242,10 +5247,17 @@ static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes,
     return;
   }
   const int set_smem = (it != g_attr_cache.end()) ? std::max(it->second.first, smem_bytes) : smem_bytes;
-  TORCH_CHECK(cudaFuncSetAttribute(kern_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, set_smem) == cudaSuccess,
-              "pmfast32 syav: shared memory request too large: ", set_smem);
-  TORCH_CHECK(cudaFuncSetAttribute(kern_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, want_carveout) == cudaSuccess,
-              "pmfast32 syav: carveout attribute failed");
+  {
+    cudaError_t e = check_cuda_clear_syav(
+        cudaFuncSetAttribute(kern_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, set_smem));
+    TORCH_CHECK(e == cudaSuccess, "pmfast32 syav: shared memory request too large: ", set_smem,
+                " (", cudaGetErrorString(e), ")");
+  }
+  {
+    cudaError_t e = check_cuda_clear_syav(
+        cudaFuncSetAttribute(kern_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, want_carveout));
+    TORCH_CHECK(e == cudaSuccess, "pmfast32 syav: carveout attribute failed (", cudaGetErrorString(e), ")");
+  }
   g_attr_cache[key] = std::make_pair(set_smem, want_carveout);
 }
 
@@ -5408,7 +5420,10 @@ static std::vector<torch::Tensor> run_syav_fast(
     launch_syav_spec<12>(dev, stream, use_1024, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                          (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
   }
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "pmfast32 syav_fwd launch failed");
+  {
+    cudaError_t launch_err = cudaGetLastError();
+    TORCH_CHECK(launch_err == cudaSuccess, "pmfast32 syav_fwd launch failed: ", cudaGetErrorString(launch_err));
+  }
   if (raw) return {gl_or_bt, gp, status, gc};
   return {states, status};
 }
@@ -5662,11 +5677,18 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
 #define PM32_LAUNCH(MD, NTB, CM, RD, SMB, BUFB, AB)                                                               \
   {                                                                                                               \
     auto k = pm32_fwd<MD, NTB, CM, RD>;                                                                           \
-    TORCH_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SMB)) == cudaSuccess,  \
-                "shared memory request too large: ", (SMB));                                                      \
-    if (CM) /* two blocks per SM need the largest shared-memory carveout */                                       \
-      TORCH_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,                         \
-                                       (int)cudaSharedmemCarveoutMaxShared) == cudaSuccess, "carveout");          \
+    {                                                                                                             \
+      cudaError_t _ae = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SMB));         \
+      if (_ae != cudaSuccess) (void)cudaGetLastError();                                                           \
+      TORCH_CHECK(_ae == cudaSuccess, "shared memory request too large: ", (SMB),                                 \
+                  " (", cudaGetErrorString(_ae), ")");                                                            \
+    }                                                                                                             \
+    if (CM) { /* two blocks per SM need the largest shared-memory carveout */                                     \
+      cudaError_t _ce = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,                   \
+                                             (int)cudaSharedmemCarveoutMaxShared);                                \
+      if (_ce != cudaSuccess) (void)cudaGetLastError();                                                           \
+      TORCH_CHECK(_ce == cudaSuccess, "carveout (", cudaGetErrorString(_ce), ")");                                \
+    }                                                                                                             \
     k<<<B, NTB, (SMB), stream>>>(X.data_ptr<float>(), cstart.numel() ? cstart.data_ptr<int>() : nullptr,          \
                                 cend.numel() ? cend.data_ptr<int>() : nullptr, B, n, (int)K, (BUFB), (int)par0,  \
                                 (AB), reinterpret_cast<uint32_t*>(gl.data_ptr<int>()),                           \

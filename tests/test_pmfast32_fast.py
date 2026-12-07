@@ -343,3 +343,65 @@ def test_cuda_pmfast32_planted_fault_controls_red():
     with pytest.raises(KernelStatusError, match="lost every candidate"):
         _check_status(st_unreach, "planted unreachable end")
     ext.clear_workspace()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_pmvit_99kib_smem_cap_and_non_poisoning_cuda_error():
+    """Simulate 99 KiB consumer GPU (sm_86/sm_89/sm_120) on hx_pmvit:
+    1) K=2048 n=64 runs cleanly inside 99 KiB (bufn=4096, 75,860 B) and is 100% bit-exact vs pmfast32 & bufn=8192;
+    2) Planted SMEM limit refusal never leaves a sticky CUDA error that poisons subsequent CUDA launches."""
+    from fitq.convert.runtime.build import load
+
+    ext_fast = load("hx_pmfast32")
+    ext_ref = load("hx_pmvit")
+    X_all = _make_stress_batch().cuda()
+    idx = torch.tensor([0, 1, 8, 9, 16, 17, 20, 22, 24, 26, 30, 32, 34, 38, 40, 44], device="cuda")
+    Xr = torch.roll(X_all[idx], 32, dims=1).contiguous()
+    e = torch.empty(0, dtype=torch.int32, device="cuda")
+
+    try:
+        # 1) Under 99 KiB (101,376 B) SMEM cap, K=2048 must succeed and match both pmfast32 and uncapped pm_viterbi!
+        for name in ("t2", "t2p5"):
+            pm = CodeChoice(name, effort="keep2048", kernel="auto", snapshot="1.0").pm
+            oadd_pack = pm.oadd | ((pm.oam & M32) << 8)
+            ext_ref.set_smem_cap(0)
+            gl_full, gp_full, s_full, _ = ext_ref.forward(
+                Xr, e, e, pm.L, pm.kS, 2048, 0, *pm._args(), pm.centre, pm.unit, 4.0
+            )
+            st_full = pm._backtrack(gl_full, gp_full, e, Xr.shape[1])
+
+            ext_ref.set_smem_cap(99 * 1024)
+            gl_99, gp_99, s_99, _ = ext_ref.forward(
+                Xr, e, e, pm.L, pm.kS, 2048, 0, *pm._args(), pm.centre, pm.unit, 4.0
+            )
+            st_99 = pm._backtrack(gl_99, gp_99, e, Xr.shape[1])
+            st_fast, s_fast = ext_fast.encode_pass(
+                Xr, e, e, pm.L, pm.kS, 2048, 0, pm.C0, pm.C1, pm.em, pm.esh,
+                oadd_pack, pm.XR, pm.xre, pm.x17, pm.centre, pm.unit, pm.fv,
+            )
+            assert int(s_99.abs().sum().item()) == 0
+            assert torch.equal(s_99, s_full) and torch.equal(s_99, s_fast)
+            assert torch.equal(st_99, st_full), f"{name} K=2048 99 KiB bufn=4096 != bufn=8192"
+            assert torch.equal(st_99, st_fast), f"{name} K=2048 99 KiB pm_viterbi != pmfast32"
+
+        # 2) Planted SMEM overflow under 99 KiB cap (K=4096, n=64 needs 116,820 B > 101,376 B) must raise cleanly
+        pm_t2 = CodeChoice("t2", effort="keep512", kernel="auto", snapshot="1.0").pm
+        with pytest.raises(RuntimeError, match="shared memory"):
+            ext_ref.forward(Xr[:2].contiguous(), e, e, pm_t2.L, pm_t2.kS, 4096, 0, *pm_t2._args(), pm_t2.centre, pm_t2.unit, 4.0)
+
+        # Immediately following CUDA launch must NOT see a poisoned sticky CUDA error
+        st_after = pm_t2.encode(X_all[:4].contiguous(), True)
+        torch.cuda.synchronize()
+        assert st_after.shape == (4, 64)
+
+        # 3) Hardware-cap overflow (n=15000, K=2048 needs > 256 KiB even on sm_90) must also leave CUDA unpoisoned
+        ext_ref.set_smem_cap(0)
+        X_huge = torch.zeros(1, 15000, 4, device="cuda", dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="shared memory"):
+            ext_ref.forward(X_huge, e, e, pm_t2.L, pm_t2.kS, 2048, 0, *pm_t2._args(), pm_t2.centre, pm_t2.unit, 4.0)
+        st_after2 = pm_t2.encode(X_all[:4].contiguous(), True)
+        torch.cuda.synchronize()
+        assert torch.equal(st_after, st_after2)
+    finally:
+        ext_ref.set_smem_cap(0)
+        ext_fast.clear_workspace()

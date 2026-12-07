@@ -163,8 +163,8 @@ def test_ldlq_end_to_end_parity():
 @_mark_parametrize("dtype", [torch.float32, torch.bfloat16])
 @_mark_parametrize("N,D", [(1000, 512), (2048, 1024), (2048, 1536), (4096, 2048)])
 def test_triton_syrk_cuda_parity_and_symmetry(dtype: torch.dtype, N: int, D: int):
-    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
-        torch.backends.cuda.matmul.fp32_precision = "ieee"
+    from fitq.convert.runtime.compat import set_ieee_fp32
+    set_ieee_fp32(set_=True)
     dev = torch.device("cuda:0")
     torch.manual_seed(123)
     X = torch.randn(N, D, device=dev, dtype=torch.float32).to(dtype)

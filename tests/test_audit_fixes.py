@@ -1533,3 +1533,178 @@ def test_r10a_combine_domain_curves_worst_domain_blend():
     assert out_blend["u_spike"]["2"] > out_mean["u_spike"]["2"]
     with pytest.raises(ValueError):
         _combine_domain_curves(doms, ["u_flat"], max_weight=1.5)
+
+
+def test_pyproject_license_table_pep621_compat():
+    """pyproject.toml uses PEP 621 table license = {text = 'Apache-2.0'} for setuptools 68..84+ compatibility."""
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["license"] == {"text": "Apache-2.0"}
+
+
+def test_pytorch_compat_mm_f32_and_bmm_f32_fallback(monkeypatch):
+    """Simulated PyTorch < 2.8: mm_f32 / bmm_f32 cleanly fall back when out_dtype is unsupported."""
+    from fitq.convert.runtime import compat
+    from fitq.convert import capture, syrk
+    from fitq import eval as fq_eval
+
+    orig_mm = torch.mm
+    orig_bmm = torch.bmm
+    mm_calls = {"out_dtype": 0, "plain": 0}
+    bmm_calls = {"out_dtype": 0, "plain": 0}
+
+    def fake_mm(a, b, **kwargs):
+        if "out_dtype" in kwargs:
+            mm_calls["out_dtype"] += 1
+            raise TypeError("mm() got an unexpected keyword argument 'out_dtype'")
+        mm_calls["plain"] += 1
+        return orig_mm(a, b)
+
+    def fake_bmm(a, b, **kwargs):
+        if "out_dtype" in kwargs:
+            bmm_calls["out_dtype"] += 1
+            raise TypeError("bmm() got an unexpected keyword argument 'out_dtype'")
+        bmm_calls["plain"] += 1
+        return orig_bmm(a, b)
+
+    monkeypatch.setattr(compat, "_MM_OUT_DTYPE_OK", None)
+    monkeypatch.setattr(compat, "_BMM_OUT_DTYPE_OK", None)
+    monkeypatch.setattr(torch, "mm", fake_mm)
+    monkeypatch.setattr(torch, "bmm", fake_bmm)
+
+    # CPU bf16 inputs always produce exact FP32 results without touching out_dtype
+    a_cpu = torch.randn(8, 16, dtype=torch.bfloat16)
+    b_cpu = torch.randn(16, 12, dtype=torch.bfloat16)
+    y_cpu = compat.mm_f32(a_cpu, b_cpu)
+    assert y_cpu.dtype == torch.float32
+    assert torch.equal(y_cpu, orig_mm(a_cpu.float(), b_cpu.float()))
+    g_cpu = syrk.syrk_gram(a_cpu, mode="torch")
+    assert g_cpu.dtype == torch.float32
+    assert torch.allclose(g_cpu, a_cpu.float().T @ a_cpu.float(), atol=0, rtol=0)
+
+    # CUDA path (when GPU available): triggers TypeError once, caches _MM/_BMM_OUT_DTYPE_OK=False, never retries out_dtype
+    if torch.cuda.is_available():
+        a_g = a_cpu.cuda()
+        b_g = b_cpu.cuda()
+        y1 = compat.mm_f32(a_g, b_g)
+        y2 = compat.mm_f32(a_g, b_g)
+        assert y1.dtype == torch.float32 and y2.dtype == torch.float32
+        assert torch.equal(y1, orig_mm(a_g.float(), b_g.float()))
+        assert torch.equal(y1, y2)
+        assert compat._MM_OUT_DTYPE_OK is False
+        assert mm_calls["out_dtype"] == 1
+
+        ba_g = torch.randn(4, 8, 16, device="cuda", dtype=torch.bfloat16)
+        bb_g = torch.randn(4, 16, 8, device="cuda", dtype=torch.bfloat16)
+        by1 = compat.bmm_f32(ba_g, bb_g)
+        by2 = compat.bmm_f32(ba_g, bb_g)
+        assert by1.dtype == torch.float32 and torch.equal(by1, orig_bmm(ba_g.float(), bb_g.float()))
+        assert torch.equal(by1, by2)
+        assert compat._BMM_OUT_DTYPE_OK is False
+        assert bmm_calls["out_dtype"] == 1
+
+        # Downstream callers (capture._mm32, syrk_gram, eval._a8_matmul_hilo) succeed cleanly
+        c_g = capture._mm32(a_g, b_g.T.contiguous())
+        assert c_g.dtype == torch.float32 and torch.equal(c_g, y1)
+        sg_g = syrk.syrk_gram(a_g, mode="torch")
+        assert sg_g.dtype == torch.float32
+        sc_g = torch.ones((8, 1), device="cuda", dtype=torch.float32)
+        a8_g = fq_eval._a8_matmul_hilo(a_g.float(), b_g.T.contiguous(), None, sc_g)
+        assert a8_g.dtype == torch.float32
+
+        # Planted control: unrelated TypeError must NOT be swallowed
+        monkeypatch.setattr(compat, "_MM_OUT_DTYPE_OK", None)
+        monkeypatch.setattr(torch, "mm", lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("unrelated signature error")))
+        with pytest.raises(TypeError, match="unrelated signature error"):
+            compat.mm_f32(a_g, b_g)
+
+
+def test_pytorch_compat_set_ieee_fp32_and_hout_ieee_fallback(monkeypatch):
+    """Simulated PyTorch < 2.9: set_ieee_fp32 / _Ieee / fp32_ieee fall back cleanly to allow_tf32."""
+    import types
+    from fitq.convert import cli_args, hout
+    from fitq.convert.runtime import compat
+
+    fake_matmul = types.SimpleNamespace(allow_tf32=True)
+    fake_cuda_be = types.SimpleNamespace(matmul=fake_matmul)
+    fake_cudnn_be = types.SimpleNamespace(allow_tf32=True)  # no .conv / .rnn on PyTorch < 2.9
+    monkeypatch.setattr(torch.backends, "cuda", fake_cuda_be)
+    monkeypatch.setattr(torch.backends, "cudnn", fake_cudnn_be)
+
+    assert compat._has_fp32_precision_api() is False
+    rec = cli_args.fp32_ieee(set_=True)
+    assert rec == {"cuda.matmul": "ieee", "cudnn.conv": "ieee", "cudnn.rnn": "ieee"}
+    assert fake_matmul.allow_tf32 is False
+    assert fake_cudnn_be.allow_tf32 is False
+    assert cli_args.fp32_ieee(set_=False) == rec
+
+    # Planted control: flipping allow_tf32 on mid-run must fail fp32_ieee(set_=False) and _Ieee.check()
+    fake_matmul.allow_tf32 = True
+    with pytest.raises(SystemExit, match="not IEEE"):
+        cli_args.fp32_ieee(set_=False)
+
+    # _Ieee context saves, enforces IEEE, checks, and restores prior allow_tf32 values
+    fake_matmul.allow_tf32 = True
+    fake_cudnn_be.allow_tf32 = True
+    ie = hout._Ieee()
+    assert fake_matmul.allow_tf32 is False and fake_cudnn_be.allow_tf32 is False
+    ie.check()
+    fake_cudnn_be.allow_tf32 = True
+    with pytest.raises(hout.HoutError, match="fp32 precision changed"):
+        ie.check()
+    ie.restore()
+    assert fake_matmul.allow_tf32 is True and fake_cudnn_be.allow_tf32 is True
+
+    # set_tf32_fp32 + restore_fp32_state round-trip cleanly on < 2.9
+    fake_matmul.allow_tf32 = False
+    fake_cudnn_be.allow_tf32 = False
+    saved = compat.set_tf32_fp32()
+    assert fake_matmul.allow_tf32 is True and fake_cudnn_be.allow_tf32 is True
+    compat.restore_fp32_state(saved)
+    assert fake_matmul.allow_tf32 is False and fake_cudnn_be.allow_tf32 is False
+
+
+def test_pytorch_compat_max_smem_optin_fallback_and_pmvit_dispatch(monkeypatch):
+    """Simulated PyTorch < 2.7: max_smem_optin falls back by compute capability (never swallows AttributeError)."""
+    import copy
+    import types
+    from fitq.convert.runtime import compat
+    from fitq.format.codes import CodeChoice
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    expected = {
+        (8, 6): 101376,
+        (8, 9): 101376,
+        (12, 0): 101376,
+        (12, 1): 101376,
+        (8, 0): 167936,
+        (9, 0): 233472,
+        (10, 0): 233472,
+    }
+    for (maj, min_), want_bytes in expected.items():
+        # No shared_memory_per_block_optin attribute (PyTorch < 2.7 DeviceProperties)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev, _maj=maj, _min=min_: types.SimpleNamespace(major=_maj, minor=_min),
+        )
+        assert compat.max_smem_optin(0) == want_bytes, f"cc=({maj},{min_}) expected {want_bytes}"
+
+    # Verify pmvit.PMCode.fast32_max() on simulated PyTorch < 2.7 + RTX 3090 (8, 6)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: types.SimpleNamespace(major=8, minor=6),
+    )
+    for cname in ("t2", "t2p5", "t3"):
+        assert CodeChoice(cname, snapshot="1.0").pm.fast32_max() == 2048
+
+    # Planted control: non-syav_fast code MUST clamp to 1024 on (8, 6) even without shared_memory_per_block_optin
+    pm_ctrl = copy.deepcopy(CodeChoice("t2", snapshot="1.0").pm)
+    pm_ctrl.es5["M2"] = 0x1
+    assert pm_ctrl.syav_fast_ok() is False
+    assert pm_ctrl.fast32_max() == 1024
