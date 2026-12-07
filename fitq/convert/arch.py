@@ -380,6 +380,13 @@ class Qwen35Arch:
         refuse_empty_buffers(norm, "final norm", norm_filled)
         self.norm = norm.eval().requires_grad_(False)
         self.rotary = self.Rot(self.tc).to(device)
+        keep_fp32: list[str] = []
+        for obj in vars(M).values():
+            if isinstance(obj, type) and obj.__name__.endswith("PreTrainedModel"):
+                strict = getattr(obj, "_keep_in_fp32_modules_strict", None)
+                if strict:
+                    keep_fp32.extend(str(k) for k in strict)
+        self.keep_fp32 = tuple(dict.fromkeys(keep_fp32))
         self._kw: dict = {}
 
     @property
@@ -430,6 +437,18 @@ class Qwen35Arch:
     def patch_layer(self, layer, l: int) -> None:
         """Forwards replaced after filling (family hook; the experts and router are patched by build_layer)."""
 
+    _KEEP_FP32_LEAVES = frozenset({"A_log", "dt_bias", "e_score_correction_bias"})
+
+    def _param_dtype(self, name: str, p: torch.Tensor, t: torch.Tensor) -> torch.dtype:
+        if not p.is_floating_point():
+            return p.dtype
+        if self.dtype in (torch.float16, torch.bfloat16):
+            if any(k in name for k in getattr(self, "keep_fp32", ())):
+                return torch.float32
+            if t.dtype == torch.float32 and name.rsplit(".", 1)[-1] in self._KEEP_FP32_LEAVES:
+                return torch.float32
+        return self.dtype
+
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         with torch.device("meta"):
@@ -443,7 +462,7 @@ class Qwen35Arch:
             p = params[name]
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
-            dst_dt = self.dtype if p.is_floating_point() else p.dtype
+            dst_dt = self._param_dtype(name, p, t)
             set_module_tensor(layer, name, t.to(self.dev, dst_dt))
             filled.add(name)
         missing = [n for n, _ in layer.named_parameters() if n not in filled]
@@ -614,7 +633,8 @@ class Qwen35Arch:
                 raise KeyError(f"MTP: checkpoint tensor {k} is not a parameter of the MTP block")
             if tuple(params[rel].shape) != tuple(t.shape):
                 raise ValueError(f"MTP: {k} shape {tuple(t.shape)} != {tuple(params[rel].shape)}")
-            params[rel].data = t.to(self.dev, params[rel].dtype)
+            dst_dt = self._param_dtype(rel, params[rel], t)
+            params[rel].data = t.to(self.dev, dst_dt)
             filled.add(rel)
         missing = [n_ for n_ in params if n_ not in filled]
         if missing:

@@ -229,32 +229,46 @@ def _spawn_stage_subprocess(modname: str, argv: list[str], *, extra_env: dict[st
     return subprocess.Popen(cmd, env=_subprocess_env(extra_env), **kw)
 
 
+_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup"})
+
+
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip disk-ephemeral hout execution knobs (--row-chunk, --mem-divisor, wave layout) from plan_signature (A1-P0-1)."""
-    if stage.get("name") != "hout":
-        out = {
-            "name": stage.get("name"),
+    """Strip disk/cleanup-ephemeral execution knobs from plan_signature for safe resume (A1-P0-1)."""
+    name = stage.get("name")
+    if name == "hout":
+        argv = list(stage.get("argv") or [])
+        norm_argv: list[str] = []
+        i = 0
+        while i < len(argv):
+            tok = str(argv[i])
+            if tok in ("--row-chunk", "--mem-divisor"):
+                i += 2
+                continue
+            norm_argv.append(tok)
+            i += 1
+        return {
+            "name": "hout",
             "module": stage.get("module"),
-            "argv": list(stage.get("argv") or ()),
+            "argv": norm_argv,
+        }
+    if name == "convert":
+        norm_argv = [str(tok) for tok in (stage.get("argv") or ()) if str(tok) not in _CONVERT_SIGNATURE_STRIP_FLAGS]
+        out = {
+            "name": "convert",
+            "module": stage.get("module"),
+            "argv": norm_argv,
         }
         if "multi_gpu" in stage:
             out["multi_gpu"] = stage["multi_gpu"]
         return out
-    argv = list(stage.get("argv") or [])
-    norm_argv: list[str] = []
-    i = 0
-    while i < len(argv):
-        tok = str(argv[i])
-        if tok in ("--row-chunk", "--mem-divisor"):
-            i += 2
-            continue
-        norm_argv.append(tok)
-        i += 1
-    return {
-        "name": "hout",
+    out = {
+        "name": name,
         "module": stage.get("module"),
-        "argv": norm_argv,
+        "argv": list(stage.get("argv") or ()),
     }
+    if "multi_gpu" in stage:
+        out["multi_gpu"] = stage["multi_gpu"]
+    return out
 
 
 def plan_signature(plan: dict) -> str:
@@ -778,12 +792,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "(use 'fitq plan --target-gb ... --context ...' to preview VRAM usage without changing model size)"
         )
 
-    # P1-10 + A-P1-2: refuse --quality max or --sensitivity DIR with fixed --bits or --width-map
-    if opts["quality"] == "max" and (opts["bits"] is not None or a.width_map is not None):
-        raise QuantizeError(
-            "--quality max runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
-            "--bits or --width-map (use --quality standard for fixed widths, or target --vram / --target-gb / --bpw with --quality max)"
-        )
+    # A-P1-2: refuse --sensitivity DIR with fixed --bits or --width-map (--quality max resolves cleanly to
+    # fixed-width two-sided + 2x effort without sensitivity, matching --help).
     if opts["sensitivity"] is not None and (opts["bits"] is not None or a.width_map is not None):
         raise QuantizeError(
             "--sensitivity DIR runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
@@ -954,9 +964,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=standard+sensitivity+effort 2x;
-    # omitted --quality on fixed --bits/--width-map resolves cleanly to fixed-width two-sided + effort 2x)
-    default_fixed_width_max = (not opts["quality_explicit"]) and (opts["bits"] is not None or a.width_map is not None)
+    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=twosided+effort 2x[+sensitivity unless fixed])
+    is_fixed_width = (opts["bits"] is not None or a.width_map is not None)
     rounding_mode = "onesided" if quality == "fast" else "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
@@ -964,7 +973,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if not eff_effort:
             raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
         effort_auto = False
-    elif quality == "max" or default_fixed_width_max:
+    elif quality == "max":
         eff_effort = "2x"
         effort_auto = True
     else:
@@ -1449,9 +1458,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     if not opts["quality_explicit"]:
         eff_str = f"{applied_effort} effort" if applied_effort else "1x effort"
-        if default_fixed_width_max:
+        if is_fixed_width:
             print(
-                f"[fitq quantize] quality=standard + {eff_str} (default for fixed --bits/--width-map: "
+                f"[fitq quantize] quality=max + {eff_str} (default for fixed --bits/--width-map: "
                 f"two-sided Hessians + {eff_str}, no sensitivity scan; "
                 f"pass --quality standard or --quality fast for quicker runs)",
                 file=sys.stderr,
