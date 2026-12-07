@@ -48,8 +48,8 @@ def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     dead diagonals set to 1.0, plus damp_out * I (fp64)."""
     if not bool(torch.isfinite(Ho).all()):
         raise HessianError("prepare_hout: output Hessian contains NaN or Inf")
-    Ho = Ho.double().clone()
-    Ho = 0.5 * (Ho + Ho.T)
+    Ho = Ho.to(dtype=torch.float64, copy=True)
+    Ho = (Ho + Ho.T).mul_(0.5)
     dead = torch.diagonal(Ho) <= 0
     live = ~dead
     if bool(dead.any()):
@@ -127,14 +127,18 @@ class _Job:
             Ui = Ui.to(device=W.device, dtype=torch.float32)
         else:
             Hd, W = prepare_hessian(H, W, damp)
-            Ui = hinv_chol(Hd, f"{what}: input Hessian").float()
+            Ui64 = hinv_chol(Hd, f"{what}: input Hessian")
             del Hd
+            Ui = Ui64.float()
+            del Ui64
         self.blk_size: int | None = None
         if Hop.dim() == 3:
             nb, blk, blk2 = Hop.shape
             if nb * blk != m or blk != blk2:
                 raise ValueError(f"{what}: block-diagonal output factor shape {tuple(Hop.shape)} != {m}x{m}")
-            Uo_blk = hinv_chol(Hop, f"{what}: output factor").float()
+            Uo_blk64 = hinv_chol(Hop, f"{what}: output factor")
+            Uo_blk = Uo_blk64.float()
+            del Uo_blk64
             if blk % tr == 0:
                 self.blk_size = blk
                 self.b_r = blk // tr
@@ -145,7 +149,9 @@ class _Job:
                 Uo = blockdiag(Uo_blk)
                 del Uo_blk
         else:
-            Uo = hinv_chol(Hop, f"{what}: output factor").float()
+            Uo64 = hinv_chol(Hop, f"{what}: output factor")
+            Uo = Uo64.float()
+            del Uo64
         d = q.block_cols
         if d != 16:
             raise ValueError(f"{what}: two-sided rounding needs a 16 x 16 tile code (block_cols {d})")
@@ -203,6 +209,7 @@ class _Job:
             self.UoA_blk_rev = None
             del Uo, uo_p
         self.Ui3_rev = Ui.view(self.C, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+        del Ui
         self.state = {}
         self.ar = torch.arange(tr, device=W.device)
         self.ar_R = torch.arange(self.R, device=W.device)
@@ -439,10 +446,16 @@ def ldlq2_multi(specs, damp: float, tr: int = 16):
     that many lockstep groups run concurrently (_pipelined; identical result). specs: list of (W, H_in, H_out prepared
     (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in]). Returns per matrix (Q fp32, states [R, C, nsteps]
     int64, row scales [m] fp32)."""
-    jobs = [
-        _Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=(sp[5] if len(sp) > 5 else None))
-        for sp in specs
-    ]
+    specs_list = list(specs)
+    jobs = []
+    for i in range(len(specs_list)):
+        sp = specs_list[i]
+        specs_list[i] = None
+        jobs.append(
+            _Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=(sp[5] if len(sp) > 5 else None))
+        )
+        del sp
+    del specs_list
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d

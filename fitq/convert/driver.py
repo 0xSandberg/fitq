@@ -1338,6 +1338,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 store.before()
                 got = dense_part(layer, l, hres, hl["dense"], ctx)
                 store.save("dense", got)
+        hl["dense"] = None
         records, stats, orig = got["records"], got["stats"], got["orig"]
         ctx.signs_done.update(r.key for r in records if isinstance(r, SignVector))   # loaded part: no second record
         o2 = None
@@ -2465,6 +2466,11 @@ def main(argv=None, *, hout_legacy: str | None = None):
                             qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
                     _ps = prof.start("capture.hessians")
                     hres = hooks.result() if hooks is not None else None
+                    if hooks is not None:
+                        hooks.H.clear()
+                        hooks = None
+                        if dev.startswith("cuda"):
+                            torch.cuda.empty_cache()
                     prof.stop(_ps)
                 if fuse_up and "t" in utap:
                     hres["up"] = upstream_report(l, utap.pop("t").result(), hres)
@@ -2652,6 +2658,10 @@ def main(argv=None, *, hout_legacy: str | None = None):
             if recd is not None:
                 recd.remove()
             hres_m = hooks.result()
+            hooks.H.clear()
+            hooks = None
+            if dev.startswith("cuda"):
+                torch.cuda.empty_cache()
         if a.expert_workers and exm is not None:   # the MTP block's expert calls for the card workers
             (tdir / "capture").mkdir(exist_ok=True)
             cp = tdir / "capture" / "MTP.calls.pt"

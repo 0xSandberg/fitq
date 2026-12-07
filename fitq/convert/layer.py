@@ -19,7 +19,7 @@ from fitq.format.hadamard import Rotations, hadamard_matrix, rotate_hessian, rot
 from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
 from fitq.format.records import PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
 from fitq.convert.roles import OPTIONAL_ROLES, PACKED_ROLES
-from fitq.convert.rounding import HessianError, proxy_error
+from fitq.convert.rounding import HessianError, is_oom_error, proxy_error
 from fitq.convert.runtime.streamio import calls_on
 from fitq.convert.twosided import Item, blockdiag, prepare_hout, prepare_hout_blocks, proxy2, proxy2_blocks, round_items
 
@@ -161,14 +161,95 @@ def upstream_metric(H: torch.Tensor, up: dict, lam: float, rho: float, damp: flo
         del M
         F = torch.cholesky_solve(MT, L).T.contiguous()   # M G^-1 (G symmetric)
         del MT, L
-    except RuntimeError as e:
-        raise HessianError(f"upstream_metric: Cholesky factorization failed (G not positive definite): {e}") from e
+    except BaseException as e:
+        if is_oom_error(e):
+            raise
+        if isinstance(e, (torch.linalg.LinAlgError, RuntimeError)):
+            raise HessianError(f"upstream_metric: Cholesky factorization failed (G not positive definite): {e}") from e
+        raise
     if not (bool(torch.isfinite(G0_f32).all()) and bool(torch.isfinite(F).all())):
         raise HessianError("upstream_metric: resulting G0 or F contains NaN or Inf")
     rec = dict(lam=lam, rho=rho, ridge=damp if ridge is None else ridge,
                drift=trN / max(trH, 1e-30),
                metric=trG0 / max(trH, 1e-30))
     return G0_f32, F, rec
+
+
+_LARGE_DENSE_DIM = 12288
+
+
+def _dense_vram_budget_bytes(dev) -> int | None:
+    """VRAM budget for batching independent dense linears in ``round_dense`` (None on non-CUDA)."""
+    dev_obj = torch.device(dev)
+    if dev_obj.type != "cuda":
+        return None
+    free_b, _ = torch.cuda.mem_get_info(dev_obj)
+    cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    return int(0.40 * (int(free_b) + cached_free))
+
+
+def _dense_unit_vram_bytes(entries: list[dict]) -> tuple[int, int]:
+    """Return ``(steady_bytes, peak_extra_bytes)`` estimated GPU VRAM for one atomic dense rounding unit."""
+    steady = 0
+    peak_extra = 0
+    for e in entries:
+        m, n, two = e["m"], e["n"], e["two"]
+        if two:
+            steady += m * m * 8 + (m * m + n * n + 5 * m * n) * 4
+            big = max(m, n)
+            peak_extra = max(peak_extra, 4 * big * big * 8)
+        else:
+            steady += (n * n + 5 * m * n) * 4
+            peak_extra = max(peak_extra, 4 * n * n * 8)
+    return steady, peak_extra
+
+
+def _pack_dense_batches(entries: list[dict], budget_bytes: int | None) -> list[list[dict]]:
+    """Group dense entries into bit-exact atomic units, then pack units into VRAM-bounded batches.
+
+    Two-sided and plain linears are each independent; one-sided row-separable linears sharing the same
+    ``(in_key, code_batch_key)`` stay together in one unit so ``torch.cat`` stacking stays bit-identical.
+    """
+    if not entries:
+        return []
+    units: list[list[dict]] = []
+    one_groups: dict = {}
+    for e in entries:
+        if e["two"] or e["plain"] is not None:
+            units.append([e])
+        else:
+            c = e["c"]
+            bk = c.batch_key() if hasattr(c, "batch_key") else (
+                c.describe().get("code"), c.describe().get("effort"), c.describe().get("end"), c.describe().get("kernel")
+            )
+            gkey = (e["key"], bk)
+            grp = one_groups.get(gkey)
+            if grp is None:
+                grp = [e]
+                one_groups[gkey] = grp
+                units.append(grp)
+            else:
+                grp.append(e)
+    if budget_bytes is None:
+        return [[e for u in units for e in u]]
+    batches: list[list[dict]] = []
+    cur_batch: list[dict] = []
+    cur_steady = 0
+    cur_peak = 0
+    for u in units:
+        u_steady, u_peak = _dense_unit_vram_bytes(u)
+        if cur_batch and (cur_steady + u_steady + max(cur_peak, u_peak) > budget_bytes):
+            batches.append(cur_batch)
+            cur_batch = list(u)
+            cur_steady = u_steady
+            cur_peak = u_peak
+        else:
+            cur_batch.extend(u)
+            cur_steady += u_steady
+            cur_peak = max(cur_peak, u_peak)
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
 
 
 @torch.no_grad()
@@ -179,8 +260,6 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     (needed for every two-sided linear); only: these linears only (--upstream-stages input: one input group per call),
     None = all. Returns (records, stats, orig)."""
     dev = ctx.device
-    items, meta = [], {}
-    hq_cache, up_cache = {}, {}
     names = list(hres["leader"])
     lin_names = [n for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)]
     never = [n for n in lin_names if n not in hres["leader"]]
@@ -188,8 +267,8 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
         raise StatsError(f"{pfx}: linear(s) {never} never ran during calibration (no input statistics)")
     pstats = {}
     n_tok = int(hres.get("n_tok") or max(hres.get("n", {}).values(), default=0))   # actual layer token count
-    _ps = prof.start("dense.prep")   # FITQ_CONV_PROF: Hessian rotation, correction metric, output statistics
     ck = ctx.settings.checkpoint_local if ctx.settings is not None else (lambda n: n)
+    order_entries: list[dict] = []
     for name in names:
         if only is not None and name not in only:
             continue
@@ -219,24 +298,12 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
         if c == "exact":
             continue   # --role-code ROLE=exact or protected: written from the checkpoint (convert.py records_out), no
             #            sign vector is stored for it
-        leader = hres["leader"][name]
-        H = hres["H"][leader].to(dev)
-        n_in = H.shape[0]
-        key = in_key(ctx, rk, name, leader)
-        U = ctx.rots.get(key, n_in)
-        up = ctx.up_on and leader in hres.get("up", {})
-        if up and leader not in up_cache:
-            up_cache[leader] = upstream_metric(H, hres["up"][leader], ctx.up_lambda, ctx.up_rho, ctx.damp,
-                                               ctx.up_ridge)
-        if (leader, key) not in hq_cache:
-            hq_cache[(leader, key)] = rotate_hessian(up_cache[leader][0] if up else H, U)
-        Hq = hq_cache[(leader, key)]
-        W = layer.get_submodule(name).weight.data.to(dev, torch.float32)
-        if float(W.abs().max()) == 0.0:
+        w_param = layer.get_submodule(name).weight.data
+        if float(w_param.abs().max()) == 0.0:
             from fitq.convert.protect import label as protect_label
             pstats[unit] = dict(
                 role=role,
-                shape=list(W.shape),
+                shape=list(w_param.shape),
                 protected="exact",
                 protect_from=protect_label(c),
                 protect_why="all_zero",
@@ -244,77 +311,168 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
             )
             log(f"  {unit}: all-zero weight matrix -> storing exact")
             continue
-        V = ctx.rots.get(f"{rk}.out.{name}", W.shape[0])
-        if up:   # the rounding target W F (original basis), rounded in the metric G
-            Wt = (W.double() @ up_cache[leader][1]).float()
-            pstats.setdefault(unit, {})["upstream"] = dict(
-                up_cache[leader][2], corr=float((Wt - W).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)))
-            Wq = rotate_weight(Wt, U, V)
-            del Wt
-        else:
-            Wq = rotate_weight(W, U, V)
+        leader = hres["leader"][name]
+        n_in = int(hres["H"][leader].shape[0])
+        m_out = int(w_param.shape[0])
+        key = in_key(ctx, rk, name, leader)
         plain = c if c in ("plain8", "plain6") else None
         two = not plain and ctx.twosided and ctx.dense_twosided and local_name(name) not in ctx.onesided
-        Hop = None
-        if two:
-            if hout is None or name not in hout:
-                raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
-                                 f"one-sided fallback)")
-            Ho = hout[name].to(dev)
-            Hoq = rotate_hessian(Ho, V)
-            Hop = prepare_hout(Hoq, ctx.damp_out)
-            meta[name] = Hoq
-        full = f"{unit}.weight"
-        q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain else c.quantizer(full))
-        items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None))
-        meta.setdefault("_", {})[name] = (role, leader, key, W, H, U, V, plain, c)
-    up_cache.clear()
-    hq_cache.clear()
-    prof.stop(_ps)
-    t0 = time.time()
-    _ps = prof.start("dense.round_items")
-    res = round_items(items, damp=ctx.damp, lazy=ctx.lazy)
-    prof.stop(_ps)
-    log(f"  {pfx}: {len(items)} linears rounded ({sum(r.twosided for r in res.values())} two-sided) "
-        f"{time.time() - t0:.1f}s")
-    records, stats, orig = [], {}, {}
-    for it in items:
-        r = res[it.name]
-        role, leader, key, W, H, U, V, plain, c = meta["_"][it.name]
-        Q = unrotate_weight(r.Q, U, V)
-        st = dict(role=role, shape=list(W.shape), proxy=proxy_error(W, Q, H),
-                  wmse=float((W - Q).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)), sec=r.sec,
-                  twosided=r.twosided, dead_in=int((torch.diagonal(H) <= 0).sum()))
-        if (not (math.isfinite(st["proxy"]) and math.isfinite(st["wmse"]))
-                or (st["wmse"] > 1.0 and st["proxy"] > 1.0)):
-            raise ValueError(
-                f"{pfx}{ck(it.name)}: runaway quantization error "
-                f"(wmse={st['wmse']:.4g}, proxy={st['proxy']:.4g}); refusing to write damaged tensor"
+        if two and (hout is None or name not in hout):
+            raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
+                             f"one-sided fallback)")
+        order_entries.append({
+            "name": name,
+            "role": role,
+            "unit": unit,
+            "leader": leader,
+            "key": key,
+            "plain": plain,
+            "two": two,
+            "c": c,
+            "m": m_out,
+            "n": n_in,
+        })
+
+    batches = _pack_dense_batches(order_entries, _dense_vram_budget_bytes(dev))
+    built_by_name: dict[str, tuple[str, object, object]] = {}
+    stats_by_name: dict[str, tuple[str, dict]] = {}
+    orig: dict = {}
+    n_rounded = 0
+    n_twosided = 0
+    t_round_tot = 0.0
+    is_cuda = torch.device(dev).type == "cuda"
+
+    for batch in batches:
+        items: list[Item] = []
+        meta_b: dict = {}
+        hoq_b: dict = {}
+        h_gpu: dict[str, torch.Tensor] = {}
+        hq_cache, up_cache = {}, {}
+        slim_vram = is_cuda and any(max(e["m"], e["n"]) >= _LARGE_DENSE_DIM for e in batch)
+
+        _ps = prof.start("dense.prep")   # FITQ_CONV_PROF: Hessian rotation, correction metric, output statistics
+        for e in batch:
+            name = e["name"]
+            role, unit, leader, key, plain, two, c = (
+                e["role"], e["unit"], e["leader"], e["key"], e["plain"], e["two"], e["c"]
             )
-        if r.twosided:
-            Hoq = meta[it.name]
-            st["proxy2"] = proxy2(it.W, r.Q, it.H, Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30))
-        unit = f"{pfx}{ck(it.name)}"
-        st.update(pstats.pop(unit, {}))   # a floored tensor: its protection record
+            if leader not in h_gpu:
+                h_gpu[leader] = hres["H"][leader].to(dev)
+            H = h_gpu[leader]
+            n_in = H.shape[0]
+            U = ctx.rots.get(key, n_in)
+            up = ctx.up_on and leader in hres.get("up", {})
+            if up and leader not in up_cache:
+                up_cache[leader] = upstream_metric(H, hres["up"][leader], ctx.up_lambda, ctx.up_rho, ctx.damp,
+                                                   ctx.up_ridge)
+            if (leader, key) not in hq_cache:
+                hq_cache[(leader, key)] = rotate_hessian(up_cache[leader][0] if up else H, U)
+            Hq = hq_cache[(leader, key)]
+            W = layer.get_submodule(name).weight.data.to(dev, torch.float32)
+            V = ctx.rots.get(f"{rk}.out.{name}", W.shape[0])
+            if up:   # the rounding target W F (original basis), rounded in the metric G
+                Wt = (W.double() @ up_cache[leader][1]).float()
+                pstats.setdefault(unit, {})["upstream"] = dict(
+                    up_cache[leader][2], corr=float((Wt - W).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)))
+                Wq = rotate_weight(Wt, U, V)
+                del Wt
+            else:
+                Wq = rotate_weight(W, U, V)
+            Hop = None
+            if two:
+                Ho = hout[name].to(dev)
+                Hoq = rotate_hessian(Ho, V)
+                del Ho
+                Hop = prepare_hout(Hoq, ctx.damp_out)
+                if not slim_vram:
+                    hoq_b[name] = Hoq
+                else:
+                    del Hoq
+            full = f"{unit}.weight"
+            q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain else c.quantizer(full))
+            items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None))
+            meta_b[name] = (role, leader, key, None if slim_vram else W, U, V, plain, c, tuple(W.shape))
+            if slim_vram:
+                del W
+        up_cache.clear()
+        hq_cache.clear()
+        if slim_vram:
+            h_gpu.clear()
+            torch.cuda.empty_cache()
+        prof.stop(_ps)
+
+        t0 = time.time()
+        _ps = prof.start("dense.round_items")
+        res = round_items(items, damp=ctx.damp, lazy=ctx.lazy)
+        prof.stop(_ps)
+        t_round_tot += time.time() - t0
+        n_rounded += len(items)
+        n_twosided += sum(r.twosided for r in res.values())
+
+        for it in items:
+            it.Hop = None
+            r = res[it.name]
+            role, leader, key, W_saved, U, V, plain, c, w_shape = meta_b[it.name]
+            W = layer.get_submodule(it.name).weight.data.to(dev, torch.float32) if W_saved is None else W_saved
+            H = hres["H"][leader].to(dev) if leader not in h_gpu else h_gpu[leader]
+            Q = unrotate_weight(r.Q, U, V)
+            st = dict(role=role, shape=list(w_shape), proxy=proxy_error(W, Q, H),
+                      wmse=float((W - Q).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)), sec=r.sec,
+                      twosided=r.twosided, dead_in=int((torch.diagonal(H) <= 0).sum()))
+            if slim_vram:
+                del W, H
+            if (not (math.isfinite(st["proxy"]) and math.isfinite(st["wmse"]))
+                    or (st["wmse"] > 1.0 and st["proxy"] > 1.0)):
+                raise ValueError(
+                    f"{pfx}{ck(it.name)}: runaway quantization error "
+                    f"(wmse={st['wmse']:.4g}, proxy={st['proxy']:.4g}); refusing to write damaged tensor"
+                )
+            if r.twosided:
+                if it.name in hoq_b:
+                    Hoq = hoq_b.pop(it.name)
+                else:
+                    Ho = hout[it.name].to(dev)
+                    Hoq = rotate_hessian(Ho, V)
+                    del Ho
+                st["proxy2"] = proxy2(it.W, r.Q, it.H, Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30))
+                del Hoq
+            unit = f"{pfx}{ck(it.name)}"
+            st.update(pstats.pop(unit, {}))   # a floored tensor: its protection record
+            stats_by_name[it.name] = (unit, st)
+            if ctx.keep_orig:
+                orig[it.name] = Q.cpu()
+            del Q
+            full = f"{unit}.weight"
+            s16 = r.s.to(torch.float16).cpu()
+            si_key = key if U.b > 1 else None
+            o_neg = _neg(V) if V.b > 1 else None
+            if plain == "plain8":
+                rec = Plain8Tensor(name=full, layer=l, shape=w_shape, u8=r.u8.cpu(), s_row=s16,
+                                   sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
+            elif plain:
+                rec = Plain6Tensor(name=full, layer=l, shape=w_shape, u6=r.u8.cpu(), s_row=s16,
+                                   sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
+            else:
+                st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
+                rec = PackedTensor(name=full, layer=l, shape=w_shape, code=c.describe(),
+                                   states=r.states.to(st_dtype).cpu(), s_row=s16, sign_in=si_key, rot_in=U.b,
+                                   out_neg=o_neg, rot_out=V.b, role=role, stats=st)
+            built_by_name[it.name] = (key, U, rec)
+            it.W = None
+            it.H = None
+        del items, res, meta_b, hoq_b, h_gpu
+        if slim_vram:
+            torch.cuda.empty_cache()
+
+    log(f"  {pfx}: {n_rounded} linears rounded ({n_twosided} two-sided) {t_round_tot:.1f}s")
+    records, stats = [], {}
+    for e in order_entries:
+        name = e["name"]
+        key, U, rec = built_by_name[name]
+        unit, st = stats_by_name[name]
         stats[unit] = st
-        if ctx.keep_orig:
-            orig[it.name] = Q.cpu()
         _sign_record(ctx, key, U, records)
-        full = f"{unit}.weight"
-        s16 = r.s.to(torch.float16).cpu()
-        si_key = key if U.b > 1 else None
-        o_neg = _neg(V) if V.b > 1 else None
-        if plain == "plain8":
-            records.append(Plain8Tensor(name=full, layer=l, shape=tuple(W.shape), u8=r.u8.cpu(), s_row=s16,
-                                        sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st))
-        elif plain:
-            records.append(Plain6Tensor(name=full, layer=l, shape=tuple(W.shape), u6=r.u8.cpu(), s_row=s16,
-                                        sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st))
-        else:
-            st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
-            records.append(PackedTensor(name=full, layer=l, shape=tuple(W.shape), code=c.describe(),
-                                        states=r.states.to(st_dtype).cpu(), s_row=s16, sign_in=si_key, rot_in=U.b,
-                                        out_neg=o_neg, rot_out=V.b, role=role, stats=st))
+        records.append(rec)
     stats.update(pstats)   # protected exact tensors: their decision (convert.py writes them exact)
     return records, stats, orig
 

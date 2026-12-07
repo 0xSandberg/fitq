@@ -21,6 +21,25 @@ class HessianError(RuntimeError):
     pass
 
 
+def _oom_error_types() -> tuple[type[BaseException], ...]:
+    seen: list[type[BaseException]] = []
+    for cls in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)):
+        if isinstance(cls, type) and cls not in seen:
+            seen.append(cls)
+    return tuple(seen)
+
+
+_OOM_ERRORS = _oom_error_types()
+_CPU_FALLBACK_MIN_BYTES = 256 << 20   # only check GPU headroom for >= 256 MiB FP64 Hessians
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """True if ``exc`` is a PyTorch/CUDA out-of-memory error (never a Cholesky non-PD failure)."""
+    if _OOM_ERRORS and isinstance(exc, _OOM_ERRORS):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
 HINV_MODES = ("auto", "fp64", "stock")
 
 
@@ -36,13 +55,44 @@ def _hinv_onepass_fp64(H: torch.Tensor) -> torch.Tensor:
 
     Mathematically identical to upper-Cholesky of H^-1 (2.0x-2.2x faster than 3-pass
     chol -> cholesky_inverse -> chol(upper=True) with ~1e-13 relative error in FP64).
+    Frees each FP64 intermediate immediately to keep peak memory bounded.
     """
     Hd = H.double()
+    n = Hd.shape[-1]
+    dev = Hd.device
     Hrev = Hd.flip(-2, -1)
+    if Hd is not H:
+        del Hd
     Lrev = torch.linalg.cholesky(Hrev)
-    eye = torch.eye(Hd.shape[-1], dtype=torch.float64, device=Hd.device).expand_as(Lrev)
+    del Hrev
+    eye = torch.eye(n, dtype=torch.float64, device=dev).expand_as(Lrev)
     Urev = torch.linalg.solve_triangular(Lrev, eye, upper=False)
-    return Urev.flip(-2, -1)
+    del Lrev, eye
+    U = Urev.flip(-2, -1)
+    del Urev
+    return U
+
+
+def _hinv_chol_impl(H: torch.Tensor, m: str) -> torch.Tensor:
+    if m == "stock":
+        Hd = H.double()
+        L = torch.linalg.cholesky(Hd)
+        if Hd is not H:
+            del Hd
+        Hinv = torch.cholesky_inverse(L)
+        del L
+        U = torch.linalg.cholesky(Hinv, upper=True)
+        del Hinv
+        return U
+    if m in ("auto", "fp64"):
+        return _hinv_onepass_fp64(H)
+    raise ValueError(f"Unhandled mode {m!r}")
+
+
+def _cuda_avail_bytes(dev: torch.device) -> int:
+    free_b, _ = torch.cuda.mem_get_info(dev)
+    cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+    return int(free_b) + cached_free
 
 
 def _lazy_size(n_in: int, d: int, G: int, lazy: int) -> int:
@@ -65,8 +115,8 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float):
         raise HessianError("prepare_hessian: input Hessian contains NaN or Inf")
     if not bool(torch.isfinite(W).all()):
         raise HessianError("prepare_hessian: weight matrix contains NaN or Inf")
-    H = H.clone().double()
-    H = 0.5 * (H + H.T)
+    H = H.to(dtype=torch.float64, copy=True)
+    H = (H + H.T).mul_(0.5)
     dead = torch.diagonal(H) <= 0
     live = ~dead
     if bool(dead.any()):
@@ -101,19 +151,41 @@ def hinv_chol(
     m = hinv_mode() if mode is None else mode
     if m not in HINV_MODES:
         raise ValueError(f"{what}: invalid hinv_chol mode {m!r} (expected one of {HINV_MODES})")
+    orig_dev = H.device
+    use_cpu_fallback = False
+    if orig_dev.type == "cuda":
+        mat_bytes = int(H.numel()) * 8
+        if mat_bytes >= _CPU_FALLBACK_MIN_BYTES:
+            # Working overhead beyond H: 3x FP64 matrices (+1x if H needs cast to FP64) + cuSOLVER workspace
+            extra_mult = 3.5 if H.dtype == torch.float64 else 4.5
+            need_bytes = int(extra_mult * mat_bytes)
+            avail_b = _cuda_avail_bytes(orig_dev)
+            if need_bytes > int(0.85 * avail_b):
+                torch.cuda.empty_cache()
+                avail_b = _cuda_avail_bytes(orig_dev)
+            if need_bytes > int(0.85 * avail_b):
+                use_cpu_fallback = True
+                print(
+                    f"  [hinv_chol] {what}: FP64 Cholesky {tuple(H.shape)} (need ~{need_bytes / (1 << 30):.2f} GiB) "
+                    f"exceeds free GPU VRAM ({avail_b / (1 << 30):.2f} GiB); running exact FP64 CPU Cholesky",
+                    flush=True,
+                )
     try:
-        if m == "stock":
-            Hd = H.double()
-            L = torch.linalg.cholesky(Hd)
-            Hinv = torch.cholesky_inverse(L)
-            U = torch.linalg.cholesky(Hinv, upper=True)
-        elif m in ("auto", "fp64"):
-            U = _hinv_onepass_fp64(H)
+        if use_cpu_fallback:
+            U_cpu = _hinv_chol_impl(H.detach().cpu(), m)
+            U = U_cpu.to(orig_dev)
+            del U_cpu
         else:
-            raise ValueError(f"Unhandled mode {m!r}")
-    except RuntimeError as e:   # torch.linalg.LinAlgError subclasses RuntimeError
-        raise HessianError(f"{what} is not positive definite after the stated damping (no silent retry; raise the "
-                           f"damping explicitly or check the statistics): {e}") from e
+            U = _hinv_chol_impl(H, m)
+    except BaseException as e:
+        if is_oom_error(e):
+            raise
+        if isinstance(e, (torch.linalg.LinAlgError, RuntimeError)):
+            raise HessianError(
+                f"{what} is not positive definite after the stated damping (no silent retry; raise the "
+                f"damping explicitly or check the statistics): {e}"
+            ) from e
+        raise
     if not bool(torch.isfinite(U).all()):
         raise HessianError(f"{what}: Cholesky inverse factor U contains NaN or Inf")
     return U
@@ -126,8 +198,8 @@ def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian")
     """
     if not bool(torch.isfinite(H).all()):
         raise HessianError(f"{what}: input Hessian contains NaN or Inf")
-    Hc = H.clone().double()
-    Hc = 0.5 * (Hc + Hc.T)
+    Hc = H.to(dtype=torch.float64, copy=True)
+    Hc = (Hc + Hc.T).mul_(0.5)
     dead = torch.diagonal(Hc) <= 0
     live = ~dead
     if bool(dead.any()):
@@ -137,8 +209,10 @@ def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian")
     Hc.diagonal().add_(damp * mean_live)
     if bool(dead.any()):
         Hc[dead, dead] = 1.0
-    U = hinv_chol(Hc, f"{what}: input Hessian").float()
+    U64 = hinv_chol(Hc, f"{what}: input Hessian")
     del Hc
+    U = U64.float()
+    del U64
     if not bool(torch.isfinite(U).all()):
         raise HessianError(f"{what}: fp32 Cholesky factor U contains NaN or Inf")
     n_in = int(U.shape[0])
@@ -229,8 +303,10 @@ def _ldlq_steps(
         Hd, W = prepare_hessian(H, W, damp)
         refit_fn = getattr(q, "refit_row_scales", None)
         W_ref = W.clone() if callable(refit_fn) else None
-        U = hinv_chol(Hd, f"{what}: input Hessian").float()
+        U64 = hinv_chol(Hd, f"{what}: input Hessian")
         del Hd
+        U = U64.float()
+        del U64
         Ubinv = None
         if d > 1:
             nb = n_in // d
