@@ -797,6 +797,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--seq-len must be >= 16, got {a.seq_len}")
     if int(a.threads) < 1:
         raise QuantizeError(f"--threads must be >= 1, got {a.threads}")
+    if getattr(a, "low_disk", False) and a.keep_work:
+        raise QuantizeError(
+            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+        )
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
     if used_default_text:
@@ -1263,6 +1267,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--quality-rows", "0",
         "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
+    if getattr(a, "low_disk", False):
+        conv_argv.append("--low-disk")
     if is_moe and not is_looped:
         conv_argv.append("--capture-spill")
     if info.get("has_table"):
@@ -1433,6 +1439,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "out": str(out_dir),
         "work": str(work_dir),
         "keep_work": bool(a.keep_work),
+        "low_disk": bool(getattr(a, "low_disk", False)),
         "stages": stages,
     }
     if auto_map_summary is not None:
@@ -1492,6 +1499,9 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--coverage", default=None, help="MoE coverage override: DIR | auto (default on MoE) | none")
     g_adv.add_argument("--work", default=None, help="Work directory (default: <out>.work)")
     g_adv.add_argument("--keep-work", action="store_true", help="Keep work directory after verified completion")
+    g_adv.add_argument("--low-disk", action="store_true",
+                       help="Delete each work/layers/*.pt checkpoint immediately after copying it into model.fitq "
+                            "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")

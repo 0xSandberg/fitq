@@ -34,6 +34,84 @@ from fitq.format.records import ExactTensor
 DELETE_AS_WRITTEN_FREE_RATIO = 1.25
 
 
+class InsufficientDiskError(RuntimeError):
+    """Raised before writing model.fitq when free disk space is below the safety threshold without --low-disk."""
+
+
+def prune_internal_hout_file(
+    *,
+    filename: str,
+    layer_key: str,
+    layer_file: Path,
+    state: dict,
+    work: Path,
+    folder: Path,
+    model_dir: Path,
+    hout_dir: Path | None,
+    hout_internal: bool,
+    hout_legacy: bool = False,
+    keep_work: bool = False,
+    partial: bool = False,
+    record_to: str | None = None,
+    is_worker: bool = False,
+    last_of_layer: bool = True,
+) -> int:
+    """Safely delete a single internal ``work/hout/<filename>`` file after its layer is atomically committed and saved.
+
+    Deletes ONLY when EVERY guard holds:
+      - ``hout_internal`` is True, not legacy, and ``hout_dir`` resolves strictly inside ``work`` (never overlapping
+        ``folder`` or ``model_dir``),
+      - ``not keep_work``, ``not partial``, ``not record_to``, ``not is_worker``, and ``last_of_layer`` is True,
+      - ``layer_file`` exists on disk, ``state['layers'][layer_key] == 'assembled'``, and ``filename`` is already
+        recorded in ``state['hout']['files_read']`` (caller MUST call ``save_state()`` BEFORE invoking this).
+
+    Returns reclaimed bytes (0 if skipped or already deleted). Never deletes anything from an external ``--hout`` dir.
+    """
+    from fitq.convert.runtime.workers import LayerStatus
+
+    if (not hout_internal or hout_legacy or hout_dir is None
+            or keep_work or partial or record_to or is_worker or not last_of_layer):
+        return 0
+    if not layer_file.is_file():
+        return 0
+    if (state.get("layers") or {}).get(layer_key) != LayerStatus.ASSEMBLED.value:
+        return 0
+    hout_st = state.get("hout")
+    if not isinstance(hout_st, dict) or filename not in (hout_st.get("files_read") or {}):
+        return 0
+
+    protected = [folder, model_dir]
+    hpath = Path(hout_dir)
+    try:
+        wres = work.resolve()
+        hres = hpath.resolve()
+        if hres == wres or not hres.is_relative_to(wres):
+            return 0
+    except OSError:
+        return 0
+    if _path_overlaps(hpath, protected):
+        return 0
+
+    target = hpath / filename
+    if not target.is_file():
+        return 0
+    try:
+        tres = target.resolve()
+        if tres == hres or not tres.is_relative_to(hres):
+            return 0
+    except OSError:
+        return 0
+    if _path_overlaps(target, protected):
+        return 0
+
+    try:
+        nbytes = int(target.stat().st_size)
+        target.unlink(missing_ok=True)
+        return nbytes
+    except OSError:
+        return 0
+
+
 def _dir_bytes(path: Path) -> int:
     """Return total logical byte size of a file or directory tree (0 if missing)."""
     if not path.exists():
@@ -176,25 +254,31 @@ def _reclaim_pre_assembly_scratch(
     return reclaimed
 
 
-def _should_delete_layers_as_written(
+def _resolve_assembly_disk_policy(
     *,
     layers_dir: Path,
     out_dir: Path,
     planned_bytes: int,
+    low_disk: bool,
     keep_work: bool,
     partial: bool,
     save_orig: bool,
     fingerprint: bool,
     free_bytes_override: int | None = None,
     same_fs_override: bool | None = None,
-) -> tuple[bool, int | None, bool]:
-    """Return ``(enabled, free_bytes, same_fs)`` for tight-disk delete-as-written mode.
+) -> tuple[str, int | None, bool]:
+    """Decide final-assembly disk policy: ``('delete' | 'fail' | 'keep', free_bytes, same_fs)``.
 
-    Enabled ONLY when all safety guards pass, ``layers_dir`` and ``out_dir`` reside on the same filesystem,
-    and ``free_bytes < int(1.25 * planned_bytes)``.
+    - ``low_disk`` + ``keep_work`` raises ``ValueError`` (mutually exclusive).
+    - ``low_disk=True`` enables delete-as-written (``'delete'``) on full runs (not ``partial``/``save_orig``/``fingerprint``).
+    - ``low_disk=False`` NEVER silently deletes layer checkpoints; if ``same_fs`` and
+      ``free_bytes < int(1.25 * planned_bytes)``, returns ``'fail'`` so assembly refuses loudly before writing while
+      leaving every ``work/layers/*.pt`` checkpoint intact for instant resume.
     """
-    if keep_work or partial or save_orig or fingerprint or int(planned_bytes) <= 0:
-        return False, free_bytes_override, False
+    if low_disk and keep_work:
+        raise ValueError(
+            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+        )
     if same_fs_override is not None:
         same_fs = bool(same_fs_override)
     else:
@@ -206,29 +290,56 @@ def _should_delete_layers_as_written(
             )
         except OSError:
             same_fs = False
-    if not same_fs:
-        return False, free_bytes_override, False
     if free_bytes_override is not None:
-        free_bytes = int(free_bytes_override)
+        free_bytes: int | None = int(free_bytes_override)
     else:
         try:
             free_bytes = int(shutil.disk_usage(out_dir).free)
         except OSError:
-            return False, None, same_fs
+            free_bytes = None
+
+    if int(planned_bytes) <= 0:
+        return "keep", free_bytes, same_fs
+    if low_disk:
+        if partial or save_orig or fingerprint:
+            return "keep", free_bytes, same_fs
+        return "delete", free_bytes, same_fs
     threshold = int(DELETE_AS_WRITTEN_FREE_RATIO * int(planned_bytes))
-    return (free_bytes < threshold), free_bytes, same_fs
+    if same_fs and free_bytes is not None and free_bytes < threshold:
+        return "fail", free_bytes, same_fs
+    return "keep", free_bytes, same_fs
 
 
-def _format_low_disk_warning(free_bytes: int, planned_bytes: int) -> str:
+def _format_low_disk_error(free_bytes: int, planned_bytes: int, layers_dir: Path) -> str:
     free_gb = free_bytes / 1e9
     plan_gb = planned_bytes / 1e9
-    thresh_gb = (DELETE_AS_WRITTEN_FREE_RATIO * planned_bytes) / 1e9
+    need_gb = (DELETE_AS_WRITTEN_FREE_RATIO * planned_bytes) / 1e9
     return (
-        f"WARNING: LOW FREE DISK DETECTED ({free_gb:.2f} GB free vs {plan_gb:.2f} GB planned {WEIGHTS_NAME}, "
-        f"< {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x threshold of {thresh_gb:.2f} GB).\n"
+        f"INSUFFICIENT FREE DISK SPACE before final assembly: {free_gb:.2f} GB free vs "
+        f"{plan_gb:.2f} GB planned {WEIGHTS_NAME} ({need_gb:.2f} GB needed with "
+        f"{DELETE_AS_WRITTEN_FREE_RATIO:.2f}x safety margin).\n"
+        f"All quantized layer checkpoints in {layers_dir} were kept intact for instant resume.\n"
+        f"To finish writing {WEIGHTS_NAME}, choose one of:\n"
+        f"  1. Free disk space on the target filesystem and re-run the same command;\n"
+        f"  2. Move --work to another drive and re-run; or\n"
+        f"  3. Re-run the same command with --low-disk, which deletes each work/layers/*.pt "
+        f"checkpoint immediately after copying it into {WEIGHTS_NAME} "
+        f"(WARNING: resuming from a crash will not be possible if interrupted during final assembly)."
+    )
+
+
+def _format_low_disk_warning(free_bytes: int | None, planned_bytes: int) -> str:
+    plan_gb = planned_bytes / 1e9
+    space_info = (
+        f" ({free_bytes / 1e9:.2f} GB free vs {plan_gb:.2f} GB planned {WEIGHTS_NAME})"
+        if free_bytes is not None
+        else f" ({plan_gb:.2f} GB planned {WEIGHTS_NAME})"
+    )
+    return (
+        f"WARNING: --low-disk mode active{space_info}.\n"
         f"WARNING: Each work/layers/*.pt file will be deleted immediately after its bytes are written into "
-        f"{WEIGHTS_NAME} to prevent running out of space.\n"
-        f"WARNING: Resuming from layer checkpoints will NOT be possible if interrupted during final assembly."
+        f"{WEIGHTS_NAME} to minimize peak disk usage.\n"
+        f"WARNING: Resuming from a crash will NOT be possible if interrupted during final assembly."
     )
 
 
@@ -334,27 +445,29 @@ def assemble_and_write(
     hout_internal: bool = False,
     free_bytes_override: int | None = None,
     same_fs_override: bool | None = None,
+    ends: dict | None = None,
     on_head_done=None,
     on_done=None,
 ) -> None:
-    """Quantize ends (lm_head + embedding), assemble metadata/sidecars, write model.fitq, and verify."""
+    """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write model.fitq, and verify."""
     from fitq.convert.ends import convert_ends
     from fitq.convert.protect import table as protect_table
 
     if not (Path(a.model) / "LICENSE").is_file():
         log(f"WARNING: {a.model} has no LICENSE file: the output folder will carry none (check the model license "
             f"requirements for redistribution)")
-    with clock.phase("rounding"):
-        head_store = shared_chunk_store_cls("HEAD", lead=True) if a.expert_workers else chunk_store_cls("HEAD")
-        ends = (convert_ends(arch, streams["base"], par, ctx, a, log, head_choice=head_choice,
-                             store=head_store, emb_rec=embedding_record(),
-                             head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
-                             sig=sig) if ends_too
-                else {"records": [], "stats": {}})
-        if ends_too:
-            atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
-            if on_head_done is not None:
-                on_head_done()
+    if ends is None:
+        with clock.phase("rounding"):
+            head_store = shared_chunk_store_cls("HEAD", lead=True) if a.expert_workers else chunk_store_cls("HEAD")
+            ends = (convert_ends(arch, streams.get("base"), par, ctx, a, log, head_choice=head_choice,
+                                 store=head_store, emb_rec=embedding_record(),
+                                 head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
+                                 sig=sig) if ends_too
+                    else {"records": [], "stats": {}})
+            if ends_too:
+                atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
+                if on_head_done is not None:
+                    on_head_done()
     from fitq.convert.enc.pmvit import clear_workspaces
     clear_workspaces()
     if dev.startswith("cuda"):
@@ -419,10 +532,11 @@ def assemble_and_write(
                   if ends_too and a.table != "exact" else [])
 
         def _resolve_deletable_sources(planned_bytes: int) -> set[Path]:
-            enabled, free_b, _same_fs = _should_delete_layers_as_written(
+            policy, free_b, _same_fs = _resolve_assembly_disk_policy(
                 layers_dir=work / "layers",
                 out_dir=out.parent,
                 planned_bytes=planned_bytes,
+                low_disk=bool(getattr(a, "low_disk", False)),
                 keep_work=bool(a.keep_work),
                 partial=bool(partial),
                 save_orig=bool(a.save_orig),
@@ -430,7 +544,10 @@ def assemble_and_write(
                 free_bytes_override=free_bytes_override,
                 same_fs_override=same_fs_override,
             )
-            if not enabled or free_b is None:
+            if policy == "fail":
+                assert free_b is not None
+                raise InsufficientDiskError(_format_low_disk_error(free_b, planned_bytes, work / "layers"))
+            if policy != "delete":
                 return set()
             log(_format_low_disk_warning(free_b, planned_bytes))
             layers_root = (work / "layers").resolve()
@@ -523,10 +640,15 @@ def assemble_and_write(
             for r in records_out():
                 w.plan(r)
             log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
-            copy_source_files(a.model, folder, src_files)
             try:
                 w.begin(meta)
-                deletable = _resolve_deletable_sources(int(w.total))
+                try:
+                    deletable = _resolve_deletable_sources(int(w.total))
+                except InsufficientDiskError:
+                    w.abort()
+                    w.tmp.unlink(missing_ok=True)
+                    raise
+                copy_source_files(a.model, folder, src_files)
                 names_done = set()
                 for f in files:
                     d = torch.load(f, weights_only=False)
@@ -563,9 +685,14 @@ def assemble_and_write(
                     log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
                         f"processes x {a.write_threads} threads)")
                     log(f"write pool {pool.summary('plan')}")
-                    copy_source_files(a.model, folder, src_files)
                     w.begin(meta)
-                    deletable = _resolve_deletable_sources(int(w.total))
+                    try:
+                        deletable = _resolve_deletable_sources(int(w.total))
+                    except InsufficientDiskError:
+                        w.abort()
+                        w.tmp.unlink(missing_ok=True)
+                        raise
+                    copy_source_files(a.model, folder, src_files)
                     pool.put(main_records, delete_sources=(deletable if deletable else False))
                     log(f"write pool {pool.summary('put')}")
                     wstats = pool.stats

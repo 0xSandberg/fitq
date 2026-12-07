@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,16 +21,17 @@ from safetensors.torch import save_file
 
 from fitq import quantize as fq
 from fitq.budget import automap, memory as mem
-from fitq.convert import assembly, hout
+from fitq.convert import assembly, driver, hout
 from fitq.convert.families.inkling2 import Inkling2SmallArch
 from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.convert.runtime.workers import Stream
-from fitq.convert.sources import HoutSource, ids_sha256
+from fitq.convert.runtime.workers import LayerStatus, Stream
+from fitq.convert.sources import HoutSource, InputError, file_sha256, ids_sha256
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
     WEIGHTS_NAME,
     Names,
     plan_sidecar_path,
+    read as fitq_read,
     save_prepacked_source,
 )
 from fitq.format.records import Plain8Tensor
@@ -141,6 +143,7 @@ def _run_synthetic_assembly(
     *,
     write_procs: int,
     free_bytes_override: int | None,
+    low_disk: bool = False,
     keep_work: bool = False,
     defer_work_cleanup: bool = True,
     hout_internal: bool = True,
@@ -215,6 +218,7 @@ def _run_synthetic_assembly(
         hout_legacy=None,
         hout_internal=(hout_internal and not external_hout),
         keep_work=keep_work,
+        low_disk=low_disk,
         defer_work_cleanup=defer_work_cleanup,
         save_orig=False,
         fingerprint=False,
@@ -424,7 +428,7 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     assert "--hout-internal" not in conv_ext
     assert "--defer-work-cleanup" in conv_ext
 
-    # Explicit --keep-work: passes --keep-work (never --defer-work-cleanup)
+    # Explicit --keep-work: passes --keep-work (never --defer-work-cleanup or --low-disk)
     a_kw = fq.parser().parse_args([
         "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o3"), "--keep-work", "--device", "cpu", "--dry-run",
     ])
@@ -432,72 +436,131 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     conv_kw = next(s["argv"] for s in p_kw["stages"] if s["name"] == "convert")
     assert "--keep-work" in conv_kw
     assert "--defer-work-cleanup" not in conv_kw
+    assert "--low-disk" not in conv_kw
+
+    # Explicit --low-disk: forwarded to driver.py and recorded in plan
+    a_ld = fq.parser().parse_args([
+        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o4"), "--low-disk", "--device", "cpu", "--dry-run",
+    ])
+    p_ld = fq.build_plan(a_ld)
+    conv_ld = next(s["argv"] for s in p_ld["stages"] if s["name"] == "convert")
+    assert "--low-disk" in conv_ld
+    assert p_ld["low_disk"] is True
+
+    # --low-disk + --keep-work: refused loudly by both fitq quantize and driver.main!
+    a_bad = fq.parser().parse_args([
+        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o5"),
+        "--low-disk", "--keep-work", "--device", "cpu", "--dry-run",
+    ])
+    with pytest.raises(fq.QuantizeError, match="mutually exclusive"):
+        fq.build_plan(a_bad)
+    with pytest.raises(SystemExit, match="mutually exclusive"):
+        driver.main(["--model", str(m), "--bits", "4", "--out", str(tmp_path / "o6"), "--low-disk", "--keep-work"])
 
 
 # ----------------------------------------------------------------------------------------------------
-# Improvement #2: Tight-disk auto delete-as-written (< 1.25x planned model.fitq) + mandatory warning
+# Improvement #2: Explicit --low-disk opt-in and tight-disk refusal (< 1.25x planned model.fitq)
 # ----------------------------------------------------------------------------------------------------
-def test_should_delete_layers_as_written_decision_matrix(tmp_path: Path):
+def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     layers_d = tmp_path / "layers"
     out_d = tmp_path / "out"
     layers_d.mkdir()
     out_d.mkdir()
     planned = 10_000_000_000  # 10 GB
 
-    # Just below 1.25x -> True
-    on, fb, sfs = assembly._should_delete_layers_as_written(
+    # 1. Tight disk WITHOUT --low-disk -> 'fail' (never silent delete!)
+    pol, fb, sfs = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
-        keep_work=False, partial=False, save_orig=False, fingerprint=False,
+        low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
         free_bytes_override=int(1.25 * planned) - 1, same_fs_override=True,
     )
-    assert on is True and fb == int(1.25 * planned) - 1 and sfs is True
+    assert pol == "fail" and fb == int(1.25 * planned) - 1 and sfs is True
 
-    # At exact 1.25x boundary -> False
-    on, _, _ = assembly._should_delete_layers_as_written(
+    # 2. At exact 1.25x boundary WITHOUT --low-disk -> 'keep'
+    pol, _, _ = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
-        keep_work=False, partial=False, save_orig=False, fingerprint=False,
+        low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
         free_bytes_override=int(1.25 * planned), same_fs_override=True,
     )
-    assert on is False
+    assert pol == "keep"
 
-    # Different filesystem -> False even at 0.5x
-    on, _, sfs = assembly._should_delete_layers_as_written(
+    # 3. Different filesystem WITHOUT --low-disk -> 'keep' even at 0.5x
+    pol, _, sfs = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
-        keep_work=False, partial=False, save_orig=False, fingerprint=False,
+        low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
         free_bytes_override=int(0.5 * planned), same_fs_override=False,
     )
-    assert on is False and sfs is False
+    assert pol == "keep" and sfs is False
 
-    # Any opt-out flag -> False even at 0.5x
-    for kw in (
-        {"keep_work": True},
-        {"partial": True},
-        {"save_orig": True},
-        {"fingerprint": True},
-    ):
-        opts = {"keep_work": False, "partial": False, "save_orig": False, "fingerprint": False, **kw}
-        on, _, _ = assembly._should_delete_layers_as_written(
+    # 4. Explicit --low-disk on full run -> 'delete'
+    pol, _, _ = assembly._resolve_assembly_disk_policy(
+        layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
+        low_disk=True, keep_work=False, partial=False, save_orig=False, fingerprint=False,
+        free_bytes_override=int(0.5 * planned), same_fs_override=True,
+    )
+    assert pol == "delete"
+
+    # 5. --low-disk + --keep-work -> raises ValueError
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        assembly._resolve_assembly_disk_policy(
             layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
+            low_disk=True, keep_work=True, partial=False, save_orig=False, fingerprint=False,
+            free_bytes_override=int(0.5 * planned), same_fs_override=True,
+        )
+
+    # 6. Any opt-out flag with --low-disk -> 'keep' (never deletes layer files)
+    for kw in ({"partial": True}, {"save_orig": True}, {"fingerprint": True}):
+        opts = {"partial": False, "save_orig": False, "fingerprint": False, **kw}
+        pol, _, _ = assembly._resolve_assembly_disk_policy(
+            layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
+            low_disk=True, keep_work=False,
             free_bytes_override=int(0.5 * planned), same_fs_override=True, **opts,
         )
-        assert on is False, f"expected False for {kw}"
+        assert pol == "keep", f"expected 'keep' for {kw}"
 
 
 @pytest.mark.parametrize("write_procs", [1, 2])
-def test_assemble_and_write_delete_as_written_tight_vs_ample_disk(tmp_path: Path, write_procs: int):
-    # 1. Tight-disk run (< 1.25x planned model.fitq): loud warning, L*.pt + sidecars deleted during put, valid model.fitq
+def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, write_procs: int):
+    # 1. Tight disk WITHOUT --low-disk: fails loudly with InsufficientDiskError, keeps 100% of work/layers/*.pt intact!
+    case_refuse = tmp_path / f"refuse_p{write_procs}"
+    with pytest.raises(assembly.InsufficientDiskError) as exc_info:
+        _run_synthetic_assembly(
+            case_refuse,
+            write_procs=write_procs,
+            free_bytes_override=128,
+            low_disk=False,
+            defer_work_cleanup=True,
+            hout_internal=True,
+        )
+    err_msg = str(exc_info.value)
+    assert "INSUFFICIENT FREE DISK SPACE" in err_msg
+    assert "1.25x" in err_msg
+    assert "--low-disk" in err_msg
+    assert "resuming from a crash will not be possible" in err_msg.lower()
+    assert "kept intact" in err_msg
+    # Every layer checkpoint AND its sidecars MUST still exist untouched!
+    for l in (0, 1):
+        lp = case_refuse / "run.work" / "layers" / f"L{l:03d}.pt"
+        assert lp.is_file()
+        assert plan_sidecar_path(lp).is_file()
+        assert Path(str(lp) + ".meta.json").is_file()
+    # No partial or final model.fitq left behind
+    assert not (case_refuse / "out_model" / WEIGHTS_NAME).exists()
+    assert not (case_refuse / "out_model" / (WEIGHTS_NAME + ".partial")).exists()
+
+    # 2. Tight disk WITH --low-disk: explicit warning, L*.pt + sidecars deleted as written, valid model.fitq
     f_tight, w_tight, h_tight, logs_tight = _run_synthetic_assembly(
         tmp_path / f"tight_p{write_procs}",
         write_procs=write_procs,
         free_bytes_override=128,
+        low_disk=True,
         defer_work_cleanup=True,
         hout_internal=True,
     )
     joined_tight = "\n".join(logs_tight)
-    assert "LOW FREE DISK DETECTED" in joined_tight
-    assert "1.25x" in joined_tight
+    assert "--low-disk mode active" in joined_tight
     assert "work/layers/*.pt" in joined_tight
-    assert "Resuming from layer checkpoints will NOT be possible" in joined_tight
+    assert "Resuming from a crash will NOT be possible" in joined_tight
     assert "pre-assembly cleanup: reclaimed" in joined_tight
     # Pre-assembly scratch gone
     assert not (w_tight / "streams").exists()
@@ -513,17 +576,18 @@ def test_assemble_and_write_delete_as_written_tight_vs_ample_disk(tmp_path: Path
     rep_tight = verify_target(f_tight)
     assert rep_tight["ok"] is True
 
-    # 2. Ample-disk run (>= 1.25x planned model.fitq): NO warning, L*.pt retained until post-verify, external hout untouched
+    # 3. Ample disk (>= 1.25x planned model.fitq) WITHOUT --low-disk: NO warning, L*.pt retained, external hout untouched
     f_ample, w_ample, h_ext, logs_ample = _run_synthetic_assembly(
         tmp_path / f"ample_p{write_procs}",
         write_procs=write_procs,
         free_bytes_override=10 ** 12,
+        low_disk=False,
         defer_work_cleanup=True,
         external_hout=True,
     )
     joined_ample = "\n".join(logs_ample)
-    assert "LOW FREE DISK" not in joined_ample
-    assert "Resuming from layer checkpoints will NOT be possible" not in joined_ample
+    assert "--low-disk" not in joined_ample
+    assert "Resuming from a crash will NOT be possible" not in joined_ample
     assert h_ext.is_dir() and (h_ext / "layer000.pt").is_file()
     for l in (0, 1):
         lp = w_ample / "layers" / f"L{l:03d}.pt"
@@ -532,7 +596,7 @@ def test_assemble_and_write_delete_as_written_tight_vs_ample_disk(tmp_path: Path
     rep_ample = verify_target(f_ample)
     assert rep_ample["ok"] is True
 
-    # 3. Byte-for-byte identical model.fitq between tight-disk and ample-disk modes!
+    # 4. Byte-for-byte identical model.fitq between --low-disk and ample-disk modes!
     assert _file_sha256(f_tight / WEIGHTS_NAME) == _file_sha256(f_ample / WEIGHTS_NAME)
 
 
@@ -846,3 +910,439 @@ def test_inkling2_small_automap_memory_and_quantize_scratch_estimates(tmp_path: 
     assert est["recommended_row_chunk"] == "auto"
     # Compact has_history saves > 1,100 GB of hout scratch vs naive wide 9*D files!
     assert est_no_hist_wide["estimated_scratch_disk_gb"] - est["estimated_scratch_disk_gb"] > 1000.0
+
+
+# ----------------------------------------------------------------------------------------------------
+# Improvement #4: Per-layer internal H_out pruning + pre-TABLE.parts stream reclaim & crash-resume
+# ----------------------------------------------------------------------------------------------------
+def _make_tiny_llama_hf_model(
+    root: Path,
+    *,
+    n_layers: int = 3,
+    hidden: int = 64,
+    vocab: int = 64,
+    with_tables: bool = False,
+) -> tuple[Path, Path | None]:
+    """Create a tiny valid BF16 LlamaForCausalLM safetensors checkpoint (optionally with 2 host lookup tables)."""
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "num_hidden_layers": n_layers,
+        "hidden_size": hidden,
+        "intermediate_size": hidden,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "vocab_size": vocab,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 128,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (root / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (root / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+
+    g = torch.Generator().manual_seed(2026)
+
+    def _w(shape):
+        return (torch.randn(shape, generator=g, dtype=torch.float32) * 0.08).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": _w((vocab, hidden)),
+        "model.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "lm_head.weight": _w((vocab, hidden)),
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}."
+        tensors[f"{p}input_layernorm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        tensors[f"{p}post_attention_layernorm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        for nm in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            tensors[f"{p}self_attn.{nm}.weight"] = _w((hidden, hidden))
+        for nm in ("gate_proj", "up_proj", "down_proj"):
+            tensors[f"{p}mlp.{nm}.weight"] = _w((hidden, hidden))
+
+    settings_path: Path | None = None
+    if with_tables:
+        tensors["model.table_a.weight"] = _w((32, hidden))
+        tensors["model.table_b.weight"] = _w((32, hidden))
+        llama_json = Path(__file__).resolve().parents[1] / "fitq" / "format" / "models" / "llama.json"
+        doc = json.loads(llama_json.read_text(encoding="utf-8"))
+        doc["name"] = "llama_with_tables_test"
+        doc["roles"].insert(0, {"role": "table", "match": r"^model\.table_[ab]\.weight$", "kind": "int8row"})
+        settings_path = root.parent / "llama_with_tables.json"
+        settings_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    save_file(tensors, str(root / "model.safetensors"))
+    return root, settings_path
+
+
+def test_prune_internal_hout_file_safety_guards(tmp_path: Path):
+    work = tmp_path / "run.work"
+    folder = tmp_path / "out_model"
+    model_dir = tmp_path / "hf_model"
+    ext_hout = tmp_path / "ext_hout"
+    hdir = work / "hout"
+    for d in (work / "layers", hdir, ext_hout, folder, model_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    lp0 = work / "layers" / "L000.pt"
+    lp0.write_bytes(b"L" * 512)
+    mtp_p = work / "layers" / "MTP.pt"
+    mtp_p.write_bytes(b"M" * 512)
+
+    h0 = hdir / "layer000.pt"
+    h0.write_bytes(b"H" * 4096)
+    hm = hdir / "mtp.pt"
+    hm.write_bytes(b"T" * 2048)
+    eh0 = ext_hout / "layer000.pt"
+    eh0.write_bytes(b"E" * 4096)
+
+    good_state = {
+        "layers": {"0": LayerStatus.ASSEMBLED.value, "MTP": LayerStatus.ASSEMBLED.value},
+        "hout": {"files_read": {"layer000.pt": "a" * 64, "mtp.pt": "b" * 64}},
+    }
+
+    # Every refusal guard MUST retain the file untouched:
+    refusal_cases = [
+        dict(hout_internal=False),
+        dict(hout_dir=ext_hout, hout_internal=True),   # outside work even if hout_internal=True
+        dict(hout_legacy=True),
+        dict(keep_work=True),
+        dict(partial=True),
+        dict(record_to=str(tmp_path / "rec")),
+        dict(is_worker=True),
+        dict(last_of_layer=False),                      # looped earlier application!
+        dict(layer_file=work / "layers" / "L999.pt"),   # not committed on disk!
+        dict(state={"layers": {"0": LayerStatus.CAPTURED_PENDING.value}, "hout": good_state["hout"]}),
+        dict(state={"layers": {"0": LayerStatus.ASSEMBLED.value}, "hout": {"files_read": {}}}),
+    ]
+    base_kw = dict(
+        filename="layer000.pt",
+        layer_key="0",
+        layer_file=lp0,
+        state=good_state,
+        work=work,
+        folder=folder,
+        model_dir=model_dir,
+        hout_dir=hdir,
+        hout_internal=True,
+    )
+    for overrides in refusal_cases:
+        kw = {**base_kw, **overrides}
+        assert assembly.prune_internal_hout_file(**kw) == 0, f"expected 0 for {overrides}"
+        assert h0.is_file() and eh0.is_file()
+
+    # All guards satisfied -> prunes internal layer000.pt and mtp.pt cleanly!
+    freed_l0 = assembly.prune_internal_hout_file(
+        filename="layer000.pt", layer_key="0", layer_file=lp0, state=good_state,
+        work=work, folder=folder, model_dir=model_dir, hout_dir=hdir, hout_internal=True,
+    )
+    assert freed_l0 == 4096 and not h0.exists() and eh0.is_file()
+
+    freed_mtp = assembly.prune_internal_hout_file(
+        filename="mtp.pt", layer_key="MTP", layer_file=mtp_p, state=good_state,
+        work=work, folder=folder, model_dir=model_dir, hout_dir=hdir, hout_internal=True,
+    )
+    assert freed_mtp == 2048 and not hm.exists()
+
+
+def test_hout_source_verify_available_and_note_crash_resume_and_planted_fault(tmp_path: Path):
+    hdir = tmp_path / "hout"
+    hdir.mkdir()
+    p0 = hdir / "layer000.pt"
+    p1 = hdir / "layer001.pt"
+    pm = hdir / "mtp.pt"
+    p0.write_bytes(b"layer-zero-stats")
+    p1.write_bytes(b"layer-one-stats")
+    pm.write_bytes(b"mtp-stats")
+    s0, s1, sm = file_sha256(p0), file_sha256(p1), file_sha256(pm)
+    (hdir / "manifest.json").write_text(
+        json.dumps({"files": {"layer000.pt": s0, "layer001.pt": s1, "mtp.pt": sm}}),
+        encoding="utf-8",
+    )
+
+    hsrc = HoutSource(hdir, legacy=False)
+    # Delete already-assembled layer000.pt (simulating per-layer pruning after commit + save_state)
+    p0.unlink()
+    prior = {"layer000.pt": s0}
+
+    # 1. Resuming internal hout skips pruned assembled layer 0 when recorded in prior_files_read
+    hsrc.verify_available(
+        [0, 1], assembled_layers={0}, prior_files_read=prior,
+        allow_pruned_assembled=True, need_mtp=True, mtp_assembled=False,
+    )
+    hsrc.note(0, prior_files_read=prior, allow_pruned=True)
+    assert hsrc.read["layer000.pt"] == s0
+
+    # 2. External hout (allow_pruned_assembled=False) MUST still fail on missing layer000.pt!
+    with pytest.raises(InputError, match="layer 0"):
+        hsrc.verify_available([0, 1], assembled_layers={0}, prior_files_read=prior, allow_pruned_assembled=False)
+    with pytest.raises(InputError, match="layer 0"):
+        hsrc.note(0, prior_files_read=prior, allow_pruned=False)
+
+    # 3. Recorded SHA mismatch against manifest MUST fail RED!
+    with pytest.raises(InputError, match="sha256 differs"):
+        hsrc.verify_available([0, 1], assembled_layers={0}, prior_files_read={"layer000.pt": "f" * 64},
+                              allow_pruned_assembled=True)
+
+    # 4. Planted fault (RED): missing un-assembled layer 1 MUST refuse loudly!
+    p1.unlink()
+    with pytest.raises(InputError, match="layer 1"):
+        hsrc.verify_available([0, 1], assembled_layers={0}, prior_files_read=prior, allow_pruned_assembled=True)
+
+    # 5. Planted fault (RED): missing un-assembled MTP MUST refuse loudly, while pruned assembled MTP passes!
+    p1.write_bytes(b"layer-one-stats")
+    pm.unlink()
+    with pytest.raises(InputError, match="MTP"):
+        hsrc.verify_available([0, 1], assembled_layers={0}, prior_files_read=prior,
+                              allow_pruned_assembled=True, need_mtp=True, mtp_assembled=False)
+    hsrc.verify_available([0, 1], assembled_layers={0}, prior_files_read={**prior, "mtp.pt": sm},
+                          allow_pruned_assembled=True, need_mtp=True, mtp_assembled=True)
+
+
+def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_path: Path, monkeypatch):
+    """End-to-end driver.main() test proving:
+      1. Internal work/hout/layer###.pt files are pruned strictly layer-by-layer right after commit + save_state.
+      2. External --hout DIR and --keep-work retain 100% of layer###.pt files.
+      3. Crashing mid-trunk (after layer 0 pruned work/hout/layer000.pt) resumes cleanly to a byte-identical
+         model.fitq with intact meta.hout.files_read.
+      4. Planted fault (RED): deleting or corrupting work/hout/layer001.pt for an un-assembled layer refuses loudly.
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model_dir, _ = _make_tiny_llama_hf_model(tmp_path / "model", n_layers=3, hidden=64, vocab=64)
+    tokens_p = tmp_path / "tokens.pt"
+    ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(9), dtype=torch.int64)
+    torch.save(ids, tokens_p)
+
+    def _base_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
+        argv = [
+            "--model", str(model_dir),
+            "--text-legacy", str(tokens_p),
+            "--bits", "4",
+            "--code", "t4",
+            "--effort", "1x",
+            "--kernel", "generic",
+            "--head", "int8row",
+            "--calib-bs", "2",
+            "--write-procs", "1",
+            "--quality-rows", "0",
+            "--device", dev,
+            "--out", str(out_dir),
+            "--work", str(work_dir),
+        ]
+        if extra:
+            argv += extra
+        return argv
+
+    # 1. Baseline uninterrupted run (with --keep-work so work/hout is built once and kept as our reference hout)
+    out_keep = tmp_path / "out_keep"
+    work_keep = tmp_path / "work_keep"
+    driver.main(_base_argv(out_keep, work_keep, ["--keep-work"]))
+    assert verify_target(out_keep)["ok"] is True
+    # --keep-work MUST retain 100% of internal hout files!
+    for l in range(3):
+        assert (work_keep / "hout" / f"layer{l:03d}.pt").is_file()
+    hout_ref = tmp_path / "ext_hout_ref"
+    shutil.copytree(work_keep / "hout", hout_ref)
+
+    with fitq_read(out_keep / WEIGHTS_NAME) as f_base:
+        base_files_read = dict(f_base.meta["hout"]["files_read"])
+    assert sorted(base_files_read) == ["layer000.pt", "layer001.pt", "layer002.pt"]
+    base_sha = _file_sha256(out_keep / WEIGHTS_NAME)
+
+    # 2. External --hout DIR (without --keep-work) MUST retain 100% of external hout files!
+    out_ext = tmp_path / "out_ext"
+    work_ext = tmp_path / "work_ext"
+    driver.main(_base_argv(out_ext, work_ext, ["--hout", str(hout_ref), "--defer-work-cleanup"]))
+    assert verify_target(out_ext)["ok"] is True
+    for l in range(3):
+        assert (hout_ref / f"layer{l:03d}.pt").is_file()
+    assert _file_sha256(out_ext / WEIGHTS_NAME) == base_sha
+
+    # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt
+    class _MidTrunkCrash(RuntimeError):
+        pass
+
+    out_res = tmp_path / "out_resumed"
+    work_res = tmp_path / "work_resumed"
+    shutil.copytree(hout_ref, work_res / "hout")
+
+    prune_events: list[tuple[str, int, list[str]]] = []
+    real_prune = driver.prune_internal_hout_file
+
+    def _spy_prune_and_crash(**kw):
+        freed = real_prune(**kw)
+        rem = sorted(p.name for p in (work_res / "hout").glob("layer*.pt"))
+        prune_events.append((kw["filename"], freed, rem))
+        if kw["filename"] == "layer000.pt":
+            raise _MidTrunkCrash("simulated crash after layer 0 prune")
+        return freed
+
+    with monkeypatch.context() as mp:
+        mp.setattr(driver, "prune_internal_hout_file", _spy_prune_and_crash)
+        with pytest.raises(_MidTrunkCrash):
+            driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+
+    # Confirm layer 0 committed & pruned layer000.pt while layer 1 & 2 remain on disk!
+    assert (work_res / "layers" / "L000.pt").is_file()
+    assert not (work_res / "layers" / "L001.pt").exists()
+    assert not (work_res / "hout" / "layer000.pt").exists()
+    assert (work_res / "hout" / "layer001.pt").is_file()
+    assert (work_res / "hout" / "layer002.pt").is_file()
+    assert len(prune_events) == 1
+    assert prune_events[0][0] == "layer000.pt" and prune_events[0][1] > 0
+    assert prune_events[0][2] == ["layer001.pt", "layer002.pt"]
+
+    # 4. Planted fault (RED) #1: delete un-assembled layer001.pt on a copy of crashed work -> InputError!
+    work_missing = tmp_path / "work_fault_missing"
+    shutil.copytree(work_res, work_missing)
+    (work_missing / "hout" / "layer001.pt").unlink()
+    with pytest.raises(InputError, match="layer 1"):
+        driver.main(_base_argv(tmp_path / "out_fault_missing", work_missing, ["--defer-work-cleanup"]))
+
+    # 5. Planted fault (RED) #2: corrupt un-assembled layer001.pt (SHA mismatch) -> InputError!
+    p1_path = work_res / "hout" / "layer001.pt"
+    p1_orig_bytes = p1_path.read_bytes()
+    try:
+        p1_path.write_bytes(b"corrupted-hout-bytes")
+        with pytest.raises(InputError, match="sha256 differs"):
+            driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+    finally:
+        p1_path.write_bytes(p1_orig_bytes)
+
+    # 6. Resume real crashed work dir: prunes layer001.pt then layer002.pt strictly per layer & matches baseline bit-for-bit!
+    resume_events: list[tuple[str, int, list[str]]] = []
+
+    def _spy_prune_resume(**kw):
+        freed = real_prune(**kw)
+        hpath = work_res / "hout"
+        rem = sorted(p.name for p in hpath.glob("layer*.pt")) if hpath.is_dir() else []
+        resume_events.append((kw["filename"], freed, rem))
+        return freed
+
+    with monkeypatch.context() as mp:
+        mp.setattr(driver, "prune_internal_hout_file", _spy_prune_resume)
+        driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+
+    assert [e[0] for e in resume_events] == ["layer001.pt", "layer002.pt"]
+    assert all(e[1] > 0 for e in resume_events)
+    assert resume_events[0][2] == ["layer002.pt"]
+    assert resume_events[1][2] == []
+    assert verify_target(out_res)["ok"] is True
+    assert _file_sha256(out_res / WEIGHTS_NAME) == base_sha
+    with fitq_read(out_res / WEIGHTS_NAME) as f_res:
+        assert f_res.meta["hout"]["files_read"] == base_files_read
+
+
+def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, monkeypatch):
+    """End-to-end driver.main() test with host-side lookup tables and rotated plain8 lm_head proving:
+      1. streams/, capture/, and remaining internal hout/ are deleted STRICTLY BEFORE encode_tables runs.
+      2. Simulating a crash halfway through encode_tables (1 of 2 TABLE.parts written) resumes cleanly
+         WITHOUT recreating streams/ (Stream.__init__ is never called!), finishes TABLE.parts, and produces
+         a byte-identical model.fitq passing fitq verify.
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model_dir, settings_p = _make_tiny_llama_hf_model(
+        tmp_path / "model_tbl", n_layers=2, hidden=64, vocab=64, with_tables=True,
+    )
+    assert settings_p is not None
+    tokens_p = tmp_path / "tokens.pt"
+    ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(11), dtype=torch.int64)
+    torch.save(ids, tokens_p)
+
+    def _tbl_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
+        argv = [
+            "--model", str(model_dir),
+            "--model-settings", str(settings_p),
+            "--text-legacy", str(tokens_p),
+            "--bits", "4",
+            "--code", "t4",
+            "--effort", "1x",
+            "--kernel", "generic",
+            "--head", "plain8",
+            "--table", "int8row",
+            "--calib-bs", "2",
+            "--write-procs", "1",
+            "--quality-rows", "0",
+            "--device", dev,
+            "--out", str(out_dir),
+            "--work", str(work_dir),
+        ]
+        if extra:
+            argv += extra
+        return argv
+
+    # 1. Baseline uninterrupted run (reuses built hout_ref)
+    out_base = tmp_path / "out_base"
+    work_base = tmp_path / "work_base"
+    driver.main(_tbl_argv(out_base, work_base, ["--keep-work"]))
+    assert verify_target(out_base)["ok"] is True
+    base_sha = _file_sha256(out_base / WEIGHTS_NAME)
+    hout_ref = tmp_path / "hout_ref_tbl"
+    shutil.copytree(work_base / "hout", hout_ref)
+
+    # 2. Run 1: verify streams/capture/hout are ALREADY gone before encode_tables starts, then crash after 1st table shard!
+    class _MidTableCrash(RuntimeError):
+        pass
+
+    out_crash = tmp_path / "out_crash"
+    work_crash = tmp_path / "work_crash"
+    shutil.copytree(hout_ref, work_crash / "hout")
+    # Seed a transient capture marker so we also confirm capture/ is cleaned before encode_tables
+    (work_crash / "capture").mkdir(parents=True, exist_ok=True)
+    (work_crash / "capture" / "stale.calls.pt").write_bytes(b"X" * 1024)
+
+    observed_before_tables: dict[str, bool] = {}
+    real_encode_tables = driver.encode_tables
+
+    def _spy_encode_tables_and_crash(arch, st, tables, a, dev_arg, clock, chunk_store_cls, log):
+        observed_before_tables["streams_exists"] = (work_crash / "streams").exists()
+        observed_before_tables["capture_exists"] = (work_crash / "capture").exists()
+        observed_before_tables["hout_exists"] = (work_crash / "hout").exists()
+        observed_before_tables["head_done_exists"] = (work_crash / "layers" / "HEAD.done").is_file()
+        assert len(tables) == 2
+
+        class _CrashAfterFirstTableStore(chunk_store_cls):
+            def save(self, key, obj):
+                super().save(key, obj)
+                if self.dir.name == "TABLE.parts":
+                    raise _MidTableCrash(f"simulated crash right after saving TABLE part {key}")
+
+        return real_encode_tables(arch, st, tables, a, dev_arg, clock, _CrashAfterFirstTableStore, log)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(driver, "encode_tables", _spy_encode_tables_and_crash)
+        with pytest.raises(_MidTableCrash):
+            driver.main(_tbl_argv(out_crash, work_crash, ["--defer-work-cleanup"]))
+
+    # Confirm strict pre-TABLE cleanup ordering!
+    assert observed_before_tables == {
+        "streams_exists": False,
+        "capture_exists": False,
+        "hout_exists": False,
+        "head_done_exists": True,
+    }
+    st_mid = json.loads((work_crash / "state.json").read_text(encoding="utf-8"))
+    assert st_mid["phase"] == "tables"
+    assert st_mid["head_done"] is True
+    tparts_mid = sorted(p.name for p in (work_crash / "layers" / "TABLE.parts").glob("*.pt"))
+    assert len(tparts_mid) == 1
+    assert not (work_crash / "streams").exists()
+    assert not (work_crash / "hout").exists()
+
+    # 3. Resume mid-TABLE: Stream MUST NOT be instantiated and work/streams MUST NOT be recreated!
+    def _forbid_stream(*_args, **_kwargs):
+        raise AssertionError("Stream must NOT be constructed when resuming mid-TABLE after HEAD.done!")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(driver, "Stream", _forbid_stream)
+        driver.main(_tbl_argv(out_crash, work_crash, ["--defer-work-cleanup"]))
+
+    assert not (work_crash / "streams").exists()
+    tparts_done = sorted(p.name for p in (work_crash / "layers" / "TABLE.parts").glob("*.pt"))
+    assert tparts_done == ["table_a.pt", "table_b.pt"]
+    assert verify_target(out_crash)["ok"] is True
+    assert _file_sha256(out_crash / WEIGHTS_NAME) == base_sha

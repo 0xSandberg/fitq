@@ -69,7 +69,14 @@ def resolve_moe_cover_stop_at(moe_cover_n: int | None, coverage: str | None, d_i
     target = 2 * int(d_in)
     return max(256, target) if coverage == "auto" else target
 
-from fitq.convert.assembly import _cleanup_work_after_verify, assemble_and_write, encode_tables, table_key
+from fitq.convert.assembly import (
+    _cleanup_work_after_verify,
+    _reclaim_pre_assembly_scratch,
+    assemble_and_write,
+    encode_tables,
+    prune_internal_hout_file,
+    table_key,
+)
 from fitq.convert.cli_args import (
     CHUNKING,
     CODE_OPTS,
@@ -150,6 +157,10 @@ def main(argv=None, *, hout_legacy: str | None = None):
     """CLI entry. hout_legacy: TEST-ONLY (A1 regressions, tests/legacy_convert.py): an earlier run's output-statistics
     directory without manifest; not a converter option."""
     a = parser().parse_args(argv)
+    if getattr(a, "low_disk", False) and a.keep_work:
+        raise SystemExit(
+            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+        )
     if (Path(a.model) / "TRIM.json").exists() and (a.record_to or a.round_from or a.layers or a.with_ends
                                                    or a.dense_only):
         raise SystemExit("cut checkpoint (TRIM.json): a whole run only (no --record-to / --round-from / --layers / "
@@ -177,7 +188,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, round_dense, round_experts
     from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
-    from fitq.convert.sources import HoutSource, load_coverage, load_text, ids_sha256
+    from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
     stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
@@ -537,6 +548,12 @@ def main(argv=None, *, hout_legacy: str | None = None):
     # ---- output statistics
     if a.hout and a.hout_legacy:
         raise SystemExit("--hout and --hout-legacy are exclusive")
+    ends_too = not partial or a.with_ends   # MTP block, output layer, embedding and the tensors outside the layers
+    need_mtp_hout = bool(ends_too and arch.has_mtp and mtp_choice is not None
+                         and not a.dense_only and role != RunRole.LEAD_RECORD)
+    assembled_layers = {l for l in todo if (work / "layers" / f"L{l:03d}.pt").exists()}
+    mtp_assembled = (work / "layers" / "MTP.pt").exists()
+    all_hout_assembled = (len(assembled_layers) == len(todo)) and (not need_mtp_hout or mtp_assembled)
     rows_text = {"text_id": text.get("text_id"), "ids_sha256": text["ids_sha256"], "rows": calib_n,
                  "base_ids_sha256": ids_sha256(base)}
     hdir: Path | None = None
@@ -550,7 +567,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
     else:
         hdir = Path(a.hout) if a.hout else work / "hout"
         hout_internal = bool(a.hout is None or getattr(a, "hout_internal", False))
-        if (resumed and hout_internal and state.get("phase") in (RunPhase.WRITE.value, RunPhase.DONE.value)
+        if (resumed and hout_internal and all_hout_assembled
+                and state.get("phase") in (RunPhase.TABLES.value, RunPhase.WRITE.value, RunPhase.DONE.value)
                 and state.get("hout") is not None and not (hdir / "manifest.json").exists()):
             hsrc = None
         else:
@@ -588,6 +606,16 @@ def main(argv=None, *, hout_legacy: str | None = None):
                               expect=hout_expect(model_id, rows_text, a.hout_seed, a.hout_labels,
                                                  None, effective_hout_experts(a), a.hout_sums),
                               experts_optional=exp_opt)
+            if role not in (RunRole.LEAD_RECORD, RunRole.WORKER, RunRole.SWAP_VERIFY):
+                prior_read = (state.get("hout") or {}).get("files_read")
+                hsrc.verify_available(
+                    todo,
+                    assembled_layers=assembled_layers,
+                    prior_files_read=prior_read,
+                    allow_pruned_assembled=bool(hout_internal and not a.hout_legacy),
+                    need_mtp=need_mtp_hout,
+                    mtp_assembled=mtp_assembled,
+                )
 
     def hout_state():
         """the output statistics' record for the state and the file: this process's reads merged with those the state
@@ -600,14 +628,56 @@ def main(argv=None, *, hout_legacy: str | None = None):
             hd["files_read"] = {**state["hout"].get("files_read", {}), **hd["files_read"]}
         return hd
 
+    def _prune_internal_hout_layer(l_idx: int, *, last_of_layer: bool = True) -> None:
+        prune_internal_hout_file(
+            filename=f"layer{int(l_idx):03d}.pt",
+            layer_key=str(int(l_idx)),
+            layer_file=work / "layers" / f"L{int(l_idx):03d}.pt",
+            state=state,
+            work=work,
+            folder=folder,
+            model_dir=Path(a.model),
+            hout_dir=hdir,
+            hout_internal=hout_internal,
+            hout_legacy=bool(a.hout_legacy),
+            keep_work=bool(a.keep_work),
+            partial=bool(partial),
+            record_to=a.record_to,
+            is_worker=(role in (RunRole.WORKER, RunRole.SWAP_VERIFY)),
+            last_of_layer=last_of_layer,
+        )
+
+    def _prune_internal_hout_mtp() -> None:
+        prune_internal_hout_file(
+            filename="mtp.pt",
+            layer_key="MTP",
+            layer_file=work / "layers" / "MTP.pt",
+            state=state,
+            work=work,
+            folder=folder,
+            model_dir=Path(a.model),
+            hout_dir=hdir,
+            hout_internal=hout_internal,
+            hout_legacy=bool(a.hout_legacy),
+            keep_work=bool(a.keep_work),
+            partial=bool(partial),
+            record_to=a.record_to,
+            is_worker=(role in (RunRole.WORKER, RunRole.SWAP_VERIFY)),
+            last_of_layer=True,
+        )
+
     # ---- the layer loop
     from fitq.format.container import Names as _HxNames, save_prepacked_source as _save_prepacked_source
     file_names_hdr = _HxNames.of(st.record_names())
     S = ids.shape[1]
     last_app = len(sched) - 1 if looped else max(todo)
-    ends_too = not partial or a.with_ends   # MTP block, output layer, embedding and the tensors outside the layers
     roots = stream_roots(a.stream_dirs, tdir)   # --stream-dirs: parity 0 / 1 on two drives (placement only)
-    if not a.worker or a.capture_shards > 1:
+    need_trunk = state["next"] <= last_app
+    need_mtp_stream = bool(ends_too and arch.has_mtp and mtp_choice is not None
+                           and not (work / "layers" / "MTP.pt").exists())
+    need_head_stream = bool(ends_too and head_choice not in ("int8row", "exact") and not _head_is_done())
+    need_streams = (need_trunk or need_mtp_stream or need_head_stream) and (not a.worker or a.capture_shards > 1)
+    if need_streams:
         check_placement(tdir, roots)
         streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype)}
         if pool.shape[0]:
@@ -615,7 +685,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
             streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype)
         if a.mode == "streamed" and state["next"] > 0:
-            if state["next"] <= last_app:
+            if need_trunk:
                 # Resuming inside decoder applications (including looped passes past max(todo))
                 lost = [str(s.path(state["parity"])) for s in streams.values() if s.created[state["parity"]]]
                 if lost:
@@ -626,12 +696,10 @@ def main(argv=None, *, hout_legacy: str | None = None):
                     )
             elif ends_too:
                 # Resuming past the last decoder layer into MTP / rotated HEAD still reads streams["base"] (and pool for MTP)
-                need_mtp = arch.has_mtp and mtp_choice is not None and not (work / "layers" / "MTP.pt").exists()
-                need_head = head_choice not in ("int8row", "exact") and not _head_is_done()
                 req_streams = []
-                if need_mtp or need_head:
+                if need_mtp_stream or need_head_stream:
                     req_streams.append(streams["base"])
-                if need_mtp and "pool" in streams:
+                if need_mtp_stream and "pool" in streams:
                     req_streams.append(streams["pool"])
                 lost = [str(s.path(state["parity"])) for s in req_streams if s.created[state["parity"]]]
                 if lost:
@@ -1237,7 +1305,11 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 drop_spill(capd, f"L{l:03d}")   # --capture-spill (this or an earlier job): shards not needed
                 shutil.rmtree(capd / f"L{l:03d}.dshards", ignore_errors=True)
             if hsrc is not None:   # its statistics were read by that job: recorded as read (meta.hout.files_read)
-                hsrc.note(l)
+                hsrc.note(
+                    l,
+                    prior_files_read=(state.get("hout") or {}).get("files_read"),
+                    allow_pruned=bool(hout_internal and not a.hout_legacy),
+                )
             return 0   # done in an earlier job (in-memory chunk resumed mid-chunk)
         ex = arch.experts(layer) if layer is not None else ex
         hl = hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None}
@@ -1522,7 +1594,12 @@ def main(argv=None, *, hout_legacy: str | None = None):
             if hres is not None:                                      # else: the layer was assembled meanwhile
                 t = time.time()
                 blk = _w_get_layer(l) if a.worker else arch.build_layer(l)
-                hl = hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None}
+                try:
+                    hl = hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None}
+                except InputError:
+                    if (work / "layers" / f"{name}.pt").exists():
+                        return did   # lead committed & pruned internal hout concurrently
+                    raise
                 with clock.phase("rounding"):
                     store.before()
                     dp = dense_part(blk, l, hres, hl["dense"], dataclasses.replace(ctx, signs_done=set()))
@@ -1547,19 +1624,26 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 except FileNotFoundError:
                     pass   # the layer finished meanwhile
             if calls is not None:
-                if l >= 0:
-                    blk = blk if blk is not None else (_w_get_layer(l) if a.worker else arch.build_layer(l))
-                    hl = hl or (hsrc.layer(l) if hsrc is not None else {"experts": None})
-                    exb, hx = arch.experts(blk), hl["experts"]
-                    args = (l, arch.layer_prefix(l), f"L{l}", "",
-                            dataclasses.replace(ctx, signs_done=set()))
-                else:
-                    _w_clear_layer()
-                    blk = arch.build_mtp()
-                    hx = (hsrc.mtp() if hsrc is not None else {"experts": None})["experts"]
-                    exb = arch.experts(arch.mtp_layer(blk))
-                    ml, kp = arch.mtp_records   # the drafting block's record layer and its decoder layer's module prefix
-                    args = (ml, st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(ctx, mtp_choice, a))
+                try:
+                    if l >= 0:
+                        blk = blk if blk is not None else (_w_get_layer(l) if a.worker else arch.build_layer(l))
+                        hl = hl or (hsrc.layer(l) if hsrc is not None else {"experts": None})
+                        exb, hx = arch.experts(blk), hl["experts"]
+                        args = (l, arch.layer_prefix(l), f"L{l}", "",
+                                dataclasses.replace(ctx, signs_done=set()))
+                    else:
+                        _w_clear_layer()
+                        blk = arch.build_mtp()
+                        hx = (hsrc.mtp() if hsrc is not None else {"experts": None})["experts"]
+                        exb = arch.experts(arch.mtp_layer(blk))
+                        ml, kp = arch.mtp_records   # the drafting block's record layer and its decoder layer's module prefix
+                        args = (ml, st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(ctx, mtp_choice, a))
+                except InputError:
+                    if (work / "layers" / f"{name}.pt").exists():
+                        calls = None   # lead committed & pruned internal hout concurrently
+                    else:
+                        raise
+            if calls is not None:
                 log(f"{who}: {name}, {len(open_)} open expert chunks")
                 with clock.phase("rounding"):
                     round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store)
@@ -2158,6 +2242,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         if j not in pending:
             state["hout"] = hout_state()
             save_state()
+            _prune_internal_hout_layer(j, last_of_layer=True)
 
     calls_max = [0]   # bytes of the largest layer's recorded calls so far (--disk-floor: the next capture's estimate)
 
@@ -2205,6 +2290,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 log(f"budget: stopping before the capture of layer {l} (state saved, rerun to resume)")
                 sys.exit(3)
         floor_wait(l)
+        assembled_this_step: list[tuple[int, bool]] = []
         if a.mode == "inmemory":
             # a chunk of layers: one transformers text model, calibrated in one pass per batch (fitq.convert.inmemory);
             # the state advances per chunk (the chunk's inner hidden states are not stored)
@@ -2220,6 +2306,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 if j in todo:
                     with clock.phase("rounding"):
                         nw = quantise_layer(j, model.layers[j - l], res[j]["hres"], res[j]["calls"])
+                    assembled_this_step.append((j, True))
                     clock.progress(layers_done(), nw)
             del model, res
             state.update(next=b, parity=out_par)
@@ -2441,6 +2528,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
                     pending.append(l)
                     state.setdefault("layers", {})[str(l)] = LayerStatus.CAPTURED_PENDING.value
                     nw = 0
+                else:
+                    assembled_this_step.append((l, last_of_l))
                 clock.progress(layers_done(), nw)
             _ps = prof.start("lead.assemble")
             for j in list(pending):
@@ -2448,6 +2537,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
                     lead_assemble(j)
                 else:
                     finish_layer(j, block=False)
+                    if j not in pending:
+                        assembled_this_step.append((j, True))
             prof.stop(_ps)
             if up_on:   # the compressed stream through this layer (decoded records; resumable: written before the state)
                 with clock.phase("capture"):
@@ -2468,6 +2559,8 @@ def main(argv=None, *, hout_legacy: str | None = None):
             torch.cuda.empty_cache()
         state["hout"] = hout_state()
         save_state()
+        for _pl, _pl_last in assembled_this_step:
+            _prune_internal_hout_layer(_pl, last_of_layer=_pl_last)
         if shards:   # the layer step is saved: its slices' partials and comp_advance slices are not needed
             _ld = capshard.layer_dir(shard_root, l, ai if looped else None)
             capshard.cleanup_accum(_ld)
@@ -2494,6 +2587,9 @@ def main(argv=None, *, hout_legacy: str | None = None):
         save_state()
     for l in list(pending):   # the lead's capture is through: the last layers' expert parts are awaited here
         finish_layer(l, block=True)
+        state["hout"] = hout_state()
+        save_state()
+        _prune_internal_hout_layer(l, last_of_layer=True)
     if qual.on:
         with clock.phase("other"):
             qual.advance(arch, qual_held, qual_recs, dev)
@@ -2577,22 +2673,57 @@ def main(argv=None, *, hout_legacy: str | None = None):
         clock.progress(weights=nw_m)
         state["hout"] = hout_state()
         save_state()
+        _prune_internal_hout_mtp()
         del m, exm, hooks, recd, records
         gc.collect()   # see the layer loop
         clear_workspaces()
         if dev.startswith("cuda"):
             torch.cuda.empty_cache()
-    # ---- host-side lookup tables (PLE / Engram) and final container assembly
+    # ---- ends (lm_head + embedding), pre-table scratch reclaim, host-side lookup tables (PLE / Engram), and assembly
     tables = [k for k in sorted(arch.ck.map) if st.classify(k)[0] == "table"]
-    if ends_too and tables:
-        set_phase(RunPhase.TABLES)
+    from fitq.convert.ends import convert_ends
+    if ends_too:
+        if not _head_is_done():
+            set_phase(RunPhase.HEAD)
+        with clock.phase("rounding"):
+            head_store = SharedChunkStore("HEAD", lead=True) if a.expert_workers else ChunkStore("HEAD")
+            ends = convert_ends(arch, streams.get("base"), par, ctx, a, log, head_choice=head_choice,
+                                store=head_store, emb_rec=embedding_record(),
+                                head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
+                                sig=sig)
+            atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
+            state["head_done"] = True
+            set_phase(RunPhase.TABLES if tables else RunPhase.WRITE)
+    else:
+        ends = {"records": [], "stats": {}}
+        set_phase(RunPhase.WRITE)
+    clear_workspaces()
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    # Reclaim streams (+ capture + remaining internal hout) BEFORE encode_tables writes TABLE.parts/.
+    if not a.keep_work and not partial and not a.record_to and not a.round_from:
+        _reclaim_pre_assembly_scratch(
+            work=work,
+            tdir=tdir,
+            capd=capd,
+            folder=folder,
+            model_dir=Path(a.model),
+            streams=streams,
+            hsrc=hsrc,
+            hout_dir=hdir,
+            hout_internal=hout_internal,
+            round_from=getattr(a, "round_from", None),
+            record_to=getattr(a, "record_to", None),
+            keep_work=bool(a.keep_work),
+            partial=bool(partial),
+            log=log,
+        )
+
     tbl_unique_leaf = encode_tables(arch, st, tables, a, dev, clock, ChunkStore, log) if ends_too else (
         len({k.split(".")[-2] for k in tables}) == len(tables)
     )
-    set_phase(RunPhase.HEAD if ends_too else RunPhase.WRITE)
-
-    def _on_head_done() -> None:
-        state["head_done"] = True
+    if ends_too and tables:
         set_phase(RunPhase.WRITE)
 
     def _on_done() -> None:
@@ -2611,7 +2742,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         verify_prepacked=resumed,
         hout_dir=hdir,
         hout_internal=hout_internal,
-        on_head_done=_on_head_done,
+        ends=ends,
         on_done=_on_done,
     )
 

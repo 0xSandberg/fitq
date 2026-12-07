@@ -141,6 +141,9 @@ def parser():
     p.add_argument("--keep-work", action="store_true",
                    help="retain the <out>.work directory after final model.fitq write and verification succeed "
                         "(default: remove <out>.work after verification; never deleted on partial/budget exit 3 or error)")
+    p.add_argument("--low-disk", action="store_true",
+                   help="delete each work/layers/*.pt checkpoint immediately after copying its bytes into model.fitq "
+                        "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
     p.add_argument("--defer-work-cleanup", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--transient", default=None,
                    help="directory for transient layer data (hidden-state streams, expert-call files, in-run "

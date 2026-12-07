@@ -66,7 +66,7 @@ pip install -e .
 | **Large MoE `200B–600B+`** | `48–80 GB` | `128–256 GB` | `250–600 GB` | Yes (`--gpus 0,1,2,3,...`) |
 
 - **Supported conversion GPUs:** NVIDIA Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, B200, GB10).
-- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq quantize` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it).
+- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq quantize` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into `model.fitq` — disabling crash-resume during final assembly).
 
 ---
 
@@ -457,6 +457,7 @@ FITQ Held-Out Evaluation Report
 | `--trust-remote-code` | off | Allow custom Hub modeling/tokenizer code |
 | `--model-settings` | auto | Explicit custom model settings JSON path |
 | `--work` / `--keep-work` | `<out>.work` / off | Scratch directory location and retention toggle |
+| `--low-disk` | off | Delete each `work/layers/*.pt` immediately after copying into `model.fitq` (disables crash-resume during final assembly; incompatible with `--keep-work`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
 ### Most-Used `fitq eval` Flags

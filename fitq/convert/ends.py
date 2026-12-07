@@ -266,6 +266,11 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         nonlocal Hq, Hd, head_chol
         if Hq is not None:
             return
+        if stream is None:
+            raise RuntimeError(
+                "lm_head Hessian requires input stream, but streams/ is unavailable "
+                "(HEAD.done exists yet one or more work/layers/HEAD.parts/*.pt chunks are missing)"
+            )
         S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev)
         if getattr(a, "work_dir", None):   # tests and tools call convert_ends without a work directory
             save_head_hessian(a.work_dir, S, n_tok, stream.N, None, log)

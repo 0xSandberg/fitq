@@ -267,17 +267,63 @@ class HoutSource:
                     raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
                                      f"position, this conversion needs {want} (--hout-labels)")
 
-    def note(self, l: int) -> None:
+    def note(self, l: int, *, prior_files_read: dict[str, str] | None = None, allow_pruned: bool = False) -> None:
         """layer l's statistics file recorded as read (sha256 checked against the manifest) without loading it: a
         resumed conversion whose layer l was rounded and written by an earlier job that stopped before its state save
-        (fitq.convert.driver quantise_layer skips the layer) records the same files_read as an uninterrupted one"""
-        p = self.root / f"layer{l:03d}.pt"
+        (fitq.convert.driver quantise_layer skips the layer) records the same files_read as an uninterrupted one.
+        When allow_pruned is True (internal hout pruned after L###.pt was committed and state saved), a missing file
+        is accepted ONLY if its sha256 is already recorded in prior_files_read and matches the manifest."""
+        name = f"layer{l:03d}.pt"
+        p = self.root / name
         if not p.exists():
+            if allow_pruned and prior_files_read and name in prior_files_read:
+                sha = prior_files_read[name]
+                if self.manifest is not None and self.manifest["files"].get(name) != sha:
+                    raise InputError(f"{p}: recorded sha256 differs from the manifest")
+                self.read[name] = sha
+                return
             raise InputError(f"no output statistics for layer {l}: {p} missing")
         sha = file_sha256(p)
         if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
             raise InputError(f"{p}: sha256 differs from the manifest")
         self.read[p.name] = sha
+
+    def verify_available(
+        self,
+        required_layers,
+        *,
+        assembled_layers: set[int] | frozenset[int] = frozenset(),
+        prior_files_read: dict[str, str] | None = None,
+        allow_pruned_assembled: bool = False,
+        need_mtp: bool = False,
+        mtp_assembled: bool = False,
+    ) -> None:
+        """Verify that every not-yet-assembled layer (and MTP if needed) has its output-statistics file on disk.
+
+        Missing files are tolerated ONLY for already-assembled layers (or MTP) when ``allow_pruned_assembled`` is True
+        and the file's SHA-256 is already recorded in ``prior_files_read`` (matching ``manifest['files']`` when
+        present). Any missing file for a not-yet-assembled layer raises ``InputError`` immediately.
+        """
+        prior = prior_files_read or {}
+        for l in required_layers:
+            li = int(l)
+            name = f"layer{li:03d}.pt"
+            p = self.root / name
+            if p.is_file():
+                continue
+            if li in assembled_layers and allow_pruned_assembled and name in prior:
+                if self.manifest is not None and self.manifest["files"].get(name) != prior[name]:
+                    raise InputError(f"{p}: recorded sha256 differs from the manifest")
+                continue
+            raise InputError(f"no output statistics for layer {li}: {p} missing (no one-sided fallback)")
+        if need_mtp:
+            p = self.root / "mtp.pt"
+            if not p.is_file():
+                if mtp_assembled and allow_pruned_assembled and "mtp.pt" in prior:
+                    if self.manifest is not None and self.manifest["files"].get("mtp.pt") != prior["mtp.pt"]:
+                        raise InputError(f"{p}: recorded sha256 differs from the manifest")
+                else:
+                    raise InputError(f"no output statistics for the MTP block: {p} missing")
 
     def layer(self, l: int) -> dict:
         p = self.root / f"layer{l:03d}.pt"
