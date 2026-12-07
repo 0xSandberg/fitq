@@ -49,6 +49,7 @@ from fitq.text.ingest import (
     DEFAULT_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_CALIB_PATH,
     _extract_message_content,
+    _extract_reasoning_text,
     _extract_record_tools,
     _has_reasoning_trace,
     _open_text_auto,
@@ -274,6 +275,27 @@ def _allocate_counts(avail: dict[str, int], target: int, weights: dict[str, floa
     return take
 
 
+def _serialize_openai_tool_calls(tc: list[Any]) -> list[Any]:
+    """Preserve OpenAI-compatible ``tool_calls`` objects with JSON-string ``function.arguments``."""
+    out: list[Any] = []
+    for item in tc:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        item_c = dict(item)
+        fn = item_c.get("function")
+        if isinstance(fn, dict):
+            fn_c = dict(fn)
+            args = fn_c.get("arguments")
+            if isinstance(args, (dict, list)):
+                fn_c["arguments"] = json.dumps(args, ensure_ascii=False)
+            elif args is not None and not isinstance(args, str):
+                fn_c["arguments"] = str(args)
+            item_c["function"] = fn_c
+        out.append(item_c)
+    return out
+
+
 def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
     """Load prompt seed records from a ``.jsonl`` or ``.jsonl.gz`` file."""
     src = Path(path) if path is not None else DEFAULT_SEEDS_PATH
@@ -302,8 +324,24 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
                         continue
                     role = str(m.get("role") or "user").strip() or "user"
                     content = _extract_message_content(m.get("content"))
-                    if content.strip():
-                        messages.append({"role": role, "content": content})
+                    rc_s = _extract_reasoning_text(m)
+                    tc = m.get("tool_calls")
+                    has_tc = isinstance(tc, list) and len(tc) > 0
+                    fc = m.get("function_call")
+                    has_fc = isinstance(fc, dict) and len(fc) > 0
+                    if content.strip() or rc_s is not None or has_tc or has_fc:
+                        entry: dict[str, Any] = {"role": role, "content": content}
+                        if rc_s is not None:
+                            entry["reasoning_content"] = rc_s
+                        if has_tc:
+                            entry["tool_calls"] = _serialize_openai_tool_calls(tc)
+                        if has_fc:
+                            entry["function_call"] = fc
+                        for meta_k in ("tool_call_id", "name"):
+                            mv = m.get(meta_k)
+                            if isinstance(mv, str) and mv.strip():
+                                entry[meta_k] = mv.strip()
+                        messages.append(entry)
             else:
                 for key in ("prompt", "question", "instruction", "problem", "text"):
                     val = obj.get(key)
@@ -331,9 +369,10 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
                 "category": cat,
                 "messages": messages,
             }
-            sub_lang = obj.get("sub_lang")
-            if isinstance(sub_lang, str) and sub_lang.strip():
-                rec["sub_lang"] = sub_lang.strip()
+            for meta_k in ("sub_lang", "sub_type", "turn_pattern"):
+                mv = obj.get(meta_k)
+                if isinstance(mv, str) and mv.strip():
+                    rec[meta_k] = mv.strip()
             tools = _extract_record_tools(obj)
             if tools:
                 rec["tools"] = tools
@@ -976,8 +1015,9 @@ def run_self_calib(
                 "finish_reason": finish_reason,
                 "messages": [*prompt_rec["messages"], asst_msg],
             }
-            if "sub_lang" in prompt_rec:
-                out_rec["sub_lang"] = prompt_rec["sub_lang"]
+            for meta_k in ("sub_lang", "sub_type", "turn_pattern"):
+                if meta_k in prompt_rec:
+                    out_rec[meta_k] = prompt_rec[meta_k]
             if "tools" in prompt_rec:
                 out_rec["tools"] = prompt_rec["tools"]
             return prompt_rec["id"], out_rec, None, is_nat_eos
@@ -1143,7 +1183,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--prompts",
         default=None,
-        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 1,200-prompt 6-domain seed bank)",
+        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 1,296-prompt 6-domain seed bank)",
     )
     p.add_argument(
         "--preset",

@@ -112,29 +112,42 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
 
 
 def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
-    """Bundled 1,200-seed bank satisfies exact 6-domain balance, 7 code langs (<=15%), 10 human langs (18 each),
-    100% native OpenAI tools schemas, prefix balance, and 0 overlap vs default_eval + default_calib (with planted controls)."""
+    """Bundled 1,296-seed bank satisfies exact 6-domain balance (incl. 96 multi-turn role:tool prefixes),
+    7 code langs (<=15%), 10 human langs (18 each), 100% native OpenAI tools schemas, prefix balance,
+    and 0 overlap vs default_eval + default_calib (with planted controls)."""
     seeds = sc.load_prompt_seeds()
-    assert len(seeds) == 1200
+    assert len(seeds) == 1296
     ids = [s["id"] for s in seeds]
     assert len(ids) == len(set(ids))
 
     gz_size = sc.DEFAULT_SEEDS_PATH.stat().st_size
     assert 100_000 <= gz_size <= 400_000, f"unexpected compressed seed bank size: {gz_size} bytes"
 
-    # Every seed MUST end on a user prompt (zero trailing answers; at most the 2 original multi-turn follow-ups)
-    multi_turn = 0
+    # Every seed MUST end on a user or tool prompt prefix (zero trailing assistant answers)
+    non_tool_multi = 0
+    tool_multi = 0
     for s in seeds:
         assert len(s["messages"]) >= 1
-        assert s["messages"][-1]["role"] == "user", f"seed {s['id']} ends on non-user turn {s['messages'][-1]['role']!r}"
-        if len(s["messages"]) > 1:
-            multi_turn += 1
-    assert multi_turn <= 2, f"unexpected multi-turn seed count: {multi_turn}"
+        last_role = s["messages"][-1]["role"]
+        if s["category"] == "tools" and len(s["messages"]) > 1:
+            assert last_role == "tool", f"multi-turn tool seed {s['id']} ends on {last_role!r}"
+            assert any(
+                m["role"] == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 1
+                for m in s["messages"]
+            ), f"multi-turn tool seed {s['id']} missing assistant tool_calls"
+            assert s["messages"][-1].get("tool_call_id") and s["messages"][-1].get("name")
+            tool_multi += 1
+        else:
+            assert last_role == "user", f"seed {s['id']} ends on non-user turn {last_role!r}"
+            if len(s["messages"]) > 1:
+                non_tool_multi += 1
+    assert non_tool_multi <= 2, f"unexpected non-tool multi-turn seed count: {non_tool_multi}"
+    assert tool_multi == 96, f"expected 96 multi-turn role:tool seeds, got {tool_multi}"
 
     cats = Counter(s["category"] for s in seeds)
     assert dict(cats) == {
         "code": 240,
-        "tools": 240,
+        "tools": 336,
         "math": 180,
         "multilingual": 180,
         "chat": 180,
@@ -153,11 +166,13 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     assert set(multi_langs.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
     assert all(v == 18 for v in multi_langs.values()), f"unbalanced multilingual counts: {multi_langs}"
 
-    # Every tools prompt carries genuine multi-tool OpenAI function schemas and zero legacy <tools> XML
+    # Every tools prompt carries genuine OpenAI function schemas (1-turn: >=2 tools, multi-turn: >=1 tool)
+    # and zero legacy <tools> XML
     tool_seeds = [s for s in seeds if s["category"] == "tools"]
     for s in tool_seeds:
         tools = s.get("tools")
-        assert isinstance(tools, list) and len(tools) >= 2
+        min_tools = 1 if len(s["messages"]) > 1 else 2
+        assert isinstance(tools, list) and len(tools) >= min_tools
         for t in tools:
             assert t.get("type") == "function"
             fn = t.get("function")
@@ -496,7 +511,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
     assert len(tool_recs) == 4
     for tr in tool_recs:
         assert tr["finish_reason"] == "tool_calls"
-        assert isinstance(tr.get("tools"), list) and len(tr["tools"]) >= 2
+        assert isinstance(tr.get("tools"), list) and len(tr["tools"]) >= 1
         asst = tr["messages"][-1]
         assert asst["role"] == "assistant"
         assert isinstance(asst.get("tool_calls"), list) and len(asst["tool_calls"]) == 1
@@ -860,5 +875,135 @@ def test_bundled_corpora_no_secret_patterns():
                     assert pat.search(line) is None, f"secret pattern {pat.pattern!r} matched {name}:{lineno}"
         checked += 1
     assert checked == 3
+
+
+def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp_path: Path):
+    """load_prompt_seeds() preserves assistant tool_calls (OpenAI JSON-string arguments), tool_call_id, name,
+    and tools across 3-turn and 5-turn role:tool prefixes, forwards them intact to /v1/chat/completions,
+    and ingests them cleanly (with planted-fault RED control proving stripping fails)."""
+    all_seeds = sc.load_prompt_seeds()
+    mt_seeds = [s for s in all_seeds if s["category"] == "tools" and len(s["messages"]) > 1]
+    assert len(mt_seeds) == 96
+
+    def _check_mt_invariants(recs: list[dict[str, Any]]) -> None:
+        assert len(recs) > 0
+        for rec in recs:
+            assert isinstance(rec.get("tools"), list) and len(rec["tools"]) >= 1
+            msgs = rec["messages"]
+            asst_tc = [m for m in msgs if m["role"] == "assistant" and m.get("tool_calls")]
+            tool_obs = [m for m in msgs if m["role"] == "tool"]
+            assert len(asst_tc) >= 1, f"{rec['id']}: missing assistant tool_calls"
+            assert len(tool_obs) >= 1, f"{rec['id']}: missing role:tool observations"
+            seen_call_ids: set[str] = set()
+            for am in asst_tc:
+                for tc in am["tool_calls"]:
+                    assert isinstance(tc["function"]["arguments"], str)
+                    json.loads(tc["function"]["arguments"])
+                    seen_call_ids.add(tc["id"])
+            for tm in tool_obs:
+                assert tm.get("tool_call_id") in seen_call_ids, f"{rec['id']}: missing/mismatched tool_call_id"
+                assert isinstance(tm.get("name"), str) and tm["name"].strip(), f"{rec['id']}: missing tool name"
+
+    # 1. All 96 bundled multi-turn tool seeds satisfy every invariant!
+    _check_mt_invariants(mt_seeds)
+    has_3turn = any(len(s["messages"]) == 3 for s in mt_seeds)
+    has_5turn = any(len(s["messages"]) == 5 for s in mt_seeds)
+    assert has_3turn and has_5turn
+
+    # 2. Custom seed with dict function.arguments is serialized to OpenAI JSON-string cleanly
+    custom_p = tmp_path / "mt_dict_args.jsonl"
+    sample_5t = next(s for s in mt_seeds if len(s["messages"]) == 5)
+    sample_3t = next(s for s in mt_seeds if len(s["messages"]) == 3)
+    dict_arg_rec = json.loads(json.dumps(sample_3t))
+    dict_arg_rec["id"] = "custom_dict_args"
+    dict_arg_rec["messages"][1]["tool_calls"][0]["function"]["arguments"] = {"sku": "SKU-1", "qty": 3}
+    custom_p.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in (sample_3t, sample_5t, dict_arg_rec)) + "\n",
+        encoding="utf-8",
+    )
+    loaded_custom = sc.load_prompt_seeds(custom_p)
+    _check_mt_invariants(loaded_custom)
+    assert loaded_custom[2]["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"sku": "SKU-1", "qty": 3}'
+
+    # 3. End-to-end HTTP forwarding through run_self_calib -> fitq.text.ingest preserves all turns & metadata
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _mt_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        seen_payloads.append(payload)
+        msgs = payload["messages"]
+        assert msgs[-1]["role"] == "tool"
+        assert msgs[-1].get("tool_call_id") and msgs[-1].get("name")
+        assert any(m["role"] == "assistant" and m.get("tool_calls") for m in msgs)
+        return 200, {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Based on the tool results above, here is the verified summary and next action.",
+                    },
+                }
+            ]
+        }
+
+    out_gz = tmp_path / "mt_out.jsonl.gz"
+    with _MockOpenAIServer(_mt_handler) as srv:
+        summ = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-bf16",
+            out_path=out_gz,
+            prompts_path=custom_p,
+            count=3,
+            concurrency=2,
+            external_anchor=0.0,
+            no_thinking_toggle=True,
+        )
+    assert summ["accepted"] == 3 and summ["wrote_output"] is True
+    assert len(seen_payloads) == 3
+
+    written = _read_jsonl_gz(out_gz)
+    assert len(written) == 3
+    for wrec in written:
+        assert wrec["messages"][-1]["role"] == "assistant"
+        assert any(m["role"] == "tool" and m.get("tool_call_id") and m.get("name") for m in wrec["messages"])
+        assert any(m["role"] == "assistant" and m.get("tool_calls") for m in wrec["messages"][:-1])
+
+    # Feed into fitq.text.ingest with strict chat-template renderer
+    tok = _IngestToolsTok()
+    ing = ingest.ingest_calibration_text(
+        [str(out_gz)],
+        tmp_path,
+        tmp_path / "mt_ingested",
+        rows=3,
+        seq_len=64,
+        tokenizer=tok,
+    )
+    assert ing["manifest"]["rows"] == 3
+    assert tok.tools_rendered >= 3
+
+    # 4. Planted-fault RED control: stripping tool_calls / tool_call_id / name MUST fail invariants!
+    def _legacy_strip_loader(recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        broken = []
+        for r in recs:
+            msgs_b = [
+                {"role": m["role"], "content": m["content"]}
+                for m in r["messages"]
+                if str(m.get("content", "")).strip()
+            ]
+            broken.append({**r, "messages": msgs_b})
+        return broken
+
+    with pytest.raises(AssertionError, match="missing assistant tool_calls"):
+        _check_mt_invariants(_legacy_strip_loader([sample_5t]))
+
+    # Stripping only tool_call_id / name on role:tool also trips RED
+    stripped_meta = json.loads(json.dumps(sample_5t))
+    for m in stripped_meta["messages"]:
+        if m["role"] == "tool":
+            m.pop("tool_call_id", None)
+            m.pop("name", None)
+    with pytest.raises(AssertionError, match="tool_call_id"):
+        _check_mt_invariants([stripped_meta])
+
 
 
