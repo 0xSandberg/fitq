@@ -96,3 +96,11 @@ pytest tests/test_pmfast32_fast.py tests/test_pmsplit_fast.py -v
 - **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
 - **Honest verification labels:** Clearly state whether a new model plugin was tested on real safetensors headers + synthetic checkpoints or on a full-scale checkpoint run.
 - **Format stability:** Do not change the binary layout or decoder math in `FORMAT.md` without matching updates to the C99 reference decoder, `reader2/`, and `vectors/`.
+
+### New Model Family PRs
+
+When contributing a new FITQ model family (`fitq/format/models/<family>.json` and optional `fitq/convert/families/<family>.py`), please include:
+
+- **Unit test:** Covers config detection and disambiguation, tensor role classification (including refusing an invalid tensor), and forward-pass / carry-state parity on a tiny synthetic model.
+- **Integrity receipt:** `fitq verify` output on a real converted checkpoint.
+- **Quality evidence:** `fitq eval` summary numbers (PPL/KL vs BF16) or a link to the converted checkpoint.
