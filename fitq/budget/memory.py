@@ -839,8 +839,8 @@ def estimate_conversion_resources(
     max_layer_params: int,
     max_linear_dim: int,
     is_moe: bool,
-    quality: str = "standard",
-    calib_rows: int = 128,
+    quality: str = "max",
+    calib_rows: int | None = None,
     seq_len: int = 2048,
     calib_bs: int = 8,
     total_params: int = 0,
@@ -850,6 +850,7 @@ def estimate_conversion_resources(
     has_history: bool = False,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and transient scratch disk (GB) for conversion (D4)."""
+    eff_calib_rows = int(calib_rows) if calib_rows is not None else (256 if (not is_moe and quality == "max") else 128)
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
     eff_hc = max(1, int(hc_mult))
     base_hidden = max(int(hidden_size), 1024)
@@ -878,7 +879,7 @@ def estimate_conversion_resources(
 
     # Host RAM: layer staging + pinned buffers + hidden-state row chunk + Python/torch overhead
     # (Looped auto_sensitivity spills clean history >2 GiB to disk, keeping per-shard host RAM bounded!)
-    hidden_stream_gib = (calib_rows * seq_len * carry_width * 2.0) / float(GIB)
+    hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
     loop_sens_extra = 2.0 if (is_looped and quality == "max") else 0.0
     host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
 
@@ -887,16 +888,16 @@ def estimate_conversion_resources(
     # gradient files of width W = D * carry_mult.
     if twosided:
         if uses_history:
-            hout_disk_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * calib_rows * seq_len * 2.0 * 1.25) / float(GB)
+            hout_disk_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
         else:
-            hout_disk_gb = ((eff_apps + 3) * calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
+            hout_disk_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
     else:
         hout_disk_gb = 0.0
-    conv_stream_gb = (2.0 * calib_rows * seq_len * carry_width * 2.0) / float(GB)
+    conv_stream_gb = (2.0 * eff_calib_rows * seq_len * carry_width * 2.0) / float(GB)
     # Live-P1: Looped convert saves early-pass per-application activation/capture files under work/loop/
     # (sum(max(0, p - 1)) == eff_apps - n_layers early passes * rows * seq_len * D * 2 B).
     loop_early_gb = (
-        (max(0, eff_apps - int(n_layers)) * calib_rows * seq_len * base_hidden * 2.0) / float(GB)
+        (max(0, eff_apps - int(n_layers)) * eff_calib_rows * seq_len * base_hidden * 2.0) / float(GB)
         if is_looped
         else 0.0
     )

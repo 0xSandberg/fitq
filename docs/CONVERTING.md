@@ -104,22 +104,20 @@ fitq eval \
 ---
 
 ### Scenario 2 — Careful Production Conversion (Dense Model, Custom Calibration)
-**When to use:** You want high accuracy for daily use or publishing. Uses `--quality standard` (the default: two-sided block LDLQ with `H_out` output-sensitivity statistics) and your own multi-domain calibration data.
+**When to use:** You want high accuracy for daily use or publishing. Default `--quality max` runs sensitivity-guided mixed-width allocation, two-sided block LDLQ with `H_out`, `2x` search effort, and `256` dense calibration rows; pass `--quality standard` explicitly if you want a quicker two-sided run (`128` rows, `1x` effort, no sensitivity scan).
 
 ```bash
 # 1. Plan with exact size target (or --bpw)
 fitq plan --model /models/Llama-3.3-70B-Instruct --bpw 4.0
 
-# 2. Quantize with domain-weighted calibration data across available GPUs
+# 2. Quantize with domain-weighted calibration data across available GPUs (uses --quality max by default; pass --quality standard for a quicker 1x/128-row run)
 fitq quantize \
   --model /models/Llama-3.3-70B-Instruct \
   --text code=./calib/code.jsonl \
   --text chat=./calib/chat.jsonl \
   --text math=./calib/math.jsonl \
   --domain-weights code=0.4,chat=0.35,math=0.25 \
-  --calib-rows 128 --seq-len 2048 \
   --bpw 4.0 \
-  --quality standard \
   --gpus auto \
   --out ./Llama-3.3-70B-FITQ-4.0bpw
 
@@ -129,7 +127,7 @@ fitq eval \
   --quant ./Llama-3.3-70B-FITQ-4.0bpw \
   --text ./heldout/eval_mix.jsonl \
   --rows 32 --seq-len 2048 \
-  --out ./eval_standard.json
+  --out ./eval_max.json
 ```
 
 ---
@@ -144,12 +142,11 @@ fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q
 # 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
 fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 
-# 3. Quantize directly to that VRAM + context target (--quality max recommended for MoE/hybrid models)
+# 3. Quantize directly to that VRAM + context target (uses --quality max by default; pass --quality standard or --quality fast for quicker runs)
 fitq quantize \
   --model Qwen/Qwen3-30B-A3B \
   --text ./calib.jsonl \
   --vram 24G --cards 1 --context 64k --kv-dtype q8 \
-  --quality max \
   --out ./Qwen3-30B-A3B-FITQ-24G-64K
 ```
 
@@ -160,7 +157,7 @@ fitq quantize \
 ---
 
 ### Scenario 4 — Maximum Quality on a Mixture-of-Experts (MoE) or Hybrid Model
-**When to use:** **`--quality max` is recommended for all MoE and hybrid (linear-attention/SSM + full-attention) models**, especially at `2.8–4.5 bpw`, so every bit lands where it reduces output distortion most.
+**When to use:** **`--quality max` is now the default** for `fitq plan` and `fitq quantize`, giving every MoE and hybrid (linear-attention/SSM + full-attention) model full sensitivity-guided mixed-width allocation, two-sided Hessians, and `2x` search effort automatically — especially valuable at `2.8–4.5 bpw`, where every bit lands where it reduces output distortion most. (Pass `--quality standard` or `--quality fast` if you want to opt down for quicker runs.)
 
 `--quality max` automatically inserts a split **sensitivity scan** before conversion:
 - It runs a **fast `32`-row FP32 KL probe** across your calibration domains to measure real per-layer and per-sublayer sensitivity (separating attention/linear-attention from MLP/MoE blocks so hybrid layers never distort each other's bit budgets).
@@ -287,7 +284,7 @@ When you run `fitq quantize`, it executes up to 6 resumable stages inside `<out>
 
 1. **`ingest`** — Tokenizes your `--text` sources using the model's own tokenizer (and chat template for `messages` JSONL), packs fixed-length rows (`--calib-rows` × `--seq-len`), and saves `calib/tokens.pt` + `manifest.json`.
 2. **`plan`** — Reads headers and builds the mixed-width map (`widthmap.json`).
-3. **`sensitivity`** *(only with `--quality max`; recommended for MoE and hybrid models)* — Runs a fast `32`-row layer-by-layer KL sensitivity probe over your calibration text paired with an automatic clean MoE routing pass (`--route-rows auto`) to measure per-layer, per-sublayer, and per-expert damage, then re-solves the mixed-width map using real measured sensitivity.
+3. **`sensitivity`** *(enabled by default via `--quality max` on mixed-width targets; skipped with `--quality standard` / `--quality fast`, precomputed `--sensitivity DIR`, or fixed `--bits`/`--width-map`)* — Runs a fast `32`-row layer-by-layer KL sensitivity probe over your calibration text paired with an automatic clean MoE routing pass (`--route-rows auto`) to measure per-layer, per-sublayer, and per-expert damage, then re-solves the mixed-width map using real measured sensitivity.
 4. **`hout`** *(skipped with `--quality fast`)* — Runs chunked backward passes on the unquantized model to compute output-sensitivity matrices (`H_out` — measuring how strongly each layer's outputs affect final next-token probabilities). Automatically scales across `--gpus` if multiple cards are provided.
 5. **`convert`** — Streams each decoder layer onto GPU one at a time, collects input-activation matrices (`H_in`) and MoE coverage activations, runs CUDA trellis search + error-feedback LDLQ rounding, quantizes `lm_head` and `embed_tokens`, copies exact tensors (norms, routers, biases), and assembles `<out>/model.fitq`.
 6. **`verify`** — Runs full `fitq verify` on `<out>`. Only after **every** hash, scale, and format check passes does `fitq quantize` write `model.fitq.sha256` and delete `<out>.work`.
@@ -352,9 +349,9 @@ fitq eval \
 ```
 
 ### How Much Calibration Text Do You Need?
-- **Auto sizing (`--calib-rows auto`, default):** `128` rows × `2,048` tokens (`262,144` tokens) for dense `fast`/`standard` and MoE base rows; `256` rows for dense `--quality max`.
-- **Automatic MoE coverage pool (`--coverage auto` + `--coverage-rows auto` + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `300`-prompt `fitq self-calib --preset standard` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset moe`).
-- **On-policy self-calibration (`fitq self-calib`):** The bundled v3 6-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`1,200`-prompt seed bank** (6 domains, 7 coding languages, 10 human languages, 100% native OpenAI `tools` schemas) and **`--preset standard` (`300`, default) / `--preset max` (`600`) / `--preset moe` (`1200`)** (or explicit `--count N`, mutually exclusive with `--preset`).
+- **Auto sizing (`--calib-rows auto`, default):** `256` rows for dense default `--quality max`; `128` rows × `2,048` tokens (`262,144` tokens) for dense `--quality standard`/`fast` and MoE base rows.
+- **Automatic MoE coverage pool (`--coverage auto` + `--coverage-rows auto` + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `600`-prompt `fitq self-calib` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset moe`).
+- **On-policy self-calibration (`fitq self-calib`):** The bundled v3 6-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`1,200`-prompt seed bank** (6 domains, 7 coding languages, 10 human languages, 100% native OpenAI `tools` schemas) and **`--preset max` (`600`, default) / `--preset standard` (`300`) / `--preset moe` (`1200`)** (or explicit `--count N`, mutually exclusive with `--preset`).
   > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
@@ -442,14 +439,14 @@ FITQ Held-Out Evaluation Report
 | `--out` | *(required)* | Output FITQ model folder |
 | `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`) |
 | `--text` | Bundled 6-domain corpus (offline) | Calibration source (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
-| `--quality` | `standard` | `fast` (one-sided `H_in` only) \| `standard` (two-sided `H_in` + `H_out`) \| `max` (+ fast 32-row KL sensitivity & auto-scaled MoE routing pass; recommended for MoE and hybrid models) |
+| `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
 | `--gpus` | single `cuda` | `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--cards` / `--tp-safe` | `1` | Serving GPU count / multi-GPU tensor-parallel Hadamard block alignment |
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
 | `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
 | `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
 | `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
-| `--calib-rows` / `--seq-len` | `auto` / `2048` | Packed calibration shape (`auto` = `128` dense `fast`/`standard` & MoE base, `256` dense `max`) |
+| `--calib-rows` / `--seq-len` | `auto` / `2048` | Packed calibration shape (`auto` = `256` dense `max` [default], `128` dense `standard`/`fast` & MoE base) |
 | `--coverage-rows` | `auto` | Extra MoE coverage pool rows (`auto` scales from expert count, `top_k`, and hidden size) |
 | `--no-coverage-pad` | off (auto-pad ON) | MoE only: refuse instead of topping up missing extra coverage rows from bundled `default_calib` when custom `--text` is short |
 | `--no-stitch` | off | Refuse stitched multi-doc calibration rows (require 100% unbroken single-document windows) |
@@ -485,7 +482,7 @@ FITQ Held-Out Evaluation Report
 | `ninja is required to load C++ extensions` | `ninja` binary not on `PATH` | Reinstall with `pip install -e ".[cuda]"` (FITQ auto-discovers `ninja.BIN_DIR` when installed). |
 | Resume refused (`signature mismatch`) | Changed flags, bit budget, or `--text` with an existing `<out>.work` | Re-run with the exact original arguments to resume, or point `--out` / `--work` to a new directory. |
 | Out of host RAM during `hout` (output-sensitivity pass) | Too many calibration rows buffered on CPU | Reduce `--calib-rows` (e.g. `64`) or `--seq-len` (e.g. `1024`), or use `--quality fast`. |
-| High KL or high-confidence flips on `fitq eval` | Too few bits for model size, or mismatched calibration text | Increase `--bpw` by `0.3–0.5`, switch to `--quality max`, and supply domain-matched `--text`. |
+| High KL or high-confidence flips on `fitq eval` | Too few bits for model size, or mismatched calibration text | Increase `--bpw` by `0.3–0.5`, ensure `--quality max` (default) is active, and supply domain-matched `--text`. |
 
 ---
 

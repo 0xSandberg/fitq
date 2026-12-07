@@ -1631,7 +1631,7 @@ def generate(
     alloc: str = "fast",
     sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None,
-    quality: str = "standard",
+    quality: str = "max",
     per_expert: bool | None = None,
     per_expert_beta: float = 0.35,
     per_expert_max_weight: float = 0.7,

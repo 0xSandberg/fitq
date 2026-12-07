@@ -152,7 +152,7 @@ fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 32k
 ### 2. Quantize a model end-to-end
 
 ```bash
-# Quick start: 4.0 bpw using the bundled offline 6-domain calibration corpus (zero flags needed)
+# Quick start: 4.0 bpw at default maximum quality using the bundled offline 6-domain calibration corpus
 fitq quantize --model Qwen/Qwen3-8B --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
 
 # Fit a specific VRAM budget + context length with custom calibration data
@@ -162,21 +162,20 @@ fitq quantize \
   --vram 24G --cards 1 --context 64k \
   --out ./My-MoE-FITQ
 
-# Recommended for MoE and hybrid models (--quality max): fast 32-row KL sensitivity + automatic clean routing pass
+# Multi-GPU MoE quantization with weighted domains (uses --quality max by default: 32-row KL sensitivity + clean routing pass + 2x effort)
 fitq quantize \
   --model /path/to/My-MoE-Model \
   --text code=./code.jsonl --text chat=./chat.jsonl \
   --bpw 3.9 \
-  --quality max \
   --gpus auto \
   --out ./My-MoE-FITQ-3.9bpw
 ```
 
 Key options:
 - **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
-- **Quality tiers (`--quality`):** `fast` (one-sided `H_in`), `standard` *(default, two-sided `H_in` + `H_out`)*, or **`max` *(recommended for MoE and hybrid models)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.7 × max + 0.3 × mean` across domains) paired with an automatic clean MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, and automatically sets `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired).
+- **Quality tiers (`--quality`):** **`max` *(default)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.7 × max + 0.3 × mean` across domains) paired with an automatic clean MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, two-sided `H_in` + `H_out` Hessians, and `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired; omitting `--quality` with fixed `--bits` or `--width-map` resolves cleanly to fixed-width two-sided Hessians + `2x` effort without a sensitivity scan). Opt down for quicker runs with **`--quality standard`** (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) or **`--quality fast`** (one-sided `H_in` only, `1x` effort).
 - **Fast exact Hessian math:** uses single-pass exact FP64 reverse Cholesky (`FITQ_HINV_MODE=auto|fp64|stock`, `~2×` faster than 3-pass Cholesky) and exact IEEE FP32 lower-triangle Triton SYRK (`FITQ_SYRK=auto|triton|torch`) automatically when available for faster quantization with zero precision loss.
-- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v3 6-domain calibration corpus** (`3,351` records, `~6.4M–7.0M` permissive-license tokens, `1,191` unbroken `≥ 2,048`-token documents and `113+` `8K–16K` long documents across `code` [7 balanced languages], `tools` [600/600 native OpenAI schemas], `math`, `multilingual` [10 balanced languages], `chat`, and `structured` with automatic MoE coverage sizing). When a custom `--text` (such as a `300`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
+- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v3 6-domain calibration corpus** (`3,351` records, `~6.4M–7.0M` permissive-license tokens, `1,191` unbroken `≥ 2,048`-token documents and `113+` `8K–16K` long documents across `code` [7 balanced languages], `tools` [600/600 native OpenAI schemas], `math`, `multilingual` [10 balanced languages], `chat`, and `structured` with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
 - **Resumable:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts, or `--low-disk` on tight storage to delete each `work/layers/*.pt` checkpoint right after copying it into `model.fitq` at the cost of disabling crash-resume during final assembly).
 - **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
 
@@ -191,16 +190,15 @@ Key options:
 fitq self-calib \
   --base-url http://127.0.0.1:8000/v1 \
   --model Qwen/Qwen3-8B \
-  --preset standard \
   --temperature 0.7 --top-p 0.8 --top-k 20 \
   --out ./my_self_calib.jsonl.gz
 
-# Feed directly into fitq quantize (on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
-fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --quality max --out ./Qwen3-8B-FITQ-4.0bpw
+# Feed directly into fitq quantize (defaults to --quality max; on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
+fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
 ```
 
 Key flags:
-- `--preset standard|max|moe`: `standard` *(default when neither `--preset` nor `--count` is given)* = **`300`** prompts (covers dense `standard` `128` rows + MoE `128` base rows), `max` = **`600`** prompts (covers dense `--quality max` `256` rows), `moe` = **`1200`** prompts (covers full MoE `128` base + `384` coverage = `1.05M+` tokens on its own); or pass an explicit `--count N` (cannot be combined with `--preset`).
+- `--preset max|standard|moe`: **`max` *(default when neither `--preset` nor `--count` is given)*** = **`600`** prompts (covers dense default `--quality max` `256` rows + MoE `128` base rows), `standard` = **`300`** prompts (covers dense `--quality standard` `128` rows + MoE `128` base rows), `moe` = **`1200`** prompts (covers full MoE `128` base + `384` coverage = `1.05M+` tokens on its own); or pass an explicit `--count N` (cannot be combined with `--preset`).
 - `--concurrency`, `--max-tokens`, `--thinking-mix` (`50,20,10,20` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.20`), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
 
 ### 4. Verify integrity, measure held-out quality & convert a drafter

@@ -238,8 +238,8 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
 
 
 def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
-    """--preset standard|max|moe maps to 300|600|1200 (default standard=300), and combining --preset + --count refuses."""
-    assert sc.resolve_prompt_count() == (300, "standard")
+    """--preset max|standard|moe maps to 600|300|1200 (default max=600), and combining --preset + --count refuses."""
+    assert sc.resolve_prompt_count() == (600, "max")
     assert sc.resolve_prompt_count(preset="standard") == (300, "standard")
     assert sc.resolve_prompt_count(preset="max") == (600, "max")
     assert sc.resolve_prompt_count(preset="moe") == (1200, "moe")
@@ -263,7 +263,8 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
     assert rc_conflict == 2
     assert "cannot combine --preset" in err
 
-    # CLI with --preset standard on a 4-prompt custom file records preset='standard' & requested_count=300
+    # CLI with omitted --preset/--count defaults to preset='max' & requested_count=600;
+    # explicit --preset standard records preset='standard' & requested_count=300.
     prompts_file = tmp_path / "p4.jsonl"
     prompts_file.write_text(
         "\n".join(
@@ -277,8 +278,19 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
     def _ok_handler(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
         return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Clean complete reply."}}]}
 
+    rep_def_p = tmp_path / "preset_def_rep.json"
     rep_p = tmp_path / "preset_rep.json"
     with _MockOpenAIServer(_ok_handler) as srv:
+        rc_def = cli.main([
+            "self-calib",
+            "--base-url", srv.base_url,
+            "--model", "m",
+            "--prompts", str(prompts_file),
+            "--out", str(tmp_path / "preset_def_out.jsonl.gz"),
+            "--external-anchor", "0.0",
+            "--report-json", str(rep_def_p),
+        ])
+        assert rc_def == 0
         rc_ok = cli.main([
             "self-calib",
             "--base-url", srv.base_url,
@@ -290,6 +302,10 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
             "--report-json", str(rep_p),
         ])
         assert rc_ok == 0
+    rep_def = json.loads(rep_def_p.read_text(encoding="utf-8"))
+    assert rep_def["preset"] == "max"
+    assert rep_def["requested_count"] == 600
+    assert rep_def["accepted"] == 4
     rep = json.loads(rep_p.read_text(encoding="utf-8"))
     assert rep["preset"] == "standard"
     assert rep["requested_count"] == 300

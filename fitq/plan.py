@@ -71,10 +71,12 @@ def add_targeting_arguments(
     g_hw.add_argument("--bpw", type=float, default=None,
                       help="Target average bits per weight (2.0..8.0; mixed-width FITQ auto-allocation)")
 
-    g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default="standard",
-                       help="Calibration quality tier: fast (one-sided), standard (default two-sided), "
-                            "max (standard + 2x search effort + fast 32-row KL sensitivity & auto-scaled clean MoE "
-                            "routing pass; recommended for MoE and hybrid models)")
+    g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default=None,
+                       help="Calibration quality tier: max (default — two-sided Hessians + 2x search effort + "
+                            "fast 32-row KL sensitivity & auto-scaled clean MoE routing pass; resolves cleanly to "
+                            "fixed-width two-sided + 2x effort with --bits/--width-map), "
+                            "standard (two-sided Hessians, 1x effort, no sensitivity scan), "
+                            "fast (one-sided H_in only, 1x effort)")
     g_opt.add_argument("--prefer-speed", action="store_true",
                        help="MoE only: cap always-read non-expert layers at t6 with mild active-read weight (refused on dense)")
 
@@ -114,9 +116,20 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     cards = int(a.cards)
     users = int(a.users)
     tp_safe = int(a.tp_safe) if a.tp_safe is not None else cards
+    quality_explicit = a.quality is not None
+    is_fixed_width = (a.bits is not None) or (getattr(a, "width_map", None) is not None)
+    if quality_explicit:
+        eff_quality = str(a.quality)
+    elif is_fixed_width:
+        # Omitted --quality with fixed --bits or --width-map resolves to fixed-width max quality
+        # (two-sided H_in + H_out, no sensitivity sweep; quantize applies --effort 2x by default).
+        eff_quality = "standard"
+    else:
+        eff_quality = "max"
+
     if a.alloc is not None:
         eff_alloc = a.alloc
-        if a.quality == "max" and a.sensitivity is not None:
+        if eff_quality == "max" and a.sensitivity is not None:
             eff_alloc = "sensitivity"
     elif a.sensitivity is not None:
         eff_alloc = "sensitivity"
@@ -142,7 +155,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "tp_safe": tp_safe,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
-        "quality": a.quality,
+        "quality": eff_quality,
+        "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
         "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
     }
@@ -158,6 +172,11 @@ def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
     spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
     if spec_count > 1:
         raise PlanError("give at most one of --vram, --target-gb, --bpw, or --bits")
+    if opts.get("quality") == "max" and opts.get("bits") is not None:
+        raise PlanError(
+            "--quality max runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
+            "--bits or --width-map (use --quality standard for fixed widths, or target --vram / --target-gb / --bpw with --quality max)"
+        )
     if opts.get("alloc") == "sensitivity" and not opts.get("sensitivity"):
         raise PlanError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
     if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():

@@ -5,7 +5,7 @@
 Runs the unified FITQ pipeline end-to-end with clean hardware-neutral targeting and
 optional multi-GPU orchestration (``--gpus 0,1,...`` / ``--gpus auto``):
   1. ``ingest``      — tokenize & pack plain ``.jsonl`` / ``.txt`` / dir / ``cat=file.jsonl`` / HF dataset (skipped if ``--text`` is already packed)
-  2. ``sensitivity`` — fast 32-row stratified multi-domain KL + auto-scaled clean MoE routing pass (``--quality max`` without precomputed ``--sensitivity``; recommended for MoE and hybrid models; sharded across ``--gpus``)
+  2. ``sensitivity`` — fast 32-row stratified multi-domain KL + auto-scaled clean MoE routing pass (default ``--quality max`` without precomputed ``--sensitivity``; sharded across ``--gpus``)
   3. ``plan_map``    — unified DP + per-expert MoE width-map synthesis (when ``sensitivity`` runs)
   4. ``hout``        — compute output-side Fisher statistics in a clean subprocess with ``CUBLAS_WORKSPACE_CONFIG=:4096:8`` (``--experts off``; sharded via ``--row-range`` across ``--gpus``)
   5. ``convert``     — quantize the checkpoint into a FITQ model folder (``model.fitq`` + tokenizer/configs; MoE lead+workers across ``--gpus``)
@@ -954,7 +954,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=standard+sensitivity+effort 2x)
+    # C6: Quality tier mapping (fast=onesided, standard=twosided, max=standard+sensitivity+effort 2x;
+    # omitted --quality on fixed --bits/--width-map resolves cleanly to fixed-width two-sided + effort 2x)
+    default_fixed_width_max = (not opts["quality_explicit"]) and (opts["bits"] is not None or a.width_map is not None)
     rounding_mode = "onesided" if quality == "fast" else "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
@@ -962,7 +964,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if not eff_effort:
             raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
         effort_auto = False
-    elif quality == "max":
+    elif quality == "max" or default_fixed_width_max:
         eff_effort = "2x"
         effort_auto = True
     else:
@@ -1444,6 +1446,33 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     }
     if auto_map_summary is not None:
         plan["auto_width_map"] = auto_map_summary
+
+    if not opts["quality_explicit"]:
+        eff_str = f"{applied_effort} effort" if applied_effort else "1x effort"
+        if default_fixed_width_max:
+            print(
+                f"[fitq quantize] quality=standard + {eff_str} (default for fixed --bits/--width-map: "
+                f"two-sided Hessians + {eff_str}, no sensitivity scan; "
+                f"pass --quality standard or --quality fast for quicker runs)",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif opts["sensitivity"] is not None:
+            print(
+                f"[fitq quantize] quality=max (default — highest quality: reusing --sensitivity + "
+                f"two-sided Hessians + {eff_str}; "
+                f"pass --quality standard or --quality fast for quicker runs)",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"[fitq quantize] quality=max (default — highest quality: sensitivity allocation + "
+                f"two-sided Hessians + {eff_str}; "
+                f"pass --quality standard or --quality fast for quicker runs)",
+                file=sys.stderr,
+                flush=True,
+            )
     return plan, auto_map_doc
 
 
@@ -1475,7 +1504,7 @@ def parser() -> argparse.ArgumentParser:
     g_exec.add_argument("--gpus", default=None, metavar="SPEC",
                         help="GPUs to convert on: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
     g_exec.add_argument("--calib-rows", type=int, default=None,
-                        help="Base calibration rows to pack from plain text (default: auto — 128 fast/standard & MoE, 256 dense max)")
+                        help="Base calibration rows to pack from plain text (default: auto — 256 dense max [default], 128 dense standard/fast & MoE)")
     g_exec.add_argument("--coverage-rows", type=int, default=None,
                         help="Extra MoE coverage pool rows to pack from plain text (default: auto-sized from expert count)")
     g_exec.add_argument("--seq-len", type=int, default=2048, help="Sequence length per packed calibration row (default: 2048)")
@@ -1491,7 +1520,7 @@ def parser() -> argparse.ArgumentParser:
 
     g_adv.add_argument("--effort", default=None, metavar="EFFORT",
                        help="Search effort label for trellis codes: 1x, 2x, or keep<N> "
-                            "(default: 2x on --quality max, 1x on --quality standard/fast)")
+                            "(default: 2x on default/--quality max, 1x on explicit --quality standard/fast)")
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
     g_adv.add_argument("--hout", default=None, help="Precomputed H_out statistics dir (skips hout stage)")
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,

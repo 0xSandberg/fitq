@@ -61,7 +61,7 @@ PRESET_COUNTS: dict[str, int] = {
     "max": 600,
     "moe": 1200,
 }
-DEFAULT_PRESET = "standard"
+DEFAULT_PRESET = "max"
 DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
 DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
@@ -120,7 +120,7 @@ def resolve_prompt_count(
     """Resolve ``(--preset, --count)`` into ``(prompt_count, resolved_preset_or_None)``.
 
     Refuses combining both ``--preset`` and ``--count`` explicitly. When neither is supplied,
-    defaults to ``--preset standard`` (300 prompts).
+    defaults to ``--preset max`` (600 prompts, matching ``fitq quantize`` default ``--quality max``).
     """
     if preset is not None and count is not None:
         raise SelfCalibError(
@@ -1150,9 +1150,9 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=tuple(PRESET_COUNTS.keys()),
         default=None,
         help=(
-            "Prompt volume preset (cannot be combined with --count; default when neither is given: standard): "
-            "standard=300 (dense standard 128 rows + MoE base 128 rows), "
-            "max=600 (dense --quality max 256 rows), "
+            "Prompt volume preset (cannot be combined with --count; default when neither is given: max): "
+            "max=600 (default — dense --quality max 256 rows + MoE base 128 rows), "
+            "standard=300 (dense --quality standard 128 rows + MoE base 128 rows), "
             "moe=1200 (full MoE 128 base + 384 coverage = 1.05M+ tokens on its own)"
         ),
     )
