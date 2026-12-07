@@ -396,10 +396,16 @@ def _gram_add(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
     only the fp32 summation order differs from 'ieee'."""
     if sums == "ieee" or not _tc_ok(X):
         Xf = X.float()
+        if Xf.is_cuda:
+            from fitq.convert.syrk import _use_triton_for, syrk_mode, triton_syrk
+            if _use_triton_for(Xf, syrk_mode()):
+                acc += triton_syrk(Xf, layout="sym")
+                return
         acc.addmm_(Xf.T, Xf)
         return
     hi, lo = _hilo(X, sums)
-    acc += torch.mm(hi.T, hi, out_dtype=torch.float32)
+    from fitq.convert.syrk import syrk_gram
+    acc += syrk_gram(hi)
     if lo is not None:
         c = torch.mm(hi.T, lo, out_dtype=torch.float32)
         acc += c

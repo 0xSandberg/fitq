@@ -92,11 +92,9 @@ class HessianHooks:
                                            f"weights (a linear whose input is not rows of tokens)")
                     w = w.repeat_interleave(k)
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
-            if X.dtype != torch.float32:
-                Xt = X.T.contiguous()
-                h = _mm32(Xt, Xt)
-            else:
-                h = X.T @ X
+            from fitq.convert.syrk import syrk_gram
+
+            h = syrk_gram(X)
             if name not in self.H:
                 self.H[name] = torch.zeros_like(h, dtype=torch.float64)
                 self.n[name] = 0
@@ -545,8 +543,9 @@ def drop_spill(cap: Path, name: str) -> None:
 
 
 def _gram(X: torch.Tensor) -> torch.Tensor:
-    Xt = X.T.contiguous()
-    return _mm32(Xt, Xt)
+    from fitq.convert.syrk import syrk_gram
+
+    return syrk_gram(X)
 
 
 def down_input(ex, x: torch.Tensor, e: int) -> torch.Tensor:

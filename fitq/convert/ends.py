@@ -45,9 +45,10 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
         nonlocal H, n
         x = arch.final(chunk)
         if use_tc and x.dtype == torch.bfloat16:
-            Xt = x.reshape(-1, D).T.contiguous()
-            H += _mm32(Xt, Xt).double()
-            n += int(Xt.shape[1])
+            from fitq.convert.syrk import syrk_gram
+            X2 = x.reshape(-1, D)
+            H += syrk_gram(X2).double()
+            n += int(X2.shape[0])
         else:
             X = x.reshape(-1, D).double()
             H += X.T @ X
