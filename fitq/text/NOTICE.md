@@ -69,18 +69,19 @@ its `code` and `tools` buckets draw from [`codeparrot/codeparrot-clean`](https:/
 
 ## Self-Calibration Prompt Seed Bank Provenance (`self_calib_seeds.jsonl.gz`)
 
-`self_calib_seeds.jsonl.gz` (1,200 user-prompt-only seeds: `240` code across 7 balanced languages,
-`240` native OpenAI multi-tool prompts, `180` math/STEM, `180` multilingual across 10 balanced
-languages [18 each], `180` chat [incl. 5% safety/refusal], and `180` structured output) combines
-200 original Morrowmake seeds (`Apache-2.0`) with 1,000 prompt-only excerpts (user prompts +
-normalized OpenAI `tools` schemas, zero model answers) drawn strictly from the permissive upstream
-datasets already listed above, audited for zero exact and zero 80-character shingle overlap against
-`default_eval.jsonl.gz`, `default_calib.jsonl.gz`, HumanEval, MBPP, and GSM8K (train + test):
+`self_calib_seeds.jsonl.gz` (1,296 prompt-prefix seeds: `240` code across 7 balanced languages,
+`336` native OpenAI tool prompts [`240` 1-turn + `96` multi-turn 3–5 turn `role: "tool"` prefixes],
+`180` math/STEM, `180` multilingual across 10 balanced languages [18 each], `180` chat [incl. 5%
+safety/refusal], and `180` structured output) combines 296 original Morrowmake seeds (`Apache-2.0`)
+with 1,000 prompt-only excerpts (user prompts + normalized OpenAI `tools` schemas, zero model
+answers) drawn strictly from the permissive upstream datasets already listed above, audited for
+zero exact and zero 80-character shingle overlap against `default_eval.jsonl.gz`,
+`default_calib.jsonl.gz`, HumanEval, MBPP, and GSM8K (train + test):
 
 | Bucket | Upstream Prompt-Only Sources (Zero Answers Included) | Upstream License |
 |---|---|---|
 | `code` | [`m-a-p/CodeFeedback-Filtered-Instruction`](https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction) (`114`), [`ise-uiuc/Magicoder-OSS-Instruct-75K`](https://huggingface.co/datasets/ise-uiuc/Magicoder-OSS-Instruct-75K) (`86`), plus `40` original seeds | Apache-2.0 / MIT |
-| `tools` | [`argilla/apigen-function-calling`](https://huggingface.co/datasets/argilla/apigen-function-calling) (`120`), [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`80`), plus `40` original seeds | CC-BY-4.0 / Apache-2.0 |
+| `tools` | [`argilla/apigen-function-calling`](https://huggingface.co/datasets/argilla/apigen-function-calling) (`120`), [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`80`), plus `40` original 1-turn and `96` original multi-turn `role: "tool"` seeds | CC-BY-4.0 / Apache-2.0 |
 | `math` | [`AI-MO/NuminaMath-CoT`](https://huggingface.co/datasets/AI-MO/NuminaMath-CoT) (`100`, excluding `gsm8k`), [`open-thoughts/OpenThoughts-114k`](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) (`50`), plus `30` original seeds | Apache-2.0 |
 | `multilingual` | [`CohereForAI/aya_dataset`](https://huggingface.co/datasets/CohereForAI/aya_dataset) (`150` = `15` × 10 languages), plus `30` original seeds | Apache-2.0 |
 | `chat` | [`HuggingFaceTB/smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk) (`smol-magpie-ultra`, `104`), [`OpenAssistant/oasst2`](https://huggingface.co/datasets/OpenAssistant/oasst2) (`40`), [`LibrAI/do-not-answer`](https://huggingface.co/datasets/LibrAI/do-not-answer) (`6`), plus `30` original seeds | Apache-2.0 |

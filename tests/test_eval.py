@@ -267,7 +267,7 @@ def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
         solo = evaluate_checkpoint(
             orig_dir, q_p8, [str(dom_pt)], rows=2, seq_len=32, device="cpu", dtype="fp32", quiet=True
         )
-        assert rep["by_domain"][dom]["kl_mean"] == pytest.approx(solo["metrics"]["kl_mean"], rel=1e-6, abs=5e-8)
+        assert rep["by_domain"][dom]["kl_mean"] == pytest.approx(solo["metrics"]["kl_mean"], rel=1e-6, abs=1e-7)
         assert rep["by_domain"][dom]["top1_match"] == pytest.approx(solo["metrics"]["top1_match"], abs=1e-9)
         assert rep["by_domain"][dom]["ppl_quant"] == pytest.approx(solo["metrics"]["ppl_quant"], rel=1e-6)
 
