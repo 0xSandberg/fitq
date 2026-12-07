@@ -1535,7 +1535,13 @@ class _LayerPrefetcher:
 
     @staticmethod
     def _raw_nbytes(raw: dict) -> int:
-        return sum(int(v.numel()) * int(v.element_size()) for v in raw.values() if isinstance(v, torch.Tensor))
+        total = 0
+        for v in raw.values():
+            if isinstance(v, torch.Tensor):
+                total += int(v.numel()) * int(v.element_size())
+            elif hasattr(v, "nbytes"):
+                total += int(v.nbytes)
+        return total
 
     def _is_cached(self, l: int) -> bool:
         return (l in self._vram_cache) or (l in self._raw_cache)

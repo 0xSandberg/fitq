@@ -36,8 +36,10 @@ Not here (refused or not built): the vision tower and the drafter (mtp.safetenso
 from __future__ import annotations
 
 import importlib
+import threading
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,6 +47,8 @@ import torch.nn.functional as F
 from fitq.convert.arch import DecoderArch, pin_router, refuse_empty_buffers, register_family
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.settings import for_model
+
+_CONV_PROBE_LOCK = threading.Lock()
 
 
 def experts_forward_f32(self, hidden_states, top_k_index, top_k_weights):
@@ -200,16 +204,70 @@ class Inkling2LoopArch(DecoderArch):
             raise RuntimeError(f"converter {cv.source_patterns}: {len(d)} outputs, one expected")
         return next(iter(d.values()))
 
-    def _tensor_of(self, names: list) -> torch.Tensor:
-        """the module tensor made from its checkpoint tensors (one renamed tensor, or a converter's inputs)"""
+    def _probe_converter_row_perm(self, cv, src_name: str, shape: tuple[int, ...]) -> tuple[bool, np.ndarray | None]:
+        """Verify whether single-source WeightConverter `cv` is a pure dim=-2 row permutation (e.g. Inkling-2
+        gate/up de-interleave) so packed NVFP4/MXFP8 weights stay compact on host and dequantize on GPU."""
+        if len(shape) not in (2, 3):
+            return False, None
+        n_rows = int(shape[-2])
+        if n_rows <= 0 or n_rows > (1 << 23):
+            return False, None
+        key = (id(cv), len(shape), n_rows)
+        with _CONV_PROBE_LOCK:
+            cache = getattr(self, "_conv_row_perm_cache", None)
+            if cache is None:
+                cache = {}
+                self._conv_row_perm_cache = cache
+            if key in cache:
+                return cache[key]
+        probe_shape = (1, n_rows, 1) if len(shape) == 3 else (n_rows, 1)
+        try:
+            p1 = torch.arange(n_rows, dtype=torch.float32).view(*probe_shape)
+            p2 = p1 + 1024.0
+            o1 = self._convert(cv, {src_name: p1})
+            o2 = self._convert(cv, {src_name: p2})
+            ok = False
+            perm: np.ndarray | None = None
+            if tuple(o1.shape) == probe_shape and tuple(o2.shape) == probe_shape:
+                f1 = o1.reshape(-1).float()
+                f2 = o2.reshape(-1).float()
+                if torch.equal(f2 - f1, torch.full_like(f1, 1024.0)):
+                    idx = f1.to(torch.int64).numpy()
+                    if torch.equal(f1, torch.from_numpy(idx.astype(np.float32))):
+                        ident = np.arange(n_rows, dtype=np.int64)
+                        if np.array_equal(idx, ident):
+                            ok, perm = True, None
+                        elif np.array_equal(np.sort(idx), ident):
+                            ok, perm = True, np.ascontiguousarray(idx, dtype=np.int64)
+        except Exception:
+            ok, perm = False, None
+        with _CONV_PROBE_LOCK:
+            self._conv_row_perm_cache[key] = (ok, perm)
+        return ok, perm
+
+    def _tensor_of(self, names: list, allow_packed: bool = False):
+        """the module tensor made from its checkpoint tensors (one renamed tensor, or a converter's inputs).
+        When ``allow_packed=True``, block-scaled FP4/FP8 weights stay compact as ``PackedBlockFP``."""
+        from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
         cvs = {id(self.conv_of[k]) for k in names if k in self.conv_of}
         if not cvs:
             if len(names) != 1:
                 raise KeyError(f"{names}: several checkpoint tensors renamed to one module tensor")
+            if allow_packed:
+                bfp = self.ck.blockfp(names[0])
+                if bfp is not None and is_packed_blockfp_source(bfp):
+                    return PackedBlockFP.from_block_source(bfp)
             return self.ck.get(names[0])
         if len(cvs) != 1 or len(names) != len([k for k in names if k in self.conv_of]):
             raise KeyError(f"{names}: mixed converters")
-        return self._convert(self.conv_of[names[0]], {k: self.ck.get(k) for k in names})
+        cv = self.conv_of[names[0]]
+        if allow_packed and len(names) == 1:
+            bfp = self.ck.blockfp(names[0])
+            if bfp is not None and is_packed_blockfp_source(bfp):
+                ok, perm = self._probe_converter_row_perm(cv, names[0], bfp.shape)
+                if ok:
+                    return PackedBlockFP.from_block_source(bfp, row_order=perm)
+        return self._convert(cv, {k: self.ck.get(k) for k in names})
 
     def _model_tensor(self, name: str) -> torch.Tensor:
         if name not in self.model_src:
@@ -220,11 +278,11 @@ class Inkling2LoopArch(DecoderArch):
         return [k for v in self.layer_src[l].values() for k in v]
 
     def read_layer(self, l: int, pool=None) -> dict:
-        """layer l's module tensors {module-local name: tensor} (renamed / converted as transformers loads them)"""
+        """layer l's module tensors {module-local name: tensor | PackedBlockFP} (renamed / converted as transformers loads them)"""
         items = list(self.layer_src[l].items())
         if pool is None or len(items) <= 1:
-            return {local: self._tensor_of(names) for local, names in items}
-        futs = {local: pool.submit(self._tensor_of, names) for local, names in items}
+            return {local: self._tensor_of(names, allow_packed=True) for local, names in items}
+        futs = {local: pool.submit(self._tensor_of, names, True) for local, names in items}
         return {local: f.result() for local, f in futs.items()}
 
     # -- layers -----------------------------------------------------------------------------------------------------
@@ -236,9 +294,10 @@ class Inkling2LoopArch(DecoderArch):
         return self.layer_classes[f"{kind}_{'loop' if self.is_loop(l) else 'plain'}"](self.tc, l)
 
     def _fill(self, mod: nn.Module, raw: dict, where: str, keep_name: str = "") -> nn.Module:
-        """mod (meta device) filled from raw (name -> tensor, every parameter and buffer exactly once) in the model
-        dtype, transformers' fp32-kept ones in fp32 (keep_name: the module's own name in the model, for that rule)"""
+        """mod (meta device) filled from raw (name -> tensor or PackedBlockFP, every parameter and buffer exactly once)
+        in the model dtype, transformers' fp32-kept ones in fp32 (keep_name: the module's own name in the model)"""
         from fitq.convert.arch import set_module_tensor
+        from fitq.format.blockfp_gpu import materialize_tensor
         params = dict(mod.named_parameters()) | dict(mod.named_buffers())
         low = self.dtype in (torch.float16, torch.bfloat16)
         filled = set()
@@ -251,7 +310,7 @@ class Inkling2LoopArch(DecoderArch):
             full = f"{keep_name}.{name}" if keep_name else name
             want = ((torch.float32 if low and any(k in full for k in self.keep_fp32) else self.dtype)
                     if p.is_floating_point() else p.dtype)
-            set_module_tensor(mod, name, t.to(want).to(self.dev))
+            set_module_tensor(mod, name, materialize_tensor(t, self.dev, want))
             filled.add(name)
         missing = [n for n in params if n not in filled]
         if missing:

@@ -417,11 +417,31 @@ class Qwen35Arch:
         return self.ck.names(self.layer_prefix(l))
 
     def read_layer(self, l: int, pool=None) -> dict:
-        """layer l's tensors as host copies (Checkpoint.get); pool: a thread pool reading them in parallel pieces
-        (Checkpoint.get_many: the same bytes)"""
+        """layer l's tensors as host copies (Checkpoint.get; block-scaled FP4/FP8 weights staged compactly as
+        PackedBlockFP for chunked GPU-LUT dequantization in build_layer); pool: a thread pool reading in parallel
+        pieces (Checkpoint.get_many: the same bytes)"""
+        from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
         p, names = self.layer_prefix(l), self.layer_names(l)
-        got = self.ck.get_many(names, pool) if pool is not None else [self.ck.get(k) for k in names]
-        return {k[len(p):]: t for k, t in zip(names, got)}
+        plain_names, blk_items = [], []
+        for k in names:
+            bfp = self.ck.blockfp(k)
+            if bfp is not None and is_packed_blockfp_source(bfp):
+                blk_items.append((k, bfp))
+            else:
+                plain_names.append(k)
+        got_plain = (
+            dict(zip(plain_names, self.ck.get_many(plain_names, pool)))
+            if (plain_names and pool is not None)
+            else {k: self.ck.get(k) for k in plain_names}
+        )
+        if blk_items:
+            if pool is not None and len(blk_items) > 1:
+                got_blk = {k: pk for (k, _), pk in zip(blk_items, pool.map(lambda it: PackedBlockFP.from_block_source(it[1]), blk_items))}
+            else:
+                got_blk = {k: PackedBlockFP.from_block_source(bfp) for k, bfp in blk_items}
+        else:
+            got_blk = {}
+        return {k[len(p):]: (got_blk[k] if k in got_blk else got_plain[k]) for k in names}
 
     def new_layer(self, l: int) -> nn.Module:
         """Decoder layer l on the meta device (family hook)."""
@@ -431,6 +451,7 @@ class Qwen35Arch:
         """Forwards replaced after filling (family hook; the experts and router are patched by build_layer)."""
 
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+        from fitq.format.blockfp_gpu import materialize_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
@@ -444,7 +465,7 @@ class Qwen35Arch:
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             dst_dt = self.dtype if p.is_floating_point() else p.dtype
-            set_module_tensor(layer, name, t.to(self.dev, dst_dt))
+            set_module_tensor(layer, name, materialize_tensor(t, self.dev, dst_dt))
             filled.add(name)
         missing = [n for n, _ in layer.named_parameters() if n not in filled]
         if missing:
@@ -664,6 +685,7 @@ class DecoderArch(Qwen35Arch):
     CODE_PATH = "decoder"
 
     def read_layer(self, l: int, pool=None) -> dict:
+        from fitq.format.blockfp_gpu import PackedBlockFP, materialize_tensor
         raw = super().read_layer(l, pool)
         for a, b in (self.st.arch.get("checkpoint_renames") or {}).items():
             raw = {k.replace(a, b): t for k, t in raw.items()}
@@ -671,7 +693,11 @@ class DecoderArch(Qwen35Arch):
         gk = ex["module"] + ".gate_up_proj"
         if ex.get("gate_up_rows", "stacked") != "stacked" and gk in raw:   # e.g. Inkling-2: interleaved gate / up rows
             from fitq.format.blockfp import gate_up_order
-            raw[gk] = raw[gk][:, torch.from_numpy(gate_up_order(raw[gk].shape[1], ex["gate_up_rows"]))].contiguous()
+            order = gate_up_order(raw[gk].shape[1], ex["gate_up_rows"])
+            if isinstance(raw[gk], PackedBlockFP):
+                raw[gk] = raw[gk].with_row_order(order)
+            else:
+                raw[gk] = raw[gk][:, torch.from_numpy(order)].contiguous()
         if ex.get("layout") == "per_expert_checkpoint":
             import re
             rx = re.compile("^" + re.escape(ex["module"]) + r"\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$")
@@ -686,15 +712,43 @@ class DecoderArch(Qwen35Arch):
                 E = len(parts["down"])
                 if any(sorted(p) != list(range(E)) for p in parts.values()):
                     raise KeyError(f"layer {l}: experts of {ex['module']} are not 0..{E - 1} in every kind")
-                raw[ex["module"] + ".gate_up_proj"] = torch.stack(
-                    [torch.cat([parts["gate"][e], parts["up"][e]], 0) for e in range(E)])
-                raw[ex["module"] + ".down_proj"] = torch.stack([parts["down"][e] for e in range(E)])
+                gates = [parts["gate"][e] for e in range(E)]
+                ups = [parts["up"][e] for e in range(E)]
+                downs = [parts["down"][e] for e in range(E)]
+                if all(isinstance(x, PackedBlockFP) for x in gates) and all(isinstance(x, PackedBlockFP) for x in ups):
+                    raw[ex["module"] + ".gate_up_proj"] = PackedBlockFP.concat_rows(
+                        PackedBlockFP.stack_experts(gates),
+                        PackedBlockFP.stack_experts(ups),
+                    )
+                else:
+                    raw[ex["module"] + ".gate_up_proj"] = torch.stack(
+                        [
+                            torch.cat(
+                                [
+                                    materialize_tensor(gates[e], "cpu", torch.float32) if isinstance(gates[e], PackedBlockFP) else gates[e],
+                                    materialize_tensor(ups[e], "cpu", torch.float32) if isinstance(ups[e], PackedBlockFP) else ups[e],
+                                ],
+                                0,
+                            )
+                            for e in range(E)
+                        ]
+                    )
+                if all(isinstance(x, PackedBlockFP) for x in downs):
+                    raw[ex["module"] + ".down_proj"] = PackedBlockFP.stack_experts(downs)
+                else:
+                    raw[ex["module"] + ".down_proj"] = torch.stack(
+                        [materialize_tensor(downs[e], "cpu", torch.float32) if isinstance(downs[e], PackedBlockFP) else downs[e] for e in range(E)]
+                    )
         for dst, srcs in (self.st.arch.get("checkpoint_concat") or {}).items():
             got = [raw.pop(s) for s in srcs if s in raw]
             if got and len(got) != len(srcs):
                 raise KeyError(f"layer {l}: {dst} is the concatenation of {srcs}; the checkpoint has {len(got)} of them")
             if got:
-                raw[dst] = torch.cat(got, 0)
+                got_t = [
+                    materialize_tensor(x, "cpu", torch.float32) if isinstance(x, PackedBlockFP) else x
+                    for x in got
+                ]
+                raw[dst] = torch.cat(got_t, 0)
         return raw
 
     def layer_kwargs(self, B: int, S: int) -> dict:

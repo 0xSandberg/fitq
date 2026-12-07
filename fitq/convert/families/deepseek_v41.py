@@ -951,57 +951,41 @@ class DeepSeekV41Arch(BaseArch):
     def new_layer(self, l: int) -> nn.Module:
         return DeepSeekV41Block(self.tc, l, self.engram_layout)
 
-    def _mxfp4_luts(self) -> tuple[torch.Tensor, torch.Tensor]:
-        # Packed MXFP4 host staging + GPU-LUT dequant adapted from mattbelli's Apache-2.0 upstream speedup patch.
-        cache = getattr(self, "_mxfp4_lut_cache", None)
-        if cache is None or cache[0] != self.dev:
-            from fitq.format import blockfp
-            cache = (
-                self.dev,
-                torch.tensor(blockfp.E2M1, dtype=torch.float32, device=self.dev),
-                torch.tensor(blockfp.E8M0, dtype=torch.float32, device=self.dev),
-            )
-            self._mxfp4_lut_cache = cache
-        return cache[1], cache[2]
-
     def _dequant_mxfp4_batch(self, data_list: list[np.ndarray], scale_list: list[np.ndarray]) -> torch.Tensor:
         """Exact GPU/device dequantization of a batch of MXFP4 matrices -> [B, N, K] in self.dtype."""
-        from fitq.format.blockfp import BlockFPError
-        e2m1, e8m0 = self._mxfp4_luts()
-        u = torch.from_numpy(np.stack(data_list, axis=0)).view(torch.uint8).to(self.dev, non_blocking=True).long()
-        s = torch.from_numpy(np.stack(scale_list, axis=0)).view(torch.uint8).to(self.dev, non_blocking=True).long()
-        B, N, H = u.shape
-        K = 2 * H
-        if K % 32 != 0 or tuple(s.shape) != (B, N, K // 32):
-            raise BlockFPError(
-                f"mxfp4 scale shape {tuple(s.shape)} incompatible with packed weight shape {tuple(u.shape)} (logical {(B, N, K)})"
-            )
-        if bool((s == 255).any()):
-            raise BlockFPError("mxfp4 scale byte is 0xFF (E8M0 NaN)")
-        v = torch.stack((e2m1[u & 15], e2m1[u >> 4]), dim=-1).reshape(B, N, -1, 32)
-        v = v * e8m0[s].unsqueeze(-1)
-        if not bool(torch.isfinite(v).all()):
-            raise BlockFPError(f"mxfp4 dequantized weight contains non-finite values for shape {(B, N, K)}")
-        return v.reshape(B, N, K).to(self.dtype)
+        from fitq.format.blockfp_gpu import dequant_mxfp4_batch
+        return dequant_mxfp4_batch(data_list, scale_list, device=self.dev, dtype=self.dtype)
 
     def read_layer(self, l: int, pool=None) -> dict:
+        from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
         p = self.layer_prefix(l)
         # Skip giant host-side Engram table (engram.embed.weight) so it is NEVER loaded into GPU/RAM!
         names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
 
-        # Fast low-RAM path: keep MXFP4 routed experts in packed uint8 (~6.7 GiB vs ~108.8 GiB fp32) and decode on GPU in build_layer
-        mx_names, plain_names = [], []
+        # Fast low-RAM path: keep MXFP4 routed experts + FP8 dense/MLA/shared weights compact in host RAM and decode on GPU in build_layer
+        mx_names, blk_names, plain_names = [], [], []
         for k in names:
             loc = k[len(p) :]
-            bfp = self.ck.blockfp(k) if rx.match(loc) else None
-            if bfp is not None and bfp.kind == "mxfp4":
+            bfp = self.ck.blockfp(k)
+            if rx.match(loc) and bfp is not None and bfp.kind == "mxfp4":
                 mx_names.append((k, loc, bfp))
+            elif bfp is not None and is_packed_blockfp_source(bfp):
+                blk_names.append((k, loc, bfp))
             else:
                 plain_names.append(k)
 
-        got = self.ck.get_many(plain_names, pool) if pool is not None else [self.ck.get(k) for k in plain_names]
+        got = self.ck.get_many(plain_names, pool) if (plain_names and pool is not None) else [self.ck.get(k) for k in plain_names]
         raw: dict = {k[len(p) :]: t for k, t in zip(plain_names, got)}
+
+        if blk_names:
+            def _rd_blk(item):
+                _k, loc, bfp = item
+                return loc, PackedBlockFP.from_block_source(bfp)
+
+            blk_out = list(pool.map(_rd_blk, blk_names)) if (pool is not None and len(blk_names) > 1) else [_rd_blk(it) for it in blk_names]
+            for loc, pk in blk_out:
+                raw[loc] = pk
 
         if mx_names:
             mx_parts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
@@ -1024,8 +1008,8 @@ class DeepSeekV41Arch(BaseArch):
                 w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")
             }
 
-        # Fallback for non-MXFP4 checkpoints (e.g. BF16/FP32 synthetic tests)
-        parts: dict[str, dict[int, torch.Tensor]] = {}
+        # Fallback for non-MXFP4 checkpoints (e.g. BF16/FP32/FP8/NVFP4/MXFP8 routed experts)
+        parts: dict[str, dict[int, torch.Tensor | PackedBlockFP]] = {}
         for k in [k for k in list(raw) if k != "_mxfp4_experts" and rx.match(k)]:
             m = rx.match(k)
             parts.setdefault(m.group(2), {})[int(m.group(1))] = raw.pop(k)
@@ -1035,12 +1019,25 @@ class DeepSeekV41Arch(BaseArch):
             E = len(parts["w2"])
             if any(sorted(d) != list(range(E)) for d in parts.values()):
                 raise KeyError(f"layer {l}: ffn.experts indices are not 0..{E - 1}")
-            raw["ffn.experts.gate_up_proj"] = torch.stack([torch.cat([parts["w1"][e], parts["w3"][e]], dim=0) for e in range(E)])
-            raw["ffn.experts.down_proj"] = torch.stack([parts["w2"][e] for e in range(E)])
+            w1s = [parts["w1"][e] for e in range(E)]
+            w3s = [parts["w3"][e] for e in range(E)]
+            w2s = [parts["w2"][e] for e in range(E)]
+            if all(isinstance(x, PackedBlockFP) for x in w1s) and all(isinstance(x, PackedBlockFP) for x in w3s):
+                raw["ffn.experts.gate_up_proj"] = PackedBlockFP.concat_rows(
+                    PackedBlockFP.stack_experts(w1s),
+                    PackedBlockFP.stack_experts(w3s),
+                )
+            else:
+                raw["ffn.experts.gate_up_proj"] = torch.stack([torch.cat([w1s[e], w3s[e]], dim=0) for e in range(E)])
+            if all(isinstance(x, PackedBlockFP) for x in w2s):
+                raw["ffn.experts.down_proj"] = PackedBlockFP.stack_experts(w2s)
+            else:
+                raw["ffn.experts.down_proj"] = torch.stack(w2s)
         return raw
 
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         from fitq.convert.arch import set_module_tensor
+        from fitq.format.blockfp_gpu import materialize_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         mx_exp = raw.get("_mxfp4_experts")
         with torch.device("meta"):
@@ -1092,7 +1089,7 @@ class DeepSeekV41Arch(BaseArch):
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             target_dt = torch.float32 if name in self._FP32_PARAMS else self.dtype
-            set_module_tensor(layer, name, t.to(self.dev, target_dt))
+            set_module_tensor(layer, name, materialize_tensor(t, self.dev, target_dt))
             filled.add(name)
         # bias_vl is optional in text-only synthetic checkpoints
         if "ffn.gate.bias_vl" in params and "ffn.gate.bias_vl" not in filled:

@@ -362,9 +362,14 @@ class ErgoArch(BaseArch):
         return ErgoDecoderLayer(self.tc, l)
 
     def read_layer(self, l: int, pool=None) -> dict:
+        from fitq.format.blockfp_gpu import PackedBlockFP
         p = self.layer_prefix(l)
         raw_ckpt = super().read_layer(l, pool)
-        out: dict[str, torch.Tensor] = {}
+        out: dict = {}
+
+        def _t2(val):
+            return val.with_transpose() if isinstance(val, PackedBlockFP) else val.transpose(-2, -1).contiguous()
+
         for k, t in raw_ckpt.items():
             full_k = p + k
             if k == "post_attention_residual.scale":
@@ -377,25 +382,25 @@ class ErgoArch(BaseArch):
                 out["feed_forward.shared_expert_output_norm.weight"] = t
             elif k == "feed_forward.gate_kernel":
                 # Published Ergo gate_kernel is [hidden, num_experts]; transpose to [num_experts, hidden]
-                out["feed_forward.gate.weight"] = t.transpose(-2, -1).contiguous()
+                out["feed_forward.gate.weight"] = _t2(t)
             elif k == "feed_forward.router_bias":
                 out["feed_forward.gate.e_score_correction_bias"] = t
             elif k == "feed_forward.shared_up_proj":
                 # Published Ergo shared_up_proj is [hidden, shared_inter]; transpose to [shared_inter, hidden]
-                out["feed_forward.shared_up_proj.weight"] = t.transpose(-2, -1).contiguous()
+                out["feed_forward.shared_up_proj.weight"] = _t2(t)
             elif k == "feed_forward.shared_down_proj":
                 # Published Ergo shared_down_proj is [shared_inter, hidden]; transpose to [hidden, shared_inter]
-                out["feed_forward.shared_down_proj.weight"] = t.transpose(-2, -1).contiguous()
+                out["feed_forward.shared_down_proj.weight"] = _t2(t)
             elif k == "feed_forward.up_proj":
-                # BF16 checkpoints publish [E, D, I] (transposed); MXFP4/MXFP8 checkpoints publish [E, I, D]
+                # BF16 checkpoints publish [E, D, I] (transposed); MXFP4/MXFP8 checkpoints publish [E, I, D] (kept compact as PackedBlockFP)
                 if self.ck.blockfp(full_k) is None:
-                    out["feed_forward.experts.gate_up_proj"] = t.transpose(-2, -1).contiguous()
+                    out["feed_forward.experts.gate_up_proj"] = _t2(t)
                 else:
                     out["feed_forward.experts.gate_up_proj"] = t
             elif k == "feed_forward.down_proj":
-                # BF16 checkpoints publish [E, I, D] (transposed); MXFP4/MXFP8 checkpoints publish [E, D, I]
+                # BF16 checkpoints publish [E, I, D] (transposed); MXFP4/MXFP8 checkpoints publish [E, D, I] (kept compact as PackedBlockFP)
                 if self.ck.blockfp(full_k) is None:
-                    out["feed_forward.experts.down_proj"] = t.transpose(-2, -1).contiguous()
+                    out["feed_forward.experts.down_proj"] = _t2(t)
                 else:
                     out["feed_forward.experts.down_proj"] = t
             else:
@@ -404,6 +409,7 @@ class ErgoArch(BaseArch):
 
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         from fitq.convert.arch import set_module_tensor
+        from fitq.format.blockfp_gpu import materialize_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
@@ -416,7 +422,7 @@ class ErgoArch(BaseArch):
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             target_dt = torch.float32 if name in self._FP32_PARAMS else self.dtype
-            set_module_tensor(layer, name, t.to(self.dev, target_dt))
+            set_module_tensor(layer, name, materialize_tensor(t, self.dev, target_dt))
             filled.add(name)
         missing = [n for n, _ in layer.named_parameters() if n not in filled]
         if missing:
