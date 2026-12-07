@@ -233,7 +233,15 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
         Hq = hq_cache[(leader, key)]
         W = layer.get_submodule(name).weight.data.to(dev, torch.float32)
         if float(W.abs().max()) == 0.0:
-            pstats[unit] = dict(role=role, shape=list(W.shape), protected="exact", protect_why="all_zero")
+            from fitq.convert.protect import label as protect_label
+            pstats[unit] = dict(
+                role=role,
+                shape=list(W.shape),
+                protected="exact",
+                protect_from=protect_label(c),
+                protect_why="all_zero",
+                delta_bytes=0,
+            )
             log(f"  {unit}: all-zero weight matrix -> storing exact")
             continue
         V = ctx.rots.get(f"{rk}.out.{name}", W.shape[0])
@@ -365,6 +373,18 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
         if c == "exact":
             continue
         w = layer.get_submodule(name).weight
+        if float(w.data.abs().max()) == 0.0:
+            from fitq.convert.protect import label as protect_label
+            pstats_exact[unit] = dict(
+                role=role,
+                shape=list(w.shape),
+                protected="exact",
+                protect_from=protect_label(c),
+                protect_why="all_zero",
+                delta_bytes=0,
+            )
+            log(f"  {unit}: all-zero weight matrix -> storing exact")
+            continue
         numel = int(w.numel())
         leader = hres["leader"][name]
         key = in_key(ctx, rk, name, leader)
@@ -432,7 +452,13 @@ def assemble_dense_tasks(order: list[str], parts: list[dict], pfx: str, ctx: Lay
     records, stats, orig = [], {}, {}
     for name in order:
         unit = f"{pfx}{ck(name)}"
-        rec = rec_by_unit[unit]
+        rec = rec_by_unit.get(unit)
+        if rec is None:
+            st_u = all_stats.get(unit)
+            if isinstance(st_u, dict) and st_u.get("protected") == "exact":
+                stats[unit] = st_u
+                continue
+            raise KeyError(unit)
         skey = getattr(rec, "sign_in", None)
         if skey is not None and skey not in ctx.signs_done:
             ctx.signs_done.add(skey)

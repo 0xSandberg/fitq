@@ -238,10 +238,10 @@ def table(stats: dict) -> list[str]:
     for n, s in stats.items():
         if not isinstance(s, dict) or "protected" not in s:
             continue
-        key = (s.get("role", "?"), s["protect_why"], s["protect_from"], s["protected"])
+        key = (s.get("role", "?"), s.get("protect_why", "?"), s.get("protect_from", "?"), s["protected"])
         r = rows.setdefault(key, [0, 0])
         r[0] += 1
-        r[1] += s["delta_bytes"]
+        r[1] += int(s.get("delta_bytes", 0))
     out = [f"{'role':12s} {'why':5s} {'from':22s} {'to':22s} {'tensors':>7s} {'+GB':>8s}"]
     tot = 0
     for (role, why, fr, to), (n, d) in sorted(rows.items()):
