@@ -109,14 +109,16 @@ def _all_family_modules() -> list[str]:
 # ---------------------------------------------------------------------------------------------------- 1. TP-sharding
 def test_tp_sharding_completeness_across_all_models_and_families():
     """Every linear_roles entry in all 15 models/*.json is classified in hadamard.py and all 6 family modules register."""
-    from fitq.convert.arch import FAMILIES, _load_builtin_families
+    from fitq.convert.arch import _FAMILY_CLASSES
+    from fitq.convert.settings import CODE_PATHS, discover_family_code_paths
     from fitq.format.hadamard import Rotations, is_tp_col_sharded, is_tp_row_sharded
 
-    _load_builtin_families()
+    discover_family_code_paths()
     family_mods = _all_family_modules()
     for mod_name in family_mods:
         importlib.import_module(f"fitq.convert.families.{mod_name}")
 
+    registered = set(CODE_PATHS.keys()) | set(_FAMILY_CLASSES.keys())
     json_files = _all_model_jsons()
     unclassified: list[tuple[str, str]] = []
     seen_code_paths: set[str] = set()
@@ -125,7 +127,7 @@ def test_tp_sharding_completeness_across_all_models_and_families():
     for jf in json_files:
         doc = json.loads(jf.read_text(encoding="utf-8"))
         cp = (doc.get("architecture") or {}).get("code_path")
-        assert isinstance(cp, str) and cp in FAMILIES, f"{jf.name}: unregistered code_path {cp!r}"
+        assert isinstance(cp, str) and cp in registered, f"{jf.name}: unregistered code_path {cp!r}"
         seen_code_paths.add(cp)
         for lin_name in (doc.get("linear_roles") or {}):
             checked_roles += 1
@@ -140,7 +142,7 @@ def test_tp_sharding_completeness_across_all_models_and_families():
 
     assert checked_roles > 0
     assert not unclassified, f"Unclassified linear_roles across models/*.json: {unclassified}"
-    assert {"qwen35", "decoder", "glm5n", "inkling2", "inkling2_small", "deepseek_v41", "ergo", "glimmer", "qwen4x"}.issubset(
+    assert {"qwen35", "decoder", "glm5n", "inkling2_loop", "inkling2_small", "deepseek_v41", "ergo", "glimmer", "qwen4x"}.issubset(
         seen_code_paths
     )
 
@@ -339,11 +341,22 @@ def _make_packed_experts(kind: str, E: int, I: int, D: int, seed: int) -> tuple[
 @pytest.mark.parametrize("kind", ["mxfp4", "nvfp4"])
 def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
     """PackedBlockFP (MXFP4 + NVFP4) MoE layer with --offload-experts always is bit-identical to never (0 bit diffs)."""
-    from fitq.convert.arch import Qwen35Arch
+    from fitq.convert.arch import Qwen35Arch, _route_softmax_f32
 
     dev = _test_device()
     dtype = torch.bfloat16
     E, D, I, T = 8, 64, 64, 24
+
+    class _SynthRouter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.top_k = 2
+            self.norm_topk_prob = True
+            self.weight = nn.Parameter(torch.empty(E, D, dtype=dtype), requires_grad=False)
+            self.e_score_correction_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, hidden_states):
+            return _route_softmax_f32(self, hidden_states)
 
     class _SynthPackedMoELayer(nn.Module):
         def __init__(self):
@@ -351,8 +364,7 @@ def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
             self.self_attn = nn.Module()
             self.self_attn.q_proj = nn.Linear(D, D, bias=False)
             self.mlp = nn.Module()
-            self.mlp.gate = nn.Linear(D, E, bias=False)
-            self.mlp.gate.e_score_correction_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
+            self.mlp.gate = _SynthRouter()
             ex = nn.Module()
             ex.num_experts = E
             ex.act_fn = F.silu
@@ -384,7 +396,7 @@ def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
         arch.st = types.SimpleNamespace(
             arch={
                 "experts": {"module": "mlp.experts", "router": "mlp.gate"},
-                "routers": {},
+                "routers": {"_SynthRouter": "softmax_topk_renorm_f32"},
             }
         )
         arch.new_layer = lambda l: _SynthPackedMoELayer()

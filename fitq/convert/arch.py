@@ -393,6 +393,7 @@ def offloaded_experts_forward(ex, hidden_states, top_k_index, top_k_weights, *, 
             and ex.gate_up_proj.dtype == hidden_states.dtype
             and ex.down_proj.dtype == hidden_states.dtype
             and not torch.is_grad_enabled()
+            and not getattr(ex, "_force_loop", False)
             and hasattr(F, "grouped_mm")
             and not hasattr(ex, "post_expert_norm")
             and hidden_states.shape[-1] % 8 == 0
@@ -491,6 +492,7 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
         and self.gate_up_proj.dtype == hidden_states.dtype
         and self.down_proj.dtype == hidden_states.dtype
         and not torch.is_grad_enabled()
+        and not getattr(self, "_force_loop", False)
         and hasattr(F, "grouped_mm")
         and not hasattr(self, "post_expert_norm")
         and hidden_states.shape[-1] % 8 == 0

@@ -721,6 +721,8 @@ def _set_experts(arch, block, mode: str) -> None:
     if mode in ("grouped", "grouped_seq"):
         ex._seq_sum = mode == "grouped_seq"
         ex.forward = experts_grouped_forward.__get__(ex)
+    elif mode == "loop":
+        ex._force_loop = True
     elif mode == "off" and torch.device(arch.dev).type == "cuda" and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
         if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
                 and ex.gate_up_proj.shape[1] % 8 == 0 and ex.gate_up_proj.shape[2] % 8 == 0

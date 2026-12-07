@@ -41,8 +41,9 @@ class _TileTrellisQuantizer(Quantizer):
         bk = getattr(self, "_batch_key", None)
         if bk is not None:
             return bk
-        if self.code is not None:
-            pm = self.code
+        code = getattr(self, "code", None)
+        if code is not None:
+            pm = code
             return (
                 "fitq_pm",
                 int(pm.L),
