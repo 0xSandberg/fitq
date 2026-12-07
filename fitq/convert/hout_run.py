@@ -34,6 +34,11 @@ def main():
     p.add_argument("--device", default="cuda")
     p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
     p.add_argument("--sums", default="ieee", choices=["ieee", "bf16", "split"], help="fitq.convert.hout --sums")
+    p.add_argument("--row-chunk", default="auto", help="fitq.convert.hout --row-chunk (default: auto)")
+    p.add_argument("--chunk-mem-gib", type=float, default=None)
+    p.add_argument("--chunk-dir", default=None)
+    p.add_argument("--mem-divisor", type=int, default=1)
+    p.add_argument("--segment", default="auto", help="fitq.convert.hout --segment (default: auto)")
     a = p.parse_args()
     if a.experts == "on":
         a.experts = "loop"
@@ -49,9 +54,13 @@ def main():
     arch = load_arch(a.model, a.device, settings=a.model_settings)
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
+    log = lambda m: print(m, flush=True)
+    chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
+    seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     try:
         hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
-                   log=lambda m: print(m, flush=True), labels=a.hout_labels, experts=a.experts, sums=a.sums)
+                   log=log, labels=a.hout_labels, experts=a.experts, sums=a.sums,
+                   row_chunk=chunk, chunk_dir=cdir, segment=seg)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

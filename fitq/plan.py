@@ -117,15 +117,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     users = int(a.users)
     tp_safe = int(a.tp_safe) if a.tp_safe is not None else cards
     quality_explicit = a.quality is not None
-    is_fixed_width = (a.bits is not None) or (getattr(a, "width_map", None) is not None)
-    if quality_explicit:
-        eff_quality = str(a.quality)
-    elif is_fixed_width:
-        # Omitted --quality with fixed --bits or --width-map resolves to fixed-width max quality
-        # (two-sided H_in + H_out, no sensitivity sweep; quantize applies --effort 2x by default).
-        eff_quality = "standard"
-    else:
-        eff_quality = "max"
+    eff_quality = str(a.quality) if quality_explicit else "max"
 
     if a.alloc is not None:
         eff_alloc = a.alloc
@@ -172,10 +164,10 @@ def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
     spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
     if spec_count > 1:
         raise PlanError("give at most one of --vram, --target-gb, --bpw, or --bits")
-    if opts.get("quality") == "max" and opts.get("bits") is not None:
+    if opts.get("sensitivity") is not None and opts.get("bits") is not None:
         raise PlanError(
-            "--quality max runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
-            "--bits or --width-map (use --quality standard for fixed widths, or target --vram / --target-gb / --bpw with --quality max)"
+            "--sensitivity DIR runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
+            "--bits or --width-map (target --vram / --target-gb / --bpw instead)"
         )
     if opts.get("alloc") == "sensitivity" and not opts.get("sensitivity"):
         raise PlanError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")

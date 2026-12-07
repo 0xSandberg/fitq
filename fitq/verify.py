@@ -519,7 +519,7 @@ def verify_target(
     # Compute on-disk GB vs text-only GPU VRAM GiB summary
     vision_b = float(role_bytes.get("vision", 0))
     table_b = float(role_bytes.get("table", 0))
-    mtp_b = float(role_bytes.get("mtp", 0))
+    mtp_b = float(sum(role_bytes.get(r, 0) for r in ("mtp", "mtp_experts", "mtp_fc")))
     text_vram_b = max(0.0, float(sum(role_bytes.values())) - vision_b - table_b - mtp_b)
 
     receipt = {
