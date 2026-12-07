@@ -552,10 +552,13 @@ def _gram(X: torch.Tensor) -> torch.Tensor:
     return syrk_gram(X)
 
 
-def down_input(ex, x: torch.Tensor, e: int) -> torch.Tensor:
+def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None) -> torch.Tensor:
     """a = act(gate_e x, up_e x) in the input's dtype (as the HF forward computes it; Qwen3.5 experts: no bias,
     gate rows first in gate_up_proj)."""
-    gu = F.linear(x, ex.gate_up_proj[e])
+    w = w_gu if w_gu is not None else ex.gate_up_proj[e]
+    if w.device != x.device:
+        w = w.to(x.device, non_blocking=True)
+    gu = F.linear(x, w)
     if hasattr(ex, "_apply_gate"):
         return ex._apply_gate(gu)
     g, u = gu.chunk(2, -1)
@@ -570,12 +573,13 @@ class ExpertTap:
     terms times pw_t (x, a scaled by sqrt(pw_t), g_te pw_t in R_e / Rd_e / gsum_e) and the means over sum_t pw_t; n_e
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
-    def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None):
+    def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None):
         self.ex = ex
         self.ids = [int(e) for e in subset]
         E, D = len(self.ids), ex.gate_up_proj.shape[2]
         I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // 2)
-        dev = ex.gate_up_proj.device
+        dev = torch.device(device) if device is not None else ex.gate_up_proj.device
+        self.dev = dev
         self.R = torch.zeros(E, D, D, device=dev, dtype=torch.float64)
         self.Rd = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
         self.Ad = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
@@ -585,6 +589,22 @@ class ExpertTap:
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
         self.N = 0
         self.Wsum = None      # sum of the position weights fed (None: unweighted calls)
+        self._offloaded = (ex.gate_up_proj.device != dev)
+        self._gu_sub: torch.Tensor | None = None
+        self._gu_chunk = max(1, E)
+        if self._offloaded and E > 0:
+            single_gu_b = int(ex.gate_up_proj[0].numel()) * int(ex.gate_up_proj.element_size())
+            chunk_budget = min(2 << 30, int(getattr(ex, "_offload_chunk_budget_bytes", 4 << 30)))
+            explicit = getattr(ex, "_offload_expert_chunk", None)
+            if explicit is not None and int(explicit) > 0:
+                max_stage = max(1, int(explicit))
+            else:
+                max_stage = max(1, chunk_budget // max(1, single_gu_b))
+            if E <= max_stage:
+                self._gu_sub = ex.gate_up_proj[self.ids].to(dev, non_blocking=True)
+                self._gu_chunk = E
+            else:
+                self._gu_chunk = max(1, max_stage)
 
     def _route_groups(self, top_k_index: torch.Tensor, top_k_weights: torch.Tensor):
         """Group routed slots by expert in one stable sort + bincount (exact same per-expert token order as
@@ -613,20 +633,42 @@ class ExpertTap:
         if self.Hall is not None:
             self.Hall += _gram(x).double()
         tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
-        for j, e in enumerate(self.ids):
-            c = counts[e]
-            if c:
-                s0 = offs[e]
-                tk = tok_all[s0:s0 + c]
-                w = w_all[s0:s0 + c]
-                sw = w.sqrt()[:, None]
-                self.R[j] += _gram(x[tk].float() * sw).double()
-                self.gsum[j] += w.sum().double()
-                self.n[j] += c
-            a = down_input(self.ex, x, e)
-            self.Ad[j] += _gram(a).double()
-            if c:
-                self.Rd[j] += _gram(a[tk].float() * sw).double()
+        if not self._offloaded or self._gu_sub is not None:
+            gu_sub = self._gu_sub
+            for j, e in enumerate(self.ids):
+                c = counts[e]
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c]
+                    sw = w.sqrt()[:, None]
+                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
+                self.Ad[j] += _gram(a).double()
+                if c:
+                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+            return
+        for j0 in range(0, len(self.ids), self._gu_chunk):
+            j1 = min(len(self.ids), j0 + self._gu_chunk)
+            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            for k, j in enumerate(range(j0, j1)):
+                e = self.ids[j]
+                c = counts[e]
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c]
+                    sw = w.sqrt()[:, None]
+                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                a = down_input(self.ex, x, e, w_gu=gu_c[k])
+                self.Ad[j] += _gram(a).double()
+                if c:
+                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+            del gu_c
 
     def _feed_w(self, x, top_k_index, top_k_weights, pw):
         if pw.numel() != x.shape[0]:
@@ -638,22 +680,45 @@ class ExpertTap:
         if self.Hall is not None:
             self.Hall += _gram(x.float() * sp).double()
         tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
-        for j, e in enumerate(self.ids):
-            c = counts[e]
-            if c:
-                s0 = offs[e]
-                tk = tok_all[s0:s0 + c]
-                w = w_all[s0:s0 + c] * pw[tk]
-                sw = w.sqrt()[:, None]
-                self.R[j] += _gram(x[tk].float() * sw).double()
-                self.gsum[j] += w.sum().double()
-                self.n[j] += c
-            a = down_input(self.ex, x, e)
-            self.Ad[j] += _gram(a.float() * sp).double()
-            if c:
-                self.Rd[j] += _gram(a[tk].float() * sw).double()
+        if not self._offloaded or self._gu_sub is not None:
+            gu_sub = self._gu_sub
+            for j, e in enumerate(self.ids):
+                c = counts[e]
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c] * pw[tk]
+                    sw = w.sqrt()[:, None]
+                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
+                self.Ad[j] += _gram(a.float() * sp).double()
+                if c:
+                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+            return
+        for j0 in range(0, len(self.ids), self._gu_chunk):
+            j1 = min(len(self.ids), j0 + self._gu_chunk)
+            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            for k, j in enumerate(range(j0, j1)):
+                e = self.ids[j]
+                c = counts[e]
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c] * pw[tk]
+                    sw = w.sqrt()[:, None]
+                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                a = down_input(self.ex, x, e, w_gu=gu_c[k])
+                self.Ad[j] += _gram(a.float() * sp).double()
+                if c:
+                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+            del gu_c
 
     def result(self) -> dict:
+        self._gu_sub = None
         N = max(self.N, 1) if self.Wsum is None else self.Wsum
         hall_out = self._cached_hall if self._cached_hall is not None else (self.Hall / N).float()
         return {"Hall": hall_out, "R": (self.R / N).float(), "Rd": (self.Rd / N).float(),

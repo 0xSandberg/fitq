@@ -1057,6 +1057,15 @@ class DeepSeekV41Arch(BaseArch):
         from fitq.format.blockfp_gpu import materialize_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         mx_exp = raw.get("_mxfp4_experts")
+        if mx_exp is not None:
+            E_mx = len(mx_exp["w2"])
+            I_mx = int(self.tc.moe_intermediate_size)
+            plan_raw = {k: v for k, v in raw.items() if k != "_mxfp4_experts"}
+            plan_raw["ffn.experts.gate_up_proj"] = torch.empty((E_mx, 2 * I_mx, self.D), device="meta", dtype=self.dtype)
+            plan_raw["ffn.experts.down_proj"] = torch.empty((E_mx, self.D, I_mx), device="meta", dtype=self.dtype)
+            offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
+        else:
+            offload_names, chunk_size = self._plan_layer_offload(raw, f"layer {l}")
         with torch.device("meta"):
             layer = self.new_layer(l)
         params = dict(layer.named_parameters()) | dict(layer.named_buffers())
@@ -1076,23 +1085,28 @@ class DeepSeekV41Arch(BaseArch):
                 raise ValueError(
                     f"layer {l}: ffn.experts.down_proj shape {(E, D, I)} != module {tuple(params['ffn.experts.down_proj'].shape)}"
                 )
-            gu_dst = torch.empty((E, 2 * I, D), device=self.dev, dtype=self.dtype)
-            dn_dst = torch.empty((E, D, I), device=self.dev, dtype=self.dtype)
+            gu_dev = torch.device("cpu") if "ffn.experts.gate_up_proj" in offload_names else self.dev
+            dn_dev = torch.device("cpu") if "ffn.experts.down_proj" in offload_names else self.dev
+            gu_dst = torch.empty((E, 2 * I, D), device=gu_dev, dtype=self.dtype)
+            dn_dst = torch.empty((E, D, I), device=dn_dev, dtype=self.dtype)
             chunk = 16
             for e0 in range(0, E, chunk):
                 e1 = min(E, e0 + chunk)
-                gu_dst[e0:e1, :I] = self._dequant_mxfp4_batch(
+                w1_b = self._dequant_mxfp4_batch(
                     [mx_exp["w1"][e][0] for e in range(e0, e1)],
                     [mx_exp["w1"][e][1] for e in range(e0, e1)],
                 )
-                gu_dst[e0:e1, I:] = self._dequant_mxfp4_batch(
+                w3_b = self._dequant_mxfp4_batch(
                     [mx_exp["w3"][e][0] for e in range(e0, e1)],
                     [mx_exp["w3"][e][1] for e in range(e0, e1)],
                 )
-                dn_dst[e0:e1] = self._dequant_mxfp4_batch(
+                w2_b = self._dequant_mxfp4_batch(
                     [mx_exp["w2"][e][0] for e in range(e0, e1)],
                     [mx_exp["w2"][e][1] for e in range(e0, e1)],
                 )
+                gu_dst[e0:e1, :I] = w1_b if w1_b.device == gu_dst.device else w1_b.to(gu_dev)
+                gu_dst[e0:e1, I:] = w3_b if w3_b.device == gu_dst.device else w3_b.to(gu_dev)
+                dn_dst[e0:e1] = w2_b if w2_b.device == dn_dst.device else w2_b.to(dn_dev)
             set_module_tensor(layer, "ffn.experts.gate_up_proj", gu_dst)
             set_module_tensor(layer, "ffn.experts.down_proj", dn_dst)
             filled.add("ffn.experts.gate_up_proj")
@@ -1105,8 +1119,9 @@ class DeepSeekV41Arch(BaseArch):
             p = params[name]
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
-            target_dt = torch.float32 if name in self._FP32_PARAMS else self.dtype
-            set_module_tensor(layer, name, materialize_tensor(t, self.dev, target_dt))
+            target_dt = torch.float32 if name in self._FP32_PARAMS else self._param_dtype(name, p, t)
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(layer, name, materialize_tensor(t, target_dev, target_dt, compute_device=self.dev))
             filled.add(name)
         # bias_vl is optional in text-only synthetic checkpoints
         if "ffn.gate.bias_vl" in params and "ffn.gate.bias_vl" not in filled:
@@ -1120,6 +1135,8 @@ class DeepSeekV41Arch(BaseArch):
         ex = self.experts(layer)
         if ex is not None:
             ex.forward = grouped_experts_forward.__get__(ex)
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(layer), self.st.arch["routers"])
             ex.fitq_blocks = {}
         self.patch_layer(layer, l)

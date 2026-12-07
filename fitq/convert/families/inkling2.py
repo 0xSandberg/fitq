@@ -44,7 +44,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fitq.convert.arch import DecoderArch, pin_router, refuse_empty_buffers, register_family
+from fitq.convert.arch import (
+    DecoderArch,
+    offloaded_experts_forward,
+    pin_router,
+    refuse_empty_buffers,
+    register_family,
+)
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.settings import for_model
 
@@ -55,6 +61,12 @@ def experts_forward_f32(self, hidden_states, top_k_index, top_k_weights):
     """Inkling2LoopExperts.forward with tokens grouped per expert by one argsort: per expert gate_up linear, the
     class's own _apply_gate, down linear, times the routing weight, summed in fp32 (as the class does), one cast at the
     end. Experts in ascending order, as the class's loop over expert_hit."""
+    if (
+        self.gate_up_proj.device != hidden_states.device
+        or self.down_proj.device != hidden_states.device
+        or getattr(self, "_offload_experts", False)
+    ):
+        return offloaded_experts_forward(self, hidden_states, top_k_index, top_k_weights, variant="f32")
     T, K = top_k_index.shape
     flat = top_k_index.reshape(-1)
     order = torch.argsort(flat, stable=True)
@@ -298,8 +310,8 @@ class Inkling2LoopArch(DecoderArch):
         in the model dtype, transformers' fp32-kept ones in fp32 (keep_name: the module's own name in the model)"""
         from fitq.convert.arch import set_module_tensor
         from fitq.format.blockfp_gpu import materialize_tensor
+        offload_names, chunk_size = self._plan_layer_offload(raw, where)
         params = dict(mod.named_parameters()) | dict(mod.named_buffers())
-        low = self.dtype in (torch.float16, torch.bfloat16)
         filled = set()
         for name, t in raw.items():
             if name not in params:
@@ -308,9 +320,9 @@ class Inkling2LoopArch(DecoderArch):
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             full = f"{keep_name}.{name}" if keep_name else name
-            want = ((torch.float32 if low and any(k in full for k in self.keep_fp32) else self.dtype)
-                    if p.is_floating_point() else p.dtype)
-            set_module_tensor(mod, name, materialize_tensor(t, self.dev, want))
+            want = self._param_dtype(full, p, t)
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(mod, name, materialize_tensor(t, target_dev, want, compute_device=self.dev))
             filled.add(name)
         missing = [n for n in params if n not in filled]
         if missing:
@@ -320,6 +332,8 @@ class Inkling2LoopArch(DecoderArch):
         ex = self.experts(mod)
         if ex is not None:
             ex.forward = experts_forward_f32.__get__(ex)
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(mod), self.st.arch["routers"])
         return mod
 

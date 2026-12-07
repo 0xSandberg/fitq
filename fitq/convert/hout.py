@@ -476,6 +476,132 @@ def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     return torch.cat(parts) if parts else torch.empty((0, b.shape[-1]), dtype=a.dtype, device=a.device)
 
 
+class _OffloadedGroupedExpertsFn(torch.autograd.Function):
+    """Differentiable chunk-streamed version of ``experts_grouped_forward`` for CPU-offloaded MoE experts.
+
+    Reproduces ``experts_grouped_forward`` (both ``seq=True`` and ``seq=False``) without retaining
+    expert weight chunks on GPU between forward and backward.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
+        from fitq.convert.arch import _apply_expert_gate
+
+        T, K = top_k_index.shape
+        if T == 0 or top_k_index.numel() == 0:
+            ctx.empty = True
+            return torch.zeros_like(hidden_states)
+        ctx.empty = False
+        dev = hidden_states.device
+        E = int(ex.num_experts)
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        tok = order // K
+        wts = top_k_weights.reshape(-1).index_select(0, order)
+        y_dtype = torch.promote_types(hidden_states.dtype, top_k_weights.dtype)
+        y_all = torch.empty((T * K, hidden_states.shape[-1]), dtype=y_dtype, device=dev)
+        with torch.no_grad():
+            for c0 in range(0, E, chunk_size):
+                c1 = min(E, c0 + chunk_size)
+                s0, s1 = offs_all[c0], offs_all[c1]
+                if s0 == s1:
+                    continue
+                gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+                dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+                offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+                x_c = hidden_states.index_select(0, tok[s0:s1])
+                gu_out = _gmm(x_c, gu_c.transpose(-2, -1), offs_c)
+                h_c = _apply_expert_gate(ex, gu_out)
+                y_all[s0:s1] = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * wts[s0:s1, None]
+                del gu_c, dn_c, offs_c, x_c, gu_out, h_c
+            if not seq:
+                y_view = y_all.index_select(0, torch.argsort(order)).view(T, K, -1)
+                out = y_view.sum(1, dtype=torch.float32).to(hidden_states.dtype)
+            else:
+                pos = torch.argsort(order).view(T, K).gather(1, torch.argsort(top_k_index, dim=1))
+                out = torch.zeros(T, y_all.shape[-1], dtype=hidden_states.dtype, device=dev)
+                for j in range(K):
+                    out = out + y_all.index_select(0, pos[:, j])
+                out = out.to(hidden_states.dtype)
+        del y_all
+        ctx.ex = ex
+        ctx.chunk_size = chunk_size
+        ctx.seq = seq
+        ctx.offs_all = offs_all
+        ctx.save_for_backward(hidden_states, top_k_index, top_k_weights, order, counts_t)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from fitq.convert.arch import _apply_expert_gate
+
+        if ctx.empty:
+            gx = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+            return gx, None, None, None, None, None
+        hidden_states, top_k_index, top_k_weights, order, counts_t = ctx.saved_tensors
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[2]
+        if not (need_x or need_w):
+            return None, None, None, None, None, None
+        ex = ctx.ex
+        chunk_size = ctx.chunk_size
+        seq = ctx.seq
+        offs_all = ctx.offs_all
+        dev = hidden_states.device
+        E = int(ex.num_experts)
+        T, K = top_k_index.shape
+        tok = order // K
+        wts = top_k_weights.reshape(-1).index_select(0, order)
+        y_dtype = torch.promote_types(hidden_states.dtype, top_k_weights.dtype)
+        grad_y = grad_output.to(y_dtype)
+        gx_slots = torch.empty((T * K, hidden_states.shape[-1]), dtype=hidden_states.dtype, device=dev) if need_x else None
+        gw_slots = torch.empty((T * K,), dtype=top_k_weights.dtype, device=dev) if need_w else None
+        for c0 in range(0, E, chunk_size):
+            c1 = min(E, c0 + chunk_size)
+            s0, s1 = offs_all[c0], offs_all[c1]
+            if s0 == s1:
+                continue
+            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+            x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
+            w_c = wts[s0:s1].detach().requires_grad_(need_w)
+            gy_c = grad_y.index_select(0, tok[s0:s1])
+            with torch.enable_grad():
+                gu_out = _gmm(x_c, gu_c.transpose(-2, -1), offs_c)
+                h_c = _apply_expert_gate(ex, gu_out)
+                y_c = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * w_c[:, None]
+                req = [inp for inp, flag in ((x_c, need_x), (w_c, need_w)) if flag]
+                grads = torch.autograd.grad(y_c, req, gy_c)
+            gi = 0
+            if need_x:
+                gx_slots[s0:s1] = grads[gi].to(gx_slots.dtype)
+                gi += 1
+            if need_w:
+                gw_slots[s0:s1] = grads[gi].to(gw_slots.dtype)
+            del gu_c, dn_c, offs_c, x_c, w_c, gy_c, gu_out, h_c, y_c, grads
+        inv_order = torch.argsort(order)
+        if need_x:
+            if seq:
+                pos = inv_order.view(T, K).gather(1, torch.argsort(top_k_index, dim=1))
+                grad_x = gx_slots.index_select(0, pos[:, K - 1])
+                for j in range(K - 2, -1, -1):
+                    grad_x = grad_x + gx_slots.index_select(0, pos[:, j])
+            else:
+                grad_x = gx_slots.index_select(0, inv_order).view(T, K, -1).sum(1, dtype=torch.float32).to(hidden_states.dtype)
+        else:
+            grad_x = None
+        grad_w = gw_slots.index_select(0, inv_order).view(T, K) if need_w else None
+        return grad_x, None, grad_w, None, None, None
+
+
 def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
     """The routed experts of a MoE block as one grouped computation (same function as fitq.convert.arch's
     grouped_experts_forward, other arithmetic): the token slots sorted by expert once, gate_up and down as ONE grouped
@@ -483,6 +609,59 @@ def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
     outputs summed in fp32 and rounded once (the loop adds them in the model dtype, expert by expert). No per-expert
     Python loop, no per-expert sync, zero-fill or index_add: a few dozen card operations per call (forward and
     autograd backward) instead of ~25 per expert. Differs from the loop at rounding level (GEMM tiling, summation)."""
+    if (
+        self.gate_up_proj.device != hidden_states.device
+        or self.down_proj.device != hidden_states.device
+        or getattr(self, "_offload_experts", False)
+    ):
+        from fitq.convert.arch import _offload_chunk_size
+
+        seq = getattr(self, "_seq_sum", False)
+        chunk_size = _offload_chunk_size(self, int(self.num_experts))
+        if torch.is_grad_enabled() and (hidden_states.requires_grad or top_k_weights.requires_grad):
+            return _OffloadedGroupedExpertsFn.apply(hidden_states, top_k_index, top_k_weights, self, chunk_size, seq)
+        # No-grad forward path (Phase 1 fwd)
+        from fitq.convert.arch import _apply_expert_gate
+
+        T, K = top_k_index.shape
+        if T == 0 or top_k_index.numel() == 0:
+            return torch.zeros_like(hidden_states)
+        dev = hidden_states.device
+        E = int(self.num_experts)
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        tok = order // K
+        wts = top_k_weights.reshape(-1).index_select(0, order)
+        y_dtype = torch.promote_types(hidden_states.dtype, top_k_weights.dtype)
+        y_all = torch.empty((T * K, hidden_states.shape[-1]), dtype=y_dtype, device=dev)
+        for c0 in range(0, E, chunk_size):
+            c1 = min(E, c0 + chunk_size)
+            s0, s1 = offs_all[c0], offs_all[c1]
+            if s0 == s1:
+                continue
+            gu_c = self.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+            dn_c = self.down_proj[c0:c1].to(dev, non_blocking=True)
+            offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+            x_c = hidden_states.index_select(0, tok[s0:s1])
+            gu_out = _gmm(x_c, gu_c.transpose(-2, -1), offs_c)
+            h_c = _apply_expert_gate(self, gu_out)
+            y_all[s0:s1] = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * wts[s0:s1, None]
+            del gu_c, dn_c, offs_c, x_c, gu_out, h_c
+        if not seq:
+            y_view = y_all.index_select(0, torch.argsort(order)).view(T, K, -1)
+            return y_view.sum(1, dtype=torch.float32).to(hidden_states.dtype)
+        pos = torch.argsort(order).view(T, K).gather(1, torch.argsort(top_k_index, dim=1))
+        out = torch.zeros(T, y_all.shape[-1], dtype=hidden_states.dtype, device=dev)
+        for j in range(K):
+            out = out + y_all.index_select(0, pos[:, j])
+        return out.to(hidden_states.dtype)
     T, K = top_k_index.shape
     flat = top_k_index.reshape(-1)
     order = torch.argsort(flat, stable=True)
@@ -643,17 +822,12 @@ class _ExpertStats:
         counts = torch.bincount(flat, minlength=self.E)[: self.E].tolist()
         tok = order // k
         wts = w.reshape(-1)[order].float()
-        a0 = 0
-        for e, c in enumerate(counts):
-            if not c:
-                continue
-            t = tok[a0:a0 + c]
-            g = wts[a0:a0 + c]
-            a0 += c
-            gu = F.linear(x[t], ex.gate_up_proj[e]).float()       # pre-activations in the model's arithmetic
+
+        def _accum_expert(e: int, t: torch.Tensor, g: torch.Tensor, w_gu: torch.Tensor, w_dn: torch.Tensor) -> None:
+            gu = F.linear(x[t], w_gu).float()       # pre-activations in the model's arithmetic
             De = dzf[t]
-            dh = (De @ ex.down_proj[e].float() if S == "ieee"                      # dL/d(expert intermediate) / g
-                  else _mm32(dz[t], ex.down_proj[e], S))
+            dh = (De @ w_dn.float() if S == "ieee"                      # dL/d(expert intermediate) / g
+                  else _mm32(dz[t], w_dn, S))
             sw = g.sqrt()[:, None]
             if not self.gated:
                 with torch.enable_grad():
@@ -680,7 +854,38 @@ class _ExpertStats:
                 self.Ru[e] += _blocks(dh * (F.silu(ac) * ((b > -L) & (b < L))) * sw, sums=S)
             self.Rd[e] += _blocks(De * sw, sums=S)
             self.gsum[e] += g.double().sum()
-            self.n[e] += c
+            self.n[e] += int(t.shape[0])
+
+        offloaded = (ex.gate_up_proj.device != x.device) or (ex.down_proj.device != x.device)
+        if not offloaded:
+            a0 = 0
+            for e, c in enumerate(counts):
+                if not c:
+                    continue
+                _accum_expert(e, tok[a0:a0 + c], wts[a0:a0 + c], ex.gate_up_proj[e], ex.down_proj[e])
+                a0 += c
+            return
+        from fitq.convert.arch import _offload_chunk_size
+
+        offs_all = [0] * (self.E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        chunk = _offload_chunk_size(ex, self.E)
+        dev = x.device
+        for c0 in range(0, self.E, chunk):
+            c1 = min(self.E, c0 + chunk)
+            if offs_all[c0] == offs_all[c1]:
+                continue
+            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            for e in range(c0, c1):
+                s0, s1 = offs_all[e], offs_all[e + 1]
+                if s0 == s1:
+                    continue
+                _accum_expert(e, tok[s0:s1], wts[s0:s1], gu_c[e - c0], dn_c[e - c0])
+            del gu_c, dn_c
 
     def result(self) -> dict:
         d = {k: getattr(self, k).cpu() for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n")}
@@ -2240,6 +2445,9 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     if _is_looped(arch) or _has_history(arch):
         log("hout: --segment auto -> 1 (looped / history-carried architecture)")
         return 1
+    if getattr(arch, "offload_experts", "auto") == "always":
+        log("hout: --segment auto -> 1 (--offload-experts always)")
+        return 1
     dev = torch.device(arch.dev)
     if dev.type != "cuda" or not torch.cuda.is_available():
         log("hout: --segment auto -> 1 (non-CUDA device)")
@@ -2362,7 +2570,13 @@ def main(argv=None) -> int:
                         "byte-identical output for any value; 1 = serial)")
     p.add_argument("--poll-sec", type=float, default=60.0)
     p.add_argument("--stop-file", default=None, help="with --follow: stop (exit 0, resumable) when this file exists")
+    p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
+                   help="within-layer MoE expert CPU offload: auto (default) | always | never")
+    p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
+                   help="experts per GPU transfer chunk when --offload-experts is active (default: auto <= 4 GiB/chunk)")
     a = p.parse_args(argv)
+    if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
+        p.error(f"--offload-expert-chunk {a.offload_expert_chunk}: must be >= 1")
     if a.experts == "on":
         a.experts = "loop"
     if a.hout_labels < 1:
@@ -2424,7 +2638,14 @@ def main(argv=None) -> int:
         row0 = r0
         ids = ids[r0:r1].contiguous()
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
-    arch = load_arch(a.model, a.device, settings=a.model_settings)
+    arch = load_arch(
+        a.model,
+        a.device,
+        settings=a.model_settings,
+        offload_experts=a.offload_experts,
+        offload_expert_chunk=a.offload_expert_chunk,
+    )
+    arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}"
         f"{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"

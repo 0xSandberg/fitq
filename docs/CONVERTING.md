@@ -67,6 +67,7 @@ pip install -e .
 
 - **Supported conversion GPUs:** NVIDIA Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, B200, GB10).
 - **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq quantize` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into `model.fitq` — disabling crash-resume during final assembly).
+- **Giant MoE layers (`> 64 GB/layer`):** `--offload-experts auto` (the default) automatically keeps routed MoE expert weights in host RAM and streams bounded chunks (`<= 4 GiB` per chunk, customizable via `--offload-expert-chunk N`) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU. Pass `--offload-experts always` to force CPU offload or `--offload-experts never` to disable it.
 
 ---
 

@@ -362,16 +362,20 @@ def _rotated_standin_3d(
     *,
     rot_out: bool = True,
     expert_batch: int = 32,
+    compute_dev: torch.device | None = None,
 ) -> tuple[torch.Tensor, float, float, list[float]]:
     """Batched 3D MoE rotated-basis stand-in quantization (B1 + H4).
 
     Processes ``expert_batch`` experts in parallel via batched Hadamard matrix multiplies and GPU-side
     ``err_e`` / ``norm_e`` accumulation (ONE host sync for all E experts instead of 2*E ``.item()`` syncs).
+    When ``W3`` is CPU-offloaded and ``compute_dev`` is CUDA, streams chunks of ``expert_batch`` experts
+    through ``compute_dev`` while keeping ``out`` on ``W3.device`` (bounded GPU VRAM).
     Returns ``(Q_3d, total_err_sq, total_norm_sq, per_expert_rel_err)``.
     """
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
     orig_dtype = W3.dtype
-    dev = W3.device
+    out_dev = W3.device
+    dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
     qmax = float((1 << (bits - 1)) - 1)
     use_rot_in = K >= 16 and K % 16 == 0
     use_rot_out = bool(rot_out) and N >= 16 and N % 16 == 0
@@ -390,7 +394,7 @@ def _rotated_standin_3d(
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
         Be = e1 - e0
-        Wf = W3[e0:e1].float()
+        Wf = W3[e0:e1].to(dev, dtype=torch.float32)
         if use_rot_in:
             si = _rht_signs_batched(Be, K, seed + e0 * 31, 31, dev)
             Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K)
@@ -417,7 +421,7 @@ def _rotated_standin_3d(
             Q = Q_in
         norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         err_vec[e0:e1] = (Q - Wf).pow(2).sum(dim=(-2, -1), dtype=torch.float64)
-        out[e0:e1] = Q.to(orig_dtype)
+        out[e0:e1] = Q.to(out_dev, dtype=orig_dtype)
         del Wf, Wr_in, Wr, scale, Qr, Q_in, Q, si, so
 
     err_list = err_vec.cpu().tolist()
@@ -436,10 +440,13 @@ def _rotated_standin_detail(
     rot_out: bool = True,
     chunk_rows: int = 8192,
     expert_batch: int = 32,
+    compute_dev: torch.device | None = None,
 ) -> tuple[torch.Tensor, float, float, list[float] | None]:
     """Return ``(W_q, err_sq, norm_sq, per_expert_rel_err_or_None)``."""
     if W.ndim == 3:
-        return _rotated_standin_3d(W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch)
+        return _rotated_standin_3d(
+            W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch, compute_dev=compute_dev
+        )
     if W.ndim == 2:
         q2, err_sq, norm_sq = _rotated_standin_2d(W, bits=bits, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows)
         return q2, err_sq, norm_sq, None
@@ -1163,6 +1170,8 @@ def _accumulate_routed_energy_chunk(
     inter_dim = int(W_dn_d.shape[-1])
     post_norm = getattr(ex_mod, "post_expert_norm", None)
     orig_same_dev = _same_device(orig_w.device, dev)
+    gu_same_dev = _same_device(W_gu_d.device, dev)
+    dn_same_dev = _same_device(W_dn_d.device, dev)
 
     a0 = 0
     for e_i, c in enumerate(cnt_list[:n_experts]):
@@ -1172,26 +1181,28 @@ def _accumulate_routed_energy_chunk(
         g = wts[a0 : a0 + c, None]
         d_vec = dom_ord[a0 : a0 + c]
         x_e = x_flat[t]
+        w_gu_e = W_gu_d[e_i] if gu_same_dev else W_gu_d[e_i].to(dev)
+        w_dn_e = W_dn_d[e_i] if dn_same_dev else W_dn_d[e_i].to(dev)
 
         if kind == "gate_up":
             w0_gu = orig_w[e_i] if orig_same_dev else orig_w[e_i].to(dev, W_gu_d.dtype)
             h0 = _apply_expert_gate(ex_mod, F.linear(x_e, w0_gu), inter_dim)
-            hq = _apply_expert_gate(ex_mod, F.linear(x_e, W_gu_d[e_i]), inter_dim)
+            hq = _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
             if post_norm is not None:
-                y0 = post_norm(F.linear(h0, W_dn_d[e_i]), e_i)
-                yq = post_norm(F.linear(hq, W_dn_d[e_i]), e_i)
+                y0 = post_norm(F.linear(h0, w_dn_e), e_i)
+                yq = post_norm(F.linear(hq, w_dn_e), e_i)
                 dy = (yq - y0).float() * g
             else:
-                dy = F.linear(hq - h0, W_dn_d[e_i]).float() * g
+                dy = F.linear(hq - h0, w_dn_e).float() * g
         else:
             w0_dn = orig_w[e_i] if orig_same_dev else orig_w[e_i].to(dev, W_dn_d.dtype)
-            h0 = _apply_expert_gate(ex_mod, F.linear(x_e, W_gu_d[e_i]), inter_dim)
+            h0 = _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
             if post_norm is not None:
                 y0 = post_norm(F.linear(h0, w0_dn), e_i)
-                yq = post_norm(F.linear(h0, W_dn_d[e_i]), e_i)
+                yq = post_norm(F.linear(h0, w_dn_e), e_i)
                 dy = (yq - y0).float() * g
             else:
-                dy = F.linear(h0, W_dn_d[e_i] - w0_dn).float() * g
+                dy = F.linear(h0, w_dn_e - w0_dn).float() * g
 
         dy_sq = dy.pow(2).sum(dim=-1, dtype=torch.float64)
         e_acc[e_i].scatter_add_(0, d_vec, dy_sq)
@@ -1224,7 +1235,7 @@ def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[to
 
 def _restore_params(params: list[torch.nn.Parameter], saved: list[torch.Tensor], dev: torch.device) -> None:
     for p, orig in zip(params, saved):
-        p.data.copy_(orig if orig.device == p.device else orig.to(dev))
+        p.data.copy_(orig if orig.device == p.device else orig.to(p.device))
 
 
 def _parse_shard(spec: str | None) -> tuple[int, int]:
@@ -1679,7 +1690,13 @@ class _LayerPrefetcher:
         nb = self._raw_nbytes(raw)
         is_prio = (not self._priority) or (l in self._priority)
         # Prefer idle HBM2e VRAM for repeated loop layers (leaves >= vram_reserve_gib completely free).
-        if is_prio and self._dev_is_cuda and self._dev is not None and nb > 0:
+        if (
+            is_prio
+            and self._dev_is_cuda
+            and self._dev is not None
+            and nb > 0
+            and getattr(self.arch, "offload_experts", "auto") != "always"
+        ):
             if nb <= _vram_budget_bytes(self._dev, reserve_gib=self._vram_reserve_gib):
                 try:
                     self._vram_cache[l] = {
@@ -2293,6 +2310,8 @@ def run_auto_sensitivity(
     shard: str | None = None,
     clean_cache_dir: Path | str | None = None,
     clean_only: bool = False,
+    offload_experts: str = "auto",
+    offload_expert_chunk: int | None = None,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard).
 
@@ -2349,7 +2368,14 @@ def run_auto_sensitivity(
     hist_dir: Path | None = None
     hist_store: Any = None
     try:
-        arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings)
+        arch = load_arch(
+            str(model_path),
+            str(dev),
+            dtype,
+            settings=model_settings,
+            offload_experts=offload_experts,
+            offload_expert_chunk=offload_expert_chunk,
+        )
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
             own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sens-ck-read")
             arch.read_pool = own_read_pool
@@ -2777,13 +2803,13 @@ def run_auto_sensitivity(
                     if skip_pids is not None and pid in skip_pids:
                         continue
                     if q_cache is not None:
-                        cached_q = q_cache.get(pid, dev)
+                        cached_q = q_cache.get(pid, p.device)
                         if cached_q is not None:
                             p.data.copy_(cached_q)
                             del cached_q
                             continue
                     q_w, _e, _n, _pe = _rotated_standin_detail(
-                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True,
+                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
                     )
                     p.data.copy_(q_w)
                     if store_in_qcache and q_cache is not None:
@@ -2979,7 +3005,7 @@ def run_auto_sensitivity(
                                 u_seed = _unit_seed(u.uid, seed)
                                 for idx_p, p in enumerate(params):
                                     q_w, err_sq, norm_sq, per_exp_err = _rotated_standin_detail(
-                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True,
+                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
                                     )
                                     p.data.copy_(q_w)
                                     if q_cache is not None and not is_last_keep:
@@ -3308,7 +3334,7 @@ def run_auto_sensitivity(
                             u_seed = _unit_seed(u.uid, seed)
                             for idx_p, p in enumerate(params):
                                 q_w, err_sq, norm_sq, per_exp_err = _rotated_standin_detail(
-                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True,
+                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
                                 )
                                 p.data.copy_(q_w)
                                 if q_cache is not None and not is_last_keep:
@@ -3504,7 +3530,7 @@ def run_auto_sensitivity(
                                 u_seed_s = _unit_seed(u_s.uid, seed)
                                 for idx_p, p in enumerate(params_s):
                                     q_w, _e, _n, _pe = _rotated_standin_detail(
-                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed_s + idx_p * 17, rot_out=True,
+                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed_s + idx_p * 17, rot_out=True, compute_dev=dev,
                                     )
                                     p.data.copy_(q_w)
                                     del q_w
@@ -3737,12 +3763,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Optional shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit (used before parallel multi-GPU shards)")
     p.add_argument("--merge", nargs="+", default=None, metavar="SHARD", help="Merge shard files/dirs from --shard I/N into --out/sensitivity.json")
+    p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
+                   help="Within-layer MoE expert CPU offload: auto (default) | always | never")
+    p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
+                   help="Experts per GPU transfer chunk when --offload-experts is active (default: auto <= 4 GiB/chunk)")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
+        if a.offload_expert_chunk is not None and int(a.offload_expert_chunk) < 1:
+            raise AutoSensitivityError(f"--offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
         if a.merge:
             res = merge_shards(a.merge, a.out)
             n_u = len(res["document"]["units"])
@@ -3763,6 +3795,8 @@ def main(argv: list[str] | None = None) -> int:
             shard=a.shard,
             clean_cache_dir=a.clean_cache,
             clean_only=bool(a.clean_only),
+            offload_experts=a.offload_experts,
+            offload_expert_chunk=a.offload_expert_chunk,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)

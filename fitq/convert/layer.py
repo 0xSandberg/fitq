@@ -666,7 +666,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         eres = None
         if any(v is None for v in saved.values()):
             _ps = prof.start("experts.tap")   # FITQ_CONV_PROF (off: None)
-            tap = ExpertTap(ex, es_tap, cached_hall=cached_hall)
+            tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev)
             # the calls loaded, pinned and copied to the card one call ahead (fitq.convert.runtime.streamio): the same tensors
             for x, idx, w, *pw in calls_on(rec_calls, dev):   # pw: --position-weights (4-element calls)
                 tap.feed(x, idx.long(), w, pw[0] if pw else None)
@@ -680,6 +680,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             if not two
             else _max_twosided_expert_batch(I, D, dev, ctx.expert_chunk)
         )
+        if ex.gate_up_proj.device != torch.device(dev) or getattr(ex, "_offload_experts", False):
+            off_c = getattr(ex, "_offload_expert_chunk", None)
+            if off_c is not None and int(off_c) > 0:
+                max_batch_exps = min(max_batch_exps, max(ctx.expert_chunk, int(off_c)))
         got_by_e0: dict[int, dict] = {e0: saved[e0] for e0 in starts if saved[e0] is not None}
         unsaved_e0 = [e0 for e0 in starts if saved[e0] is None]
         if unsaved_e0:

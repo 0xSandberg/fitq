@@ -168,8 +168,8 @@ class Glm5NextArch(DecoderArch):
         buffer exactly once) in the model dtype, the fp32-kept ones in fp32; routed experts and router patched."""
         from fitq.convert.arch import set_module_tensor
         from fitq.format.blockfp_gpu import materialize_tensor
+        offload_names, chunk_size = self._plan_layer_offload(raw, where)
         params = dict(mod.named_parameters()) | dict(mod.named_buffers())
-        low = self.dtype in (torch.float16, torch.bfloat16)
         filled = set()
         for name, t in raw.items():
             if name not in params:
@@ -177,9 +177,9 @@ class Glm5NextArch(DecoderArch):
             p = params[name]
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
-            want = ((torch.float32 if low and any(k in name for k in self.keep_fp32) else self.dtype)
-                    if p.is_floating_point() else p.dtype)
-            set_module_tensor(mod, name, materialize_tensor(t, self.dev, want))
+            want = self._param_dtype(name, p, t)
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(mod, name, materialize_tensor(t, target_dev, want, compute_device=self.dev))
             filled.add(name)
         missing = [n for n in params if n not in filled]
         if missing:
@@ -189,6 +189,8 @@ class Glm5NextArch(DecoderArch):
         ex = self.experts(mod)
         if ex is not None:
             ex.forward = grouped_experts_forward.__get__(ex)
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(mod), self.st.arch["routers"])
         return mod
 

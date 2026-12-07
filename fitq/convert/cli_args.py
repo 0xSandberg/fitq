@@ -416,6 +416,14 @@ def parser():
                         "- model, text, pool, rows, batching, coverage rule - must be this run's); the same records "
                         "as a conversion of those layers. --expert-workers / --worker share the chunks as usual; the "
                         "recording is only read")
+    p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
+                   help="within-layer MoE expert CPU offload: auto (default, triggers only when a layer's experts "
+                        "exceed GPU VRAM headroom; zero overhead when they fit) | always (keep routed experts in "
+                        "CPU RAM and stream chunks to GPU) | never (always load full layer onto GPU). "
+                        "Execution/memory only: not a recipe or signature input")
+    p.add_argument("--offload-expert-chunk", type=_positive_int_arg, default=None, metavar="N",
+                   help="experts per GPU transfer chunk when --offload-experts is active (default: auto-sized to "
+                        "<= 4 GiB/chunk, aligned to 16). Execution/memory only: not a recipe or signature input")
     return p
 
 

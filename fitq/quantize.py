@@ -232,42 +232,61 @@ def _spawn_stage_subprocess(modname: str, argv: list[str], *, extra_env: dict[st
 _CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup"})
 
 
+def _strip_argv_flags(
+    argv: list[str],
+    val_flags: tuple[str, ...] = (),
+    bool_flags: frozenset[str] | tuple[str, ...] = (),
+) -> list[str]:
+    norm: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok in val_flags:
+            i += 2
+            continue
+        if tok in bool_flags:
+            i += 1
+            continue
+        norm.append(tok)
+        i += 1
+    return norm
+
+
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip disk/cleanup-ephemeral execution knobs from plan_signature for safe resume (A1-P0-1)."""
+    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, disk/cleanup flags) from plan_signature."""
+    ephemeral_offload = ("--offload-experts", "--offload-expert-chunk")
     name = stage.get("name")
     if name == "hout":
-        argv = list(stage.get("argv") or [])
-        norm_argv: list[str] = []
-        i = 0
-        while i < len(argv):
-            tok = str(argv[i])
-            if tok in ("--row-chunk", "--mem-divisor"):
-                i += 2
-                continue
-            norm_argv.append(tok)
-            i += 1
         return {
             "name": "hout",
             "module": stage.get("module"),
-            "argv": norm_argv,
+            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", *ephemeral_offload)),
         }
-    if name == "convert":
-        norm_argv = [str(tok) for tok in (stage.get("argv") or ()) if str(tok) not in _CONVERT_SIGNATURE_STRIP_FLAGS]
-        out = {
-            "name": "convert",
-            "module": stage.get("module"),
-            "argv": norm_argv,
-        }
-        if "multi_gpu" in stage:
-            out["multi_gpu"] = stage["multi_gpu"]
-        return out
+    bool_strip = _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert" else ()
     out = {
         "name": name,
         "module": stage.get("module"),
-        "argv": list(stage.get("argv") or ()),
+        "argv": _strip_argv_flags(list(stage.get("argv") or ()), ephemeral_offload, bool_strip),
     }
     if "multi_gpu" in stage:
-        out["multi_gpu"] = stage["multi_gpu"]
+        mg = dict(stage["multi_gpu"])
+        if isinstance(mg.get("lead"), dict) and "argv" in mg["lead"]:
+            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), ephemeral_offload, bool_strip)}
+        if isinstance(mg.get("workers"), list):
+            mg["workers"] = [
+                {**w, "argv": _strip_argv_flags(list(w["argv"]), ephemeral_offload, bool_strip)}
+                if isinstance(w, dict) and "argv" in w else w
+                for w in mg["workers"]
+            ]
+        if isinstance(mg.get("clean_argv"), list):
+            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), ephemeral_offload, bool_strip)
+        if isinstance(mg.get("shards"), list):
+            mg["shards"] = [
+                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), ephemeral_offload, bool_strip)}
+                if isinstance(sh, dict) and "argv" in sh else sh
+                for sh in mg["shards"]
+            ]
+        out["multi_gpu"] = mg
     return out
 
 
@@ -609,6 +628,7 @@ def _build_hout_waves_plan(
     segment: int = 1,
     free_bytes_override: int | None = None,
     defer_disk_error: bool = False,
+    offload_argv: list[str] | None = None,
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan (Live Bug #2).
 
@@ -691,6 +711,8 @@ def _build_hout_waves_plan(
                 s_argv += ["--rows", str(hout_rows)]
             if model_settings:
                 s_argv += ["--model-settings", model_settings]
+            if offload_argv:
+                s_argv += list(offload_argv)
             sh_spec: dict = {
                 "gpu": gid,
                 "row_range": f"{r0}:{r1}",
@@ -739,6 +761,7 @@ def _build_hout_waves_plan(
             "segment": int(max(1, segment)),
             "is_looped": bool(is_looped),
             "model_settings": model_settings,
+            "offload_argv": list(offload_argv or ()),
         },
     }
 
@@ -811,6 +834,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(
             "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
         )
+    offload_mode = str(getattr(a, "offload_experts", "auto") or "auto")
+    offload_chunk = getattr(a, "offload_expert_chunk", None)
+    if offload_chunk is not None and int(offload_chunk) < 1:
+        raise QuantizeError(f"--offload-expert-chunk must be >= 1, got {offload_chunk}")
+    offload_argv: list[str] = []
+    if offload_mode != "auto":
+        offload_argv += ["--offload-experts", offload_mode]
+    if offload_chunk is not None:
+        offload_argv += ["--offload-expert-chunk", str(int(offload_chunk))]
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
     if used_default_text:
@@ -1075,6 +1107,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         ]
         if opts["model_settings"]:
             sens_argv += ["--model-settings", opts["model_settings"]]
+        if offload_argv:
+            sens_argv += offload_argv
         sens_stage: dict = {
             "name": "sensitivity",
             "module": "fitq.budget.auto_sensitivity",
@@ -1094,6 +1128,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             ]
             if opts["model_settings"]:
                 clean_argv += ["--model-settings", opts["model_settings"]]
+            if offload_argv:
+                clean_argv += offload_argv
             shard_specs = []
             shard_dirs = []
             for idx_g, gid in enumerate(gpus):
@@ -1110,6 +1146,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 ]
                 if opts["model_settings"]:
                     s_argv += ["--model-settings", opts["model_settings"]]
+                if offload_argv:
+                    s_argv += offload_argv
                 shard_specs.append({"gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}", "argv": s_argv})
             sens_stage["multi_gpu"] = {
                 "mode": "shard_merge",
@@ -1215,6 +1253,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hout_argv += ["--rows", str(hout_rows)]
         if opts["model_settings"]:
             hout_argv += ["--model-settings", opts["model_settings"]]
+        if offload_argv:
+            hout_argv += offload_argv
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         defer_hout_disk = (not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file()
         mg_hout = _build_hout_waves_plan(
@@ -1238,6 +1278,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             carry_mult=carry_mult,
             segment=est_hout_seg,
             defer_disk_error=defer_hout_disk,
+            offload_argv=offload_argv,
         )
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1280,6 +1321,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     ]
     if getattr(a, "low_disk", False):
         conv_argv.append("--low-disk")
+    if offload_argv:
+        conv_argv += offload_argv
     if is_moe and not is_looped:
         conv_argv.append("--capture-spill")
     if info.get("has_table"):
@@ -1544,6 +1587,11 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--low-disk", action="store_true",
                        help="Delete each work/layers/*.pt checkpoint immediately after copying it into model.fitq "
                             "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
+    g_adv.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
+                       help="Within-layer MoE expert CPU offload: auto (default, triggers only when a layer's experts "
+                            "exceed GPU VRAM headroom) | always | never")
+    g_adv.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
+                       help="Experts per GPU transfer chunk when --offload-experts is active (default: auto <= 4 GiB/chunk)")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
@@ -1728,6 +1776,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
                 has_history=bool(wpp.get("has_history", False)),
                 carry_mult=wpp.get("carry_mult"),
                 segment=int(wpp.get("segment", 1)),
+                offload_argv=list(wpp.get("offload_argv") or ()),
             )
             if rebuilt is None:
                 st.pop("multi_gpu", None)

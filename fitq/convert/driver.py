@@ -267,7 +267,14 @@ def main(argv=None, *, hout_legacy: str | None = None):
     rec = recipe_of(a, choice, st)
     banner(rec)
     dev = a.device
-    arch = load_arch(a.model, dev, settings=st)
+    arch = load_arch(
+        a.model,
+        dev,
+        settings=st,
+        offload_experts=a.offload_experts,
+        offload_expert_chunk=a.offload_expert_chunk,
+    )
+    arch.offload_log = log
     if a.read_threads < 0:
         raise SystemExit(f"--read-threads {a.read_threads}: 0 (one thread) or more")
     if a.read_threads:
@@ -592,7 +599,9 @@ def main(argv=None, *, hout_legacy: str | None = None):
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
-                       "--device", dev] + (["--model-settings", a.model_settings] if a.model_settings else [])
+                       "--device", dev, "--offload-experts", a.offload_experts] + (
+                       ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
+                       ["--model-settings", a.model_settings] if a.model_settings else [])
                 if a.budget_min is not None:
                     cmd += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
                 with clock.phase("statistics"):
