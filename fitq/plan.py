@@ -72,7 +72,8 @@ def add_targeting_arguments(
                       help="Target average bits per weight (2.0..8.0; mixed-width FITQ auto-allocation)")
 
     g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default=None,
-                       help="Calibration quality tier: max (default — two-sided Hessians + 2x search effort + "
+                       help="Calibration quality tier: max (default — two-sided Hessians + asymmetric 2x search effort "
+                            "(t2=2048, t2p5=1024, t3=512 constrained, t3p5..t6=1024 dense / 512 routed) + "
                             "fast 32-row KL sensitivity & auto-scaled clean MoE routing pass; resolves cleanly to "
                             "fixed-width two-sided + 2x effort with --bits/--width-map), "
                             "standard (two-sided Hessians, 1x effort, no sensitivity scan), "

@@ -50,7 +50,7 @@ NAMED = ("t6", "t5", "t4")   # codes a map names by themselves (no width of thei
 # the old spellings are aliases (codes.PUBLIC_NAME): WIDTH_RX accepts both, width_choice canonicalises with code_name
 WIDTH_RX = re.compile(r"(?:(?:[2345]|[23]\.5|6p|t[456]|pdf[56]|sd_pair_famA24k8)(?::[^:\s]+)?|6|8|exact|asis)")   # fullmatch
 PLAIN = {"8": "plain8", "6": "plain6"}   # plain widths -> the choice sentinel the layer code stores them by
-MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5"})   # FITQ 1.0 codes whose 1x keep (1024) is capped by --moe-keep on routed experts
+MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5", "t6"})   # FITQ 1.0 split-trellis codes capped by --moe-keep on routed experts
 _RX: dict = {}
 
 
@@ -58,7 +58,7 @@ _MOE_KEEP_CACHE: dict[tuple, object] = {}
 
 
 def apply_moe_keep(c, moe_keep: int):
-    """Cap routed-expert beam keep for t3p5 / t4 / t5 when moe_keep > 0 and no explicit :EFFORT was pinned."""
+    """Cap routed-expert beam keep for t3p5 / t4 / t5 / t6 when moe_keep > 0 and no explicit :EFFORT was pinned."""
     if not moe_keep or isinstance(c, str) or c.name not in MOE_KEEP_CODES or c.keep <= moe_keep:
         return c
     key = (c.name, c.end, c.kernel, int(moe_keep))
@@ -207,8 +207,8 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     effort), other coded widths -> codes.default_code(w) (this process's snapshot: 0.2 adds 2 / 2.5), or for a width
     with no code there the one test-only code of that
     width the process switches on (fitq.format.codes.test_code_for_bits; e.g. 2 -> sy_av4f4); at its default effort
-    (or `default_effort_override` when set and supported by the code) unless "W:EFFORT" names one"""
-    from fitq.format.codes import CodeChoice, code_name, default_code, effort_ok, efforts_of, test_code_for_bits
+    (or `resolve_effort(code, default_effort_override)` when set) unless "W:EFFORT" pins a literal effort"""
+    from fitq.format.codes import CodeChoice, code_name, default_code, effort_ok, efforts_of, resolve_effort, test_code_for_bits
     if w in ("8", "6", "exact", "asis"):
         if w == "6":
             from fitq.format.codes import SNAPSHOT
@@ -234,7 +234,7 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
         try:
             if effort and not effort_ok(ws, effort):
                 raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {ws} has {efforts_of(ws)}")
-            eff_use = effort or (default_effort_override if (default_effort_override and effort_ok(ws, default_effort_override)) else None)
+            eff_use = effort or resolve_effort(ws, default_effort_override, fallback_default=True)
             if ws == choice.name and (not eff_use or eff_use == choice.effort):
                 return choice
             return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel)
@@ -251,7 +251,7 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     if effort:
         if not effort_ok(name, effort):   # 0.2: 1x / Nx (the effort table), keep<N>; spec efforts; e labels
             raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {name} has {efforts_of(name)}")
-    eff_use = effort or (default_effort_override if (default_effort_override and effort_ok(name, default_effort_override)) else None)
+    eff_use = effort or resolve_effort(name, default_effort_override, fallback_default=True)
     if own and (not eff_use or eff_use == choice.effort):
         return choice
     return CodeChoice(name, eff_use, end if name == choice.name else None, kernel)
@@ -265,7 +265,7 @@ def resolve(groups: dict, unit_roles: dict, choice, role_choice: dict, allow_spl
             kernel="auto", *, st, moe_keep: int = 0, default_effort_override: str | None = None) -> dict:
     """{unit: choice} of the units the map names (most specific key wins), checked against the checkpoint's units and
     the engine groups (on every unit's resolved choice: map > --role-code > the file's code); st: the model settings;
-    moe_keep: when > 0, caps routed-expert t3p5/t4/t5 beam keep unless the widthmap entry explicitly pins :EFFORT."""
+    moe_keep: when > 0, caps routed-expert t3p5/t4/t5/t6 beam keep unless the widthmap entry explicitly pins :EFFORT."""
     from fitq.convert.roles import OPTIONAL_ROLES, OPTIONAL_STORES, PACKED_ROLES, UnknownRole
     layer_rx, exp_rx, _ = _rx(st)
     xm = st.experts_module

@@ -45,6 +45,22 @@ DEFAULT_CODE = {2: "t2", 2.5: "t2p5", 3: "t3", 3.5: "t3p5", 4: "t4", 5: "t5", 6:
 DEFAULT_CODES = {"1.0": DEFAULT_CODE}
 VALID_BITS = (2, 2.5, 3, 3.5, 4, 5, 6)
 
+# Asymmetric per-code effort table ("Arm C-constrained") used under --quality max / --effort 2x:
+#   - Low-bit SyAv codes receive high search effort where it lowers KL (t2=2048, t2p5=1024, t3=512 constrained).
+#   - Split-trellis codes (t3p5..t6) stay at 1x (keep=1024) on dense layers to avoid the 3.1-3.5x K=2048
+#     shared-memory spill cliff, and are further capped by --moe-keep (default 512) on routed experts.
+ASYM_MAX_EFFORT: dict[str, str] = {
+    "t2": "1x",      # keep=2048, constrained
+    "t2p5": "2x",    # keep=1024, constrained
+    "t3": "4x",      # keep=512,  constrained (never widened)
+    "t3p5": "1x",    # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "t4": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "t5": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "t6": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
+}
+
+_TILE_CLS_CACHE: dict[tuple, type] = {}
+
 SNAPSHOTS = ("1.0",)
 FORMATS = ("1.0",)
 SNAPSHOT = "1.0"
@@ -224,6 +240,25 @@ def effort_ok(name: str, effort: str, snapshot: str | None = None) -> bool:
     return effort in efforts_of(name, snapshot)
 
 
+def resolve_effort(name: str, effort: str | None, *, fallback_default: bool = False) -> str | None:
+    """Resolve a run-level ``--effort`` label for a specific FITQ 1.0 code.
+
+    - ``None`` -> ``None`` (the code's spec ``DEFAULT_EFFORT``, i.e. ``1x``).
+    - ``"2x"`` -> asymmetric per-code max effort (``ASYM_MAX_EFFORT``):
+      ``t2->1x (2048)``, ``t2p5->2x (1024)``, ``t3->4x (512, constrained)``,
+      ``t3p5/t4/t5/t6->1x (1024 dense; routed experts capped by --moe-keep 512)``.
+    - Any other explicit label (``"1x"``, ``"4x"``, ``"keep<N>"``, ``"e1"``) is passed through
+      literally when supported by ``name`` (or ``None`` when ``fallback_default=True`` and unsupported).
+    """
+    if effort is None:
+        return None
+    if effort == "2x" and name in ASYM_MAX_EFFORT:
+        return ASYM_MAX_EFFORT[name]
+    if fallback_default and not effort_ok(name, effort):
+        return None
+    return effort
+
+
 def choice_of_record(cd: dict, snapshot: str | None = None, kernel: str | None = None) -> "CodeChoice":
     """Rebuild a CodeChoice from a recorded code dict."""
     raw_code = cd.get("code")
@@ -319,17 +354,40 @@ class CodeChoice:
             return None
         return dict(label=self.effort, keep=int(self.keep), unit_x=float(self.unit_x), table_sha256=self.table_sha256)
 
+    def batch_key(self) -> tuple:
+        """Canonical value-equality key for lockstep encoder grouping (independent of object identity)."""
+        return (
+            "fitq_tile",
+            self.snapshot,
+            self.name,
+            float(self.rate),
+            int(self.keep),
+            float(self.unit),
+            float(self.centre),
+            self.end,
+            self.kernel,
+        )
+
     def quantizer(self, tensor_name: str = "?"):
-        if not hasattr(self, "_tile_cls"):
+        key = self.batch_key()
+        tile_cls = _TILE_CLS_CACHE.get(key)
+        if tile_cls is None:
             from fitq.convert.trellis import _TileTrellisQuantizer
-            choice = self
+            default_pm = self.pm
 
             class Tile(_TileTrellisQuantizer):
-                def _make_code(self, device):
-                    return choice.pm
+                _batch_key = key
 
-            self._tile_cls = Tile
-        return self._tile_cls(tensor_name)
+                def __init__(self, name: str = "?", pm=None):
+                    super().__init__(name)
+                    self._pm = default_pm if pm is None else pm
+
+                def _make_code(self, device):
+                    return self._pm
+
+            tile_cls = Tile
+            _TILE_CLS_CACHE[key] = tile_cls
+        return tile_cls(tensor_name, pm=self.pm)
 
     @property
     def nsteps(self) -> int:

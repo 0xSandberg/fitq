@@ -34,7 +34,7 @@ FIXED = ("head_chunk", "expert_chunk")
 # and per claim (--tap-chunk)
 CHUNKING = FIXED + ("tap_chunk",)
 MAX_BATCH_TOKENS = 32768   # max --calib-bs x row length per batch
-MOE_KEEP_10 = 512   # default routed-expert beam keep for t3p5/t4/t5 in FITQ 1.0
+MOE_KEEP_10 = 512   # default routed-expert beam keep for t3p5/t4/t5/t6 in FITQ 1.0
 
 
 def effective_moe_keep(a) -> int:
@@ -159,8 +159,9 @@ def parser():
     p.add_argument("--allow-lowbit", action="store_true",
                    help="allow more than 1e9 weights at 2 / 2.5 bits in a single run")
     p.add_argument("--effort", default=DEFAULTS["effort"],
-                   help="search effort label: 1x (default), 2x, or keep<N> (pins beam keep N at the "
-                        "spec's default unit). Recorded in every tensor entry")
+                   help="search effort label: 1x (default), 2x (asymmetric per-code max effort: t2=2048, t2p5=1024, "
+                        "t3=512 constrained, t3p5..t6=1024 dense / --moe-keep routed), 4x (where defined), or keep<N> "
+                        "(pins literal beam keep N at the spec's default unit). Recorded in every tensor entry")
     p.add_argument("--end", default=DEFAULTS["end"], choices=[None, "widened", "constrained"])
     p.add_argument("--kernel", default=DEFAULTS["kernel"], choices=["auto", "generic"])
     p.add_argument("--trunc-rerun", default="off", choices=["off", "pm_viterbi"],
@@ -290,9 +291,9 @@ def parser():
                    help="MoE models, trunk layers: routed experts onesided (default, skips routed-expert H_out) "
                         "or twosided; dense linears follow --moe-dense; --rounding onesided forces one-sided everywhere")
     p.add_argument("--moe-keep", type=int, default=None, metavar="N",
-                   help="MoE models, trunk routed experts (t3p5 / t4 / t5) without an explicit :EFFORT pin: max beam "
-                        "keep N (default: 512; 0 = full spec keep; e.g. 256 for fast drafts). Dense / attention / "
-                        "shared / head / MTP always stay at full keep")
+                   help="MoE models, trunk routed experts (t3p5 / t4 / t5 / t6) without an explicit :EFFORT pin: max "
+                        "beam keep N (default: 512; 0 = off / uncap to run effort; e.g. 256 for fast drafts). Dense / "
+                        "attention / shared / head / MTP stay at their own effort (1024 on t3p5..t6 under --effort 2x)")
     p.add_argument("--mtp", default=DEFAULTS["mtp"], type=ends_value("mtp"), metavar="packed4|asshipped|omit|CODE[:EFFORT]",
                    help="MTP / drafting block: packed4 (default) = packed with the 4-bit code (t4), two-sided "
                         "(needs MTP output statistics); CODE[:EFFORT] = any FITQ code; asshipped = stored exact "
@@ -572,7 +573,7 @@ def recipe_of(a, choice, st=None) -> dict:
     if st is not None and st.recipe:   # the model's own defaults (settings recipe block), with its settings file
         r["model_recipe"] = dict(settings=st.record(), switches=dict(sorted(st.recipe.items())))
     if a.role_code:              # recorded only when given: the decided recipe's files keep their recipe keys
-        r["role_code"] = dev["role_code"] = role_code_table(a.role_code, st)
+        r["role_code"] = dev["role_code"] = role_code_table(a.role_code, st, default_effort_override=a.effort)
     if a.mtp_code:               # recorded only when given (default: the 4-bit default code, the decided recipe's keys)
         r["mtp_code"] = dev["mtp_code"] = canonical_value(a.mtp_code)
     if a.block_order != "storage":   # study arm L1: recorded only when on
@@ -587,12 +588,12 @@ def recipe_of(a, choice, st=None) -> dict:
     return r
 
 
-def role_code_table(specs: list, st=None) -> dict:
+def role_code_table(specs: list, st=None, default_effort_override: str | None = None) -> dict:
     """--role-code values -> {role: "code:effort" | "plain8" | "plain6" | "exact" | "asis"}, checked (unknown role /
     code / effort, duplicate role, exact for routed experts, or retired kinds in FITQ 1.0 raise hard errors).
     ROLE: a trunk role of the model (settings role_code_roles; no settings: any packed trunk role of fitq.convert.roles)."""
     from fitq.format import codes
-    from fitq.format.codes import code_info, load_spec
+    from fitq.format.codes import code_info, default_effort, effort_ok, efforts_of, resolve_effort
     from fitq.convert.roles import PACKED_ROLES
     roles = st.role_code_roles if st is not None else tuple(sorted(PACKED_ROLES - {"mtp_fc"}))
     out = {}
@@ -629,8 +630,8 @@ def role_code_table(specs: list, st=None) -> dict:
             code_info(code)
         except ValueError as e:
             raise SystemExit(f"--role-code {s!r}: {e} (or plain8, plain6, exact)") from None
-        from fitq.format.codes import default_effort, effort_ok, efforts_of
-        effort = effort or default_effort(code)
+        if not effort:
+            effort = resolve_effort(code, default_effort_override, fallback_default=True) or default_effort(code)
         if not effort_ok(code, effort):
             raise SystemExit(f"--role-code {s!r}: effort {effort!r}; {code} has {efforts_of(code)}")
         out[role] = f"{code}:{effort}"
@@ -642,7 +643,7 @@ def role_choices(a, choice, st=None) -> dict:
     reuses `choice`, so its tensors are rounded exactly as without the option)."""
     from fitq.format.codes import CodeChoice
     out = {}
-    for role, v in (role_code_table(a.role_code, st) if a.role_code else {}).items():
+    for role, v in (role_code_table(a.role_code, st, default_effort_override=a.effort) if a.role_code else {}).items():
         if v in ("plain8", "plain6", "exact", "asis"):
             out[role] = v
             continue

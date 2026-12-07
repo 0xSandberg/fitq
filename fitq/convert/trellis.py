@@ -36,6 +36,27 @@ class _TileTrellisQuantizer(Quantizer):
         self.tensor_name = tensor_name
         self.last_states = None
 
+    def batch_key(self):
+        """Canonical value-equality key for lockstep batching across quantizer instances."""
+        bk = getattr(self, "_batch_key", None)
+        if bk is not None:
+            return bk
+        if self.code is not None:
+            pm = self.code
+            return (
+                "fitq_pm",
+                int(pm.L),
+                int(pm.kS),
+                int(pm.V),
+                pm.mode,
+                int(pm.keep),
+                float(pm.unit),
+                float(pm.centre),
+                pm.end,
+                pm.kernel,
+            )
+        return type(self)
+
     def _make_code(self, device):
         raise NotImplementedError
 
@@ -101,13 +122,25 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.format.tables import SCALE_FLOOR
 
         ctx = pmvit.current_deferred_status()
+        fnz_list = []
+        for q in qs:
+            fnz = getattr(q, "_floored_nz", None)
+            fnz_list.append(fnz if (fnz is not None and fnz.shape == q.s.shape) else None)
+        non_none = [f for f in fnz_list if f is not None]
+        if non_none:
+            has_any_fnz = (
+                bool(torch.cat([f.reshape(-1) for f in non_none]).any())
+                if len(non_none) > 1
+                else bool(non_none[0].any())
+            )
+        else:
+            has_any_fnz = False
         res, o = [], 0
-        for q, Wb, Xq in zip(qs, Wbs, Xs):
+        for q, Wb, Xq, fnz in zip(qs, Wbs, Xs, fnz_list):
             t = Xq.shape[0]
             q.last_states = sts[o:o + t]
             q_out = q._untile(out[o:o + t], *Wb.shape) * q.s
-            fnz = getattr(q, "_floored_nz", None)
-            if fnz is not None and fnz.shape == q.s.shape:
+            if has_any_fnz and fnz is not None:
                 w64 = Wb.double()
                 q64 = q_out.double()
                 ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
