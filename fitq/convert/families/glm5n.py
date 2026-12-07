@@ -167,6 +167,7 @@ class Glm5NextArch(DecoderArch):
         """mod (on the meta device) filled from raw (name -> checkpoint tensor, every parameter and buffer exactly once)
         in the model dtype, the fp32-kept ones in fp32; routed experts and router patched."""
         from fitq.convert.arch import set_module_tensor
+        offload_names, chunk_size = self._plan_layer_offload(raw, where)
         params = dict(mod.named_parameters()) | dict(mod.named_buffers())
         low = self.dtype in (torch.float16, torch.bfloat16)
         filled = set()
@@ -178,7 +179,8 @@ class Glm5NextArch(DecoderArch):
                 raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             want = ((torch.float32 if low and any(k in name for k in self.keep_fp32) else self.dtype)
                     if p.is_floating_point() else p.dtype)
-            set_module_tensor(mod, name, t.to(self.dev, want))
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(mod, name, t.to(target_dev, want))
             filled.add(name)
         missing = [n for n in params if n not in filled]
         if missing:
@@ -188,6 +190,8 @@ class Glm5NextArch(DecoderArch):
         ex = self.experts(mod)
         if ex is not None:
             ex.forward = grouped_experts_forward.__get__(ex)
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(mod), self.st.arch["routers"])
         return mod
 

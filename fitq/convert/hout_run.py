@@ -34,7 +34,13 @@ def main():
     p.add_argument("--device", default="cuda")
     p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
     p.add_argument("--sums", default="ieee", choices=["ieee", "bf16", "split"], help="fitq.convert.hout --sums")
+    p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
+                   help="within-layer MoE expert CPU offload: auto (default) | always | never")
+    p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
+                   help="experts per GPU transfer chunk when --offload-experts is active")
     a = p.parse_args()
+    if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
+        sys.exit(f"hout_run: --offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
     if a.experts == "on":
         a.experts = "loop"
     if os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":
@@ -46,7 +52,13 @@ def main():
     from fitq.convert.driver import fp32_ieee
     torch.set_num_threads(6)
     precision = fp32_ieee()
-    arch = load_arch(a.model, a.device, settings=a.model_settings)
+    arch = load_arch(
+        a.model,
+        a.device,
+        settings=a.model_settings,
+        offload_experts=a.offload_experts,
+        offload_expert_chunk=a.offload_expert_chunk,
+    )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
     try:

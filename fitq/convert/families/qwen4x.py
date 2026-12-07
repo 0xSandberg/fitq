@@ -372,10 +372,11 @@ class Qwen4ExpArch(Qwen35Arch):
         self._pos: dict = {}
         self._kw: dict = {}
 
-    def _fill(self, mod: nn.Module, prefix: str) -> nn.Module:
+    def _fill(self, mod: nn.Module, prefix: str, *, expert_prefix: str = "") -> nn.Module:
         """A small module filled from the checkpoint tensors under prefix (every parameter exactly once)."""
         from fitq.convert.arch import set_module_tensor
         own = dict(mod.named_parameters())
+        offload_names, chunk_size = self._plan_layer_offload(own, prefix, prefix=expert_prefix) if expert_prefix else (set(), None)
         names = self.ck.names(prefix)
         if sorted(k[len(prefix):] for k in names) != sorted(own):
             raise KeyError(f"{prefix}: checkpoint tensors {sorted(names)} != module parameters {sorted(own)}")
@@ -385,9 +386,13 @@ class Qwen4ExpArch(Qwen35Arch):
             t = self.ck.get(k)
             if tuple(t.shape) != tuple(p.shape):
                 raise ValueError(f"{k}: shape {tuple(t.shape)} != module {tuple(p.shape)}")
-            set_module_tensor(mod, rel, t.to(self.dev, self.dtype))
+            target_dev = torch.device("cpu") if rel in offload_names else self.dev
+            set_module_tensor(mod, rel, t.to(target_dev, self.dtype))
         refuse_empty_buffers(mod, prefix)
-        return mod.eval().requires_grad_(False)
+        mod = mod.eval().requires_grad_(False)
+        if offload_names and hasattr(mod, "layers") and len(mod.layers) > 0:
+            self._mark_offloaded_experts(self.experts(mod.layers[0]), chunk_size)
+        return mod
 
     def identity(self) -> dict:
         d = super().identity()
@@ -494,7 +499,7 @@ class Qwen4ExpArch(Qwen35Arch):
             m.layers = nn.ModuleList([self.Layer(tc_m, self.n_layers)])
         if m.layers[0].ple is not None:
             raise ValueError("MTP layer got a PLE block")
-        m = self._fill(m, pre)
+        m = self._fill(m, pre, expert_prefix="layers.0.")
         ex = self.experts(m.layers[0])
         ex.forward = grouped_experts_forward.__get__(ex)
         pin_router(self.router(m.layers[0]), self.st.arch["routers"])

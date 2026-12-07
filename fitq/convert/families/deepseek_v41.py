@@ -969,6 +969,7 @@ class DeepSeekV41Arch(BaseArch):
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         from fitq.convert.arch import set_module_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
+        offload_names, chunk_size = self._plan_layer_offload(raw, f"layer {l}")
         with torch.device("meta"):
             layer = self.new_layer(l)
         params = dict(layer.named_parameters()) | dict(layer.named_buffers())
@@ -980,7 +981,8 @@ class DeepSeekV41Arch(BaseArch):
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             target_dt = torch.float32 if name in self._FP32_PARAMS else self.dtype
-            set_module_tensor(layer, name, t.to(self.dev, target_dt))
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(layer, name, t.to(target_dev, target_dt))
             filled.add(name)
         # bias_vl is optional in text-only synthetic checkpoints
         if "ffn.gate.bias_vl" in params and "ffn.gate.bias_vl" not in filled:
@@ -994,6 +996,8 @@ class DeepSeekV41Arch(BaseArch):
         ex = self.experts(layer)
         if ex is not None:
             ex.forward = grouped_experts_forward.__get__(ex)
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(layer), self.st.arch["routers"])
             ex.fitq_blocks = {}
         self.patch_layer(layer, l)

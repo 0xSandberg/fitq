@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.families import (
     BaseArch,
+    offloaded_experts_forward,
     pin_router,
     refuse_empty_buffers,
     register_family,
@@ -228,6 +229,12 @@ class ErgoExperts(nn.Module):
         return _relu2(h)
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
+        if (
+            self.gate_up_proj.device != hidden_states.device
+            or self.down_proj.device != hidden_states.device
+            or getattr(self, "_offload_experts", False)
+        ):
+            return offloaded_experts_forward(self, hidden_states, top_k_index, top_k_weights, variant="ergo")
         T, K = top_k_index.shape
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
@@ -405,6 +412,7 @@ class ErgoArch(BaseArch):
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         from fitq.convert.arch import set_module_tensor
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
+        offload_names, chunk_size = self._plan_layer_offload(raw, f"layer {l}")
         with torch.device("meta"):
             layer = self.new_layer(l)
         params = dict(layer.named_parameters()) | dict(layer.named_buffers())
@@ -416,7 +424,8 @@ class ErgoArch(BaseArch):
             if tuple(p.shape) != tuple(t.shape):
                 raise ValueError(f"layer {l}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
             target_dt = torch.float32 if name in self._FP32_PARAMS else self.dtype
-            set_module_tensor(layer, name, t.to(self.dev, target_dt))
+            target_dev = torch.device("cpu") if name in offload_names else self.dev
+            set_module_tensor(layer, name, t.to(target_dev, target_dt))
             filled.add(name)
         missing = [n for n, _ in layer.named_parameters() if n not in filled]
         if missing:
@@ -425,6 +434,8 @@ class ErgoArch(BaseArch):
         layer.eval().requires_grad_(False)
         ex = self.experts(layer)
         if ex is not None:
+            if offload_names:
+                self._mark_offloaded_experts(ex, chunk_size)
             pin_router(self.router(layer), self.st.arch["routers"])
             ex.fitq_blocks = {}
         self.patch_layer(layer, l)
