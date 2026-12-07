@@ -251,7 +251,7 @@ class Inkling2LoopArch(DecoderArch):
             full = f"{keep_name}.{name}" if keep_name else name
             want = ((torch.float32 if low and any(k in full for k in self.keep_fp32) else self.dtype)
                     if p.is_floating_point() else p.dtype)
-            set_module_tensor(mod, name, t.to(self.dev, want))
+            set_module_tensor(mod, name, t.to(want).to(self.dev))
             filled.add(name)
         missing = [n for n in params if n not in filled]
         if missing:
@@ -427,3 +427,112 @@ class Inkling2LoopArch(DecoderArch):
 def _matches(pattern: str, name: str) -> bool:
     import re
     return re.search(pattern, name) is not None
+
+
+def _matches(pattern: str, name: str) -> bool:
+    import re
+    return re.search(pattern, name) is not None
+
+
+@register_family("inkling2_small")
+class Inkling2SmallArch(Inkling2LoopArch):
+    """Inkling-2-Small (transformers 5.24 inkling2, unlooped 48-layer text model), one decoder layer at a time."""
+    CODE_PATH = "inkling2_small"
+
+    def __init__(self, path, device="cuda", dtype=torch.bfloat16, settings=None):
+        from transformers import AutoConfig
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
+        self.path = Path(path)
+        self.dev, self.dtype = device, dtype
+        self.st = st = settings or for_model(path)
+        self.ck = Checkpoint(path)
+        cfg = AutoConfig.from_pretrained(path)
+        self.model_type = cfg.model_type
+        if self.model_type not in st.model_types or st.arch["code_path"] != self.CODE_PATH:
+            raise ValueError(f"{path}: model_type {self.model_type!r} with settings {st.name} (code path "
+                             f"{st.arch['code_path']}) is not a {type(self).__name__} model")
+        self.M = M = importlib.import_module(st.arch["transformers_module"])
+        c = st.arch["classes"]
+        self.Norm, self.Rot = getattr(M, c["norm"]), None
+        self.layer_classes = {k: getattr(M, v) for k, v in c["layers"].items()}
+        self.tc = tc = getattr(cfg, st.arch["text_config"]) if st.arch["text_config"] else cfg
+        tc._attn_implementation = "eager"
+        tc.use_cache = False
+        self.check_layer_types()
+        self.n_layers = L = tc.num_hidden_layers
+        self.D = D = tc.hidden_size
+        self.moe = st.moe
+        self.tied = bool(getattr(tc, "tie_word_embeddings", False))
+        if self.tied:
+            raise ValueError("inkling2_small: the converter expects separate embedding and head tensors")
+        self.keep_fp32 = tuple(M.Inkling2PreTrainedModel._keep_in_fp32_modules_strict or ())
+
+        # Unlooped attention-residual carried state: current hidden + block states (one per n_layers_per_attn_res_block)
+        self.block = tc.n_layers_per_attn_res_block
+        self.final_blocks = (L + self.block - 1) // self.block
+        self.slots = {"h": (0, 1), "blocks": (1, self.final_blocks)}
+        self.W = D * (1 + self.final_blocks)
+
+        mp = get_checkpoint_conversion_mapping(st.arch["conversion_mapping"])
+        ren = [t for t in mp if isinstance(t, WeightRenaming)]
+        self._converters = [t for t in mp if isinstance(t, WeightConverter)]
+        self.target, self.conv_of = {}, {}
+        for k in self.ck.names(st.prefix):
+            t, src = rename_source_key(k, ren, self._converters)
+            self.target[k] = t
+            if src is not None:
+                self.conv_of[k] = next(cv for cv in self._converters if src in cv.source_patterns)
+        lp = st.arch["module_layer_prefix"]
+        self.layer_src: dict = {}
+        self.model_src: dict = {}
+        for k, t in self.target.items():
+            if t.startswith(lp):
+                l, _, local = t[len(lp):].partition(".")
+                self.layer_src.setdefault(int(l), {}).setdefault(local, []).append(k)
+            else:
+                self.model_src.setdefault(t, []).append(k)
+        for l in range(L):
+            if l not in self.layer_src:
+                raise KeyError(f"{path}: no checkpoint tensors for decoder layer {l}")
+        mn = st.arch["model_names"]
+        self.head_name = st.head_name
+        self.embed_w = self._model_tensor(mn["embedding"]).to(device, dtype)
+        with torch.device("meta"):
+            en = self.Norm(D, eps=tc.rms_norm_eps)
+            norm = self.Norm(D, eps=tc.rms_norm_eps)
+            fin = M.Inkling2BlockAttentionResidual(tc)
+        self.embed_norm = self._fill(en, {"weight": self._model_tensor(mn["embed_norm"])}, "embedding norm")
+        self.norm = self._fill(norm, {"weight": self._model_tensor(mn["final_norm"])}, "final norm")
+        self.final_input = self._fill(fin, {"query": self._model_tensor(mn["final_input"])}, "final input",
+                                      keep_name="final_input")
+        self.message_input = None
+        self.unpadded = int(getattr(tc, "unpadded_vocab_size", None) or tc.vocab_size)
+        self.rotary = None
+        self._kw: dict = {}
+
+    def identity(self) -> dict:
+        d = DecoderArch.identity(self)
+        d.update(carry_width=self.W)
+        return d
+
+    def new_layer(self, l: int) -> nn.Module:
+        kind = "sliding" if self.tc.layer_types[l] == self.st.arch["sliding_type"] else "full"
+        return self.layer_classes[kind](self.tc, l)
+
+    def history_refs(self, a: int) -> dict:
+        """Layer a's INPUT state (a = n_layers: final state) as indices into hidden-state history (0 = embed, j+1 = layer j out)."""
+        return {"h": [a], "blocks": [i for i in range(a) if i % self.block == 0]}
+
+    def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
+                  app: int | None = None) -> torch.Tensor:
+        nb = (l + self.block - 1) // self.block
+        B, S, _ = x.shape
+        x = x.to(self.dev)
+        h = self._get(x, "h", 1)[..., 0, :]
+        blocks = self._get(x, "blocks", nb)
+        kw = self.layer_kwargs_for(l, B, S)
+        y = layer(h, blocks, **kw)
+        if l % self.block == 0:
+            blocks = torch.cat([blocks, h.unsqueeze(-2)], dim=-2)
+        return self._pack(B, S, h=y.unsqueeze(-2), blocks=blocks)
