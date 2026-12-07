@@ -2955,7 +2955,7 @@ __device__ __forceinline__ void sort_bkeys32_radix_dev(
 // 5-barrier bit-exact bucket-radix top-K selection + ascending sort of buf[0..n_collected) -> buf[0..min(n_collected, K))!
 // Reuses F->symK / F->e0s / F->e0lb (100% dead at Step 4!) as bin_cnt[256], bin_off[256], bin_cur[256].
 template <int NT_T>
-__device__ __forceinline__ void topk_and_sort_radix_dev(
+__device__ __noinline__ void topk_and_sort_radix_dev(
     SyAvFixed* F, unsigned long long* buf, int n_collected, int K) {
   constexpr int NW_T = NT_T >> 5;
   if (n_collected <= 64) {
@@ -2980,7 +2980,7 @@ __device__ __forceinline__ void topk_and_sort_radix_dev(
     }
   };
   load_k(0, k0); load_k(1, k1); load_k(2, k2); load_k(3, k3);
-  if constexpr (NT_T == 512) {
+  if constexpr (NT_T <= 512) {
     if (n_collected > 4 * NT_T) {
       load_k(4, k4); load_k(5, k5); load_k(6, k6); load_k(7, k7);
     }
@@ -3013,7 +3013,7 @@ __device__ __forceinline__ void topk_and_sort_radix_dev(
     }
   };
   cnt_k(0, k0); cnt_k(1, k1); cnt_k(2, k2); cnt_k(3, k3);
-  if constexpr (NT_T == 512) {
+  if constexpr (NT_T <= 512) {
     if (n_collected > 4 * NT_T) {
       cnt_k(4, k4); cnt_k(5, k5); cnt_k(6, k6); cnt_k(7, k7);
     }
@@ -3071,7 +3071,7 @@ __device__ __forceinline__ void topk_and_sort_radix_dev(
     }
   };
   scatter_k(0, k0); scatter_k(1, k1); scatter_k(2, k2); scatter_k(3, k3);
-  if constexpr (NT_T == 512) {
+  if constexpr (NT_T <= 512) {
     if (n_collected > 4 * NT_T) {
       scatter_k(4, k4); scatter_k(5, k5); scatter_k(6, k6); scatter_k(7, k7);
     }
@@ -3116,7 +3116,7 @@ __device__ __noinline__ int gather_stored_dev(
     }
   };
   load_r(0, k0); load_r(1, k1); load_r(2, k2); load_r(3, k3);
-  if constexpr (NT_T == 512) {
+  if constexpr (NT_T <= 512) {
     if (n_buf > 4 * NT_T) {
       load_r(4, k4); load_r(5, k5); load_r(6, k6); load_r(7, k7);
     }
@@ -3135,7 +3135,7 @@ __device__ __noinline__ int gather_stored_dev(
     }
   };
   emit_r(0, k0); emit_r(1, k1); emit_r(2, k2); emit_r(3, k3);
-  if constexpr (NT_T == 512) {
+  if constexpr (NT_T <= 512) {
     if (n_buf > 4 * NT_T) {
       emit_r(4, k4); emit_r(5, k5); emit_r(6, k6); emit_r(7, k7);
     }
@@ -3228,7 +3228,7 @@ __device__ __noinline__ int resolve_spill_dev(
 
 // Compute per-step dm1, dm2, dm3 and sorted byte-0 residue tables (ro[256], symK[256], e0s[256], e0lb[256]).
 // Uses exact 4-barrier V-shaped unimodal rank of q0 in [0..255] inside buf (free before candidate collection!).
-__device__ __forceinline__ void prepare_step_bounds_dev(
+__device__ __noinline__ void prepare_step_bounds_dev(
     SyAvFixed* F, unsigned long long* buf,
     float x0, float x1, float x2, float x3,
     uint32_t Cp, uint32_t M1, float K256, float u256) {
@@ -3967,12 +3967,12 @@ __device__ __noinline__ int free_first_step_dev(
 }
 
 template <int KS, int NT_T>
-__device__ __forceinline__ void build_slots_dev(
+__device__ __noinline__ void build_slots_dev(
     SyAvFixed* F, const uint32_t* bG, unsigned long long* buf,
     uint16_t* sbk, uint16_t* sst, uint16_t* mem, int16_t* j_slot, uint32_t* slotA,
     int Kcur, uint32_t maskB, uint32_t maskL, int LB, uint32_t Cp) {
   constexpr int NW_T = NT_T >> 5;
-  constexpr int NT_SHIFT = (NT_T == 1024) ? 10 : 9;
+  constexpr int NT_SHIFT = (NT_T == 1024) ? 10 : (NT_T == 512 ? 9 : 8);
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   if (Kcur == 1) {
     if (tid == 0) {
@@ -4048,7 +4048,7 @@ __device__ __forceinline__ void build_slots_dev(
   //   - KS==8 / KS==10: j_slot[0..n_single) = pure single-entry slots, j_slot[n_single..nslots) = multi-entry slots
   //   - KS==12:         j_slot[0..nslots)   = all slots in ascending m_min order
   // Reuses F->symK / F->e0s (dead until prepare_step_bounds_dev!) for 64-entry warp prefix offsets.
-  constexpr int MAX_CH = (NT_T == 1024) ? 2 : 4;
+  constexpr int MAX_CH = (NT_T == 1024) ? 2 : (NT_T == 512 ? 4 : 8);
   int16_t sv[MAX_CH];
   uint8_t cls[MAX_CH];
   unsigned m1_r[MAX_CH], m2_r[MAX_CH];
@@ -4124,7 +4124,7 @@ __device__ __forceinline__ void build_slots_dev(
 }
 
 template <int KS, int NT_T>
-__device__ __forceinline__ void parents_and_update_dev(
+__device__ __noinline__ void parents_and_update_dev(
     SyAvFixed* F, const unsigned long long* buf,
     const uint16_t* sbk, const uint16_t* sst, const uint16_t* mem, const uint32_t* slotA,
     uint32_t* bG, float* bM,
@@ -4243,6 +4243,462 @@ __device__ __noinline__ void finalize_dev(
   for (int t = tid; t < n; t += NT_T) {
     const uint32_t prev = (t == 0) ? (free0 ? (us[0] >> KS) : ((uint32_t)st & maskG)) : us[t - 1];
     states_out[(size_t)b * (size_t)n + t] = (int64_t)(((prev << KS) | (us[t] & SYM_MASK)) & maskL);
+  }
+}
+
+// SyAv register-spill elimination, direct multi-entry candidate passes, and 256-thread 4-blk/SM dispatch
+// adapted from mattbelli's Apache-2.0 FITQ upstream speedup patch.
+// On pre-Ampere (sm_70 Volta), isolating the candidate pass in a __noinline__ helper eliminates heavy register
+// spilling across outer step phases; on Ampere+ (sm_80+), inlining avoids ABI parameter stack overhead.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SYAV_CAND_ATTR __noinline__
+#else
+#define SYAV_CAND_ATTR __forceinline__
+#endif
+
+__device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
+    SyAvFixed* F, unsigned long long* buf, unsigned long long* my_spill,
+    const uint16_t* sbk, const uint16_t* sst, const uint16_t* mem,
+    const int16_t* j_slot, const uint32_t* slotA, const float* bM,
+    int nslots, int n_single, int K, int BUF, int SPN, bool have_spill,
+    bool use_l46, uint32_t u_T0, uint32_t u_hlo, int sh_l46, float T,
+    uint32_t Cp, uint32_t M1, float x0, float x1, float x2, float x3,
+    float K256, float u256, float dm2, float dm3, float emin0123,
+    bool no_end_filter, bool end_exact, uint32_t end_u, int cbits, uint32_t cmask, uint32_t cval) {
+  const int lane = threadIdx.x & 31;
+  const uint32_t Cp256 = Cp << 8;
+  const uint32_t h2 = (uint32_t)(lane & 3);
+  const uint32_t h2_bits = h2 << 8;
+  const uint32_t h2Cp = h2 * Cp256;
+
+  auto valid_u = [&](uint32_t u) __attribute__((always_inline)) -> bool {
+    if (end_exact) return u == end_u;
+    if (cbits > 0) return (u & cmask) == cval;
+    return true;
+  };
+
+  auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
+                         bool hit_b, float cst_b, uint32_t u_b,
+                         float& T_work_ref) __attribute__((always_inline)) {
+    const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
+    const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+    if (!(ma | mb)) return;
+    const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
+    int base_idx = 0;
+    if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
+    base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+    if (hit_a) {
+      const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
+      const uint32_t uc = __float_as_uint(cst_a);
+      const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_a;
+      if (idx < BUF) buf[idx] = key;
+      else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
+      if (use_l46) {
+        const uint32_t d = (uc > u_hlo) ? (uc - u_hlo) : 0u;
+        atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
+      }
+    }
+    if (hit_b) {
+      const int idx = base_idx + pa + __popc(mb & ((1u << lane) - 1u));
+      const uint32_t uc = __float_as_uint(cst_b);
+      const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_b;
+      if (idx < BUF) buf[idx] = key;
+      else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
+      if (use_l46) {
+        const uint32_t d = (uc > u_hlo) ? (uc - u_hlo) : 0u;
+        atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
+      }
+    }
+    if (use_l46) {
+      int do_ret = 0;
+      if (lane == 0) {
+        const int trig = atomicAdd(&F->sci[12], 0);
+        if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
+      }
+      if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+        int acc = 0, eb = NBIN - 1;
+        for (int b0 = 0; b0 < NBIN; b0 += 32) {
+          int inc = atomicAdd(&F->hist[b0 + lane], 0);
+          #pragma unroll
+          for (int off = 1; off < 32; off <<= 1) {
+            const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += y;
+          }
+          const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+          if (hb) { eb = b0 + __ffs(hb) - 1; break; }
+          acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+        }
+        if (lane == 0) {
+          if (eb < NBIN - 1) {
+            const uint32_t u_new = u_hlo + ((uint32_t)(eb + 1) << sh_l46);
+            if (u_new > u_hlo && u_new < u_T0) {
+              atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
+            }
+          }
+          atomicAdd(&F->sci[12], max(128, K >> 3));
+          atomicExch(&F->sci[13], 0);
+        }
+      }
+      const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+      T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+    }
+  };
+
+  // Phase 1: 8 consecutive pure single-entry slots x 4 h2 in parallel (4x finer load balance, uniform SMEM broadcast, 2x residue ILP)
+  if (no_end_filter) {
+    while (true) {
+      int idx0 = 0;
+      uint32_t u_tw = u_T0;
+      if (lane == 0) {
+        idx0 = atomicAdd(&F->sci[3], 8);
+        if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+      }
+      idx0 = __shfl_sync(0xFFFFFFFFu, idx0, 0);
+      if (idx0 >= n_single) break;
+      float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+      const int idx = idx0 + (lane >> 2);
+      bool act_slot = (idx < n_single);
+      float m_min = QINF;
+      uint32_t sA_h = 0u, bk_sh = 0u;
+      if (act_slot) {
+        const int s = (int)j_slot[idx];
+        const int m0 = (int)sst[s];
+        m_min = bM[mem[m0]];
+        if (m_min + emin0123 < T_work) {
+          sA_h = slotA[m0] + h2Cp;
+          bk_sh = ((uint32_t)sbk[s] << 10) | h2_bits;
+        } else {
+          act_slot = false;
+        }
+      }
+      if (!__any_sync(0xFFFFFFFFu, act_slot)) break;
+      for (int i = 0; i < 256; i += 2) {
+        const bool act_a = act_slot && (m_min + F->e0lb[i] < T_work);
+        if (!__any_sync(0xFFFFFFFFu, act_a)) break;
+        const bool act_b = act_slot && (m_min + F->e0lb[i + 1] < T_work);
+        const uint32_t wa = syav_word(sA_h + F->symK[i], M1);
+        const uint32_t wb = syav_word(sA_h + F->symK[i + 1], M1);
+        const float e0a = F->e0s[i], e0b = F->e0s[i + 1];
+        const float d1a = fmaf(-t256m<1>(wa, K256), u256, x1);
+        const float d1b = fmaf(-t256m<1>(wb, K256), u256, x1);
+        const float e1a = fmaf(d1a, d1a, e0a), e1b = fmaf(d1b, d1b, e0b);
+        const float d2a = fmaf(-t256m<2>(wa, K256), u256, x2);
+        const float d2b = fmaf(-t256m<2>(wb, K256), u256, x2);
+        const float e2a = fmaf(d2a, d2a, e1a), e2b = fmaf(d2b, d2b, e1b);
+        const float d3a = fmaf(-t256m<3>(wa, K256), u256, x3);
+        const float d3b = fmaf(-t256m<3>(wb, K256), u256, x3);
+        const float ca = m_min + fmaf(d3a, d3a, e2a);
+        const float cb = m_min + fmaf(d3b, d3b, e2b);
+        const bool ha = act_a && (ca < T_work);
+        const bool hb = act_b && (cb < T_work);
+        if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+          commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[i], hb, cb, bk_sh | (uint32_t)F->ro[i + 1], T_work);
+        }
+      }
+    }
+  }
+
+  // Phase 2 (or all slots when end-constrained): direct multi-entry evaluation (zero __fns queue register bloat)
+  if (!no_end_filter || n_single < nslots) {
+    const int start_idx = no_end_filter ? n_single : 0;
+    const int r_off = lane >> 2;
+    while (true) {
+      int k_m = 0;
+      uint32_t u_tw = u_T0;
+      if (lane == 0) {
+        k_m = atomicAdd(&F->sci[52], 1);
+        if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+      }
+      const int idx = start_idx + __shfl_sync(0xFFFFFFFFu, k_m, 0);
+      if (idx >= nslots) break;
+      float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+      const int s = (int)j_slot[idx];
+      const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
+      const float m_min = bM[mem[m0]];
+      if (m_min + emin0123 >= T_work) {
+        if (no_end_filter) break;
+        continue;
+      }
+      const uint32_t bk_sh = ((uint32_t)sbk[s] << 10) | h2_bits;
+      const uint32_t sA0 = slotA[m0];
+      for (int r0 = 0; r0 < 256; r0 += 8) {
+        if (m_min + F->e0lb[r0] >= T_work) break;
+        const int ri = r0 + r_off;
+        const uint32_t r = (uint32_t)F->ro[ri];
+        const uint32_t u = bk_sh | r;
+        float best = T_work;
+        if ((m_min + F->e0lb[ri] < T_work) && (no_end_filter || valid_u(u))) {
+          const uint32_t sKh = F->symK[ri] + h2Cp;
+          const uint32_t w0 = syav_word(sA0 + sKh, M1);
+          const float d1 = fmaf(-t256m<1>(w0, K256), u256, x1);
+          const float e01 = fmaf(d1, d1, F->e0s[ri]);
+          const float lb2 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01));
+          if (m_min + lb2 < best) {
+            const float c0 = m_min + err23m(w0, e01, x2, x3, K256, u256);
+            if (c0 < best) best = c0;
+            for (int m = m0 + 1; m < m1; m++) {
+              const float M = bM[mem[m]];
+              if (M + lb2 >= best) break;
+              const float cst = M + err23m(syav_word(slotA[m] + sKh, M1), e01, x2, x3, K256, u256);
+              if (cst < best) best = cst;
+            }
+          }
+        }
+        const bool hit = (best < T_work);
+        if (__any_sync(0xFFFFFFFFu, hit)) {
+          commit_hits(hit, best, u, false, QINF, 0u, T_work);
+        }
+      }
+    }
+  }
+}
+
+__device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
+    SyAvFixed* F, unsigned long long* buf, unsigned long long* my_spill,
+    const uint16_t* sbk, const uint16_t* sst, const uint16_t* mem,
+    const int16_t* j_slot, const uint32_t* slotA, const float* bM,
+    int nslots, int K, int BUF, int SPN, bool have_spill,
+    bool use_l46, uint32_t u_T0, uint32_t u_hlo, int sh_l46, float T,
+    uint32_t Cp, uint32_t M1, float x0, float x1, float x2, float x3,
+    float K256, float u256, float dm2, float dm3, float emin0123,
+    bool no_end_filter, bool end_exact, uint32_t end_u, int cbits, uint32_t cmask, uint32_t cval) {
+  const int lane = threadIdx.x & 31;
+  const uint32_t Cp256 = Cp << 8;
+  const uint32_t h4 = (uint32_t)(lane & 15);
+  const uint32_t h4_bits = h4 << 8;
+  const uint32_t h4Cp = h4 * Cp256;
+  const int r_off = lane >> 4;
+
+  auto valid_u = [&](uint32_t u) __attribute__((always_inline)) -> bool {
+    if (end_exact) return u == end_u;
+    if (cbits > 0) return (u & cmask) == cval;
+    return true;
+  };
+
+  auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
+                         bool hit_b, float cst_b, uint32_t u_b,
+                         float& T_work_ref) __attribute__((always_inline)) {
+    const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
+    const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+    if (!(ma | mb)) return;
+    const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
+    int base_idx = 0;
+    if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
+    base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+    if (hit_a) {
+      const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
+      const uint32_t uc = __float_as_uint(cst_a);
+      const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_a;
+      if (idx < BUF) buf[idx] = key;
+      else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
+      if (use_l46) {
+        const uint32_t d = (uc > u_hlo) ? (uc - u_hlo) : 0u;
+        atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
+      }
+    }
+    if (hit_b) {
+      const int idx = base_idx + pa + __popc(mb & ((1u << lane) - 1u));
+      const uint32_t uc = __float_as_uint(cst_b);
+      const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_b;
+      if (idx < BUF) buf[idx] = key;
+      else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
+      if (use_l46) {
+        const uint32_t d = (uc > u_hlo) ? (uc - u_hlo) : 0u;
+        atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
+      }
+    }
+    if (use_l46) {
+      int do_ret = 0;
+      if (lane == 0) {
+        const int trig = atomicAdd(&F->sci[12], 0);
+        if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
+      }
+      if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+        int acc = 0, eb = NBIN - 1;
+        for (int b0 = 0; b0 < NBIN; b0 += 32) {
+          int inc = atomicAdd(&F->hist[b0 + lane], 0);
+          #pragma unroll
+          for (int off = 1; off < 32; off <<= 1) {
+            const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += y;
+          }
+          const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+          if (hb) { eb = b0 + __ffs(hb) - 1; break; }
+          acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+        }
+        if (lane == 0) {
+          if (eb < NBIN - 1) {
+            const uint32_t u_new = u_hlo + ((uint32_t)(eb + 1) << sh_l46);
+            if (u_new > u_hlo && u_new < u_T0) {
+              atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
+            }
+          }
+          atomicAdd(&F->sci[12], max(128, K >> 3));
+          atomicExch(&F->sci[13], 0);
+        }
+      }
+      const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+      T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+    }
+  };
+
+  // Compacted j_slot[0..nslots) in strictly ascending m_min order; direct multi-entry without __fns queue bloat
+  while (true) {
+    int idx = 0;
+    uint32_t u_tw = u_T0;
+    if (lane == 0) {
+      idx = atomicAdd(&F->sci[3], 1);
+      if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+    }
+    idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
+    if (idx >= nslots) break;
+    float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+    const int s = (int)j_slot[idx];
+    const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
+    const float m_min = bM[mem[m0]];
+    if (m_min + emin0123 >= T_work) break;
+    const uint32_t bk_sh = ((uint32_t)sbk[s] << 12) | h4_bits;
+    const uint32_t sA0 = slotA[m0];
+    if (m1 == m0 + 1 && no_end_filter) {
+      const uint32_t sA0_h = sA0 + h4Cp;
+      for (int r0 = 0; r0 < 256; r0 += 4) {
+        if (m_min + F->e0lb[r0] >= T_work) break;
+        const bool do_b = (m_min + F->e0lb[r0 + 2] < T_work);
+        const int ria = r0 + r_off;
+        const bool acta = (m_min + F->e0lb[ria] < T_work);
+        if (do_b) {
+          const int rib = r0 + 2 + r_off;
+          const bool actb = (m_min + F->e0lb[rib] < T_work);
+          const uint32_t wa = syav_word(sA0_h + F->symK[ria], M1);
+          const uint32_t wb = syav_word(sA0_h + F->symK[rib], M1);
+          const float e0a = F->e0s[ria], e0b = F->e0s[rib];
+          const float d1a = fmaf(-t256m<1>(wa, K256), u256, x1);
+          const float d1b = fmaf(-t256m<1>(wb, K256), u256, x1);
+          const float e1a = fmaf(d1a, d1a, e0a), e1b = fmaf(d1b, d1b, e0b);
+          const float d2a = fmaf(-t256m<2>(wa, K256), u256, x2);
+          const float d2b = fmaf(-t256m<2>(wb, K256), u256, x2);
+          const float e2a = fmaf(d2a, d2a, e1a), e2b = fmaf(d2b, d2b, e1b);
+          const float d3a = fmaf(-t256m<3>(wa, K256), u256, x3);
+          const float d3b = fmaf(-t256m<3>(wb, K256), u256, x3);
+          const float ca = m_min + fmaf(d3a, d3a, e2a);
+          const float cb = m_min + fmaf(d3b, d3b, e2b);
+          const bool ha = acta && (ca < T_work);
+          const bool hb = actb && (cb < T_work);
+          if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+            commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[ria], hb, cb, bk_sh | (uint32_t)F->ro[rib], T_work);
+          }
+        } else {
+          float ca = QINF;
+          bool ha = false;
+          if (acta) {
+            ca = m_min + err123m(syav_word(sA0_h + F->symK[ria], M1), F->e0s[ria], x1, x2, x3, K256, u256);
+            ha = (ca < T_work);
+          }
+          if (__any_sync(0xFFFFFFFFu, ha)) {
+            commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[ria], false, QINF, 0u, T_work);
+          }
+          break;
+        }
+      }
+    } else if (cbits == 8) {
+      const uint32_t r_fix = cval & 255u;
+      const uint32_t c_cur = r_fix | h4_bits;
+      const bool act_l = (lane < 16);
+      float best = T_work;
+      if (act_l) {
+        const uint32_t sK = c_cur * Cp;
+        const uint32_t w0 = syav_word(sA0 + sK, M1);
+        const float e01 = err01m(w0, x0, x1, K256, u256);
+        const float lb2 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01));
+        if (m_min + lb2 < best) {
+          const float c0 = m_min + err23m(w0, e01, x2, x3, K256, u256);
+          if (c0 < best) best = c0;
+          for (int m = m0 + 1; m < m1; m++) {
+            const float M = bM[mem[m]];
+            if (M + lb2 >= best) break;
+            const float cst = M + err23m(syav_word(slotA[m] + sK, M1), e01, x2, x3, K256, u256);
+            if (cst < best) best = cst;
+          }
+        }
+      }
+      const bool hit = act_l && (best < T_work);
+      if (__any_sync(0xFFFFFFFFu, hit)) {
+        commit_hits(hit, best, bk_sh | r_fix, false, QINF, 0u, T_work);
+      }
+    } else {
+      // Multi-entry t3 (NBK=256 -> K/256 entries/slot): preserve __fns warp-register compaction queue
+      // so passing candidates pack to 32 active lanes before scanning m0+1..m1 (avoids 30-68% sm_80 regression).
+      uint32_t q_c = 0u, q_w0 = 0u;
+      float q_e01 = 0.f, q_lb2 = QINF;
+      int q_cnt = 0;
+
+      auto flush_q12 = [&](int cnt_q) __attribute__((always_inline)) {
+        float best = T_work;
+        if (lane < cnt_q) {
+          const float c0 = m_min + err23m(q_w0, q_e01, x2, x3, K256, u256);
+          if (c0 < best) best = c0;
+          if (m0 + 1 < m1) {
+            const uint32_t sK = q_c * Cp;
+            for (int m = m0 + 1; m < m1; m++) {
+              const float M = bM[mem[m]];
+              if (M + q_lb2 >= best) break;
+              const float cst = M + err23m(syav_word(slotA[m] + sK, M1), q_e01, x2, x3, K256, u256);
+              if (cst < best) best = cst;
+            }
+          }
+        }
+        const bool hit = (lane < cnt_q) && (best < T_work);
+        if (__any_sync(0xFFFFFFFFu, hit)) {
+          commit_hits(hit, best, ((uint32_t)sbk[s] << 12) | q_c, false, QINF, 0u, T_work);
+        }
+      };
+
+      for (int r0 = 0; r0 < 256; r0 += 2) {
+        if (m_min + F->e0lb[r0] >= T_work) break;
+        const int ri = r0 + r_off;
+        const uint32_t r = (uint32_t)F->ro[ri];
+        const uint32_t c_cur = r | h4_bits;
+        const uint32_t u_cur = bk_sh | r;
+        bool pass2 = (m_min + F->e0lb[ri] < T_work) && (no_end_filter || valid_u(u_cur));
+        uint32_t w0_cur = 0u;
+        float e01_cur = QINF, lb2_cur = QINF;
+        if (pass2) {
+          w0_cur = syav_word(sA0 + F->symK[ri] + h4Cp, M1);
+          const float d1 = fmaf(-t256m<1>(w0_cur, K256), u256, x1);
+          e01_cur = fmaf(d1, d1, F->e0s[ri]);
+          lb2_cur = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_cur));
+          pass2 = (m_min + lb2_cur < T_work);
+        }
+        const unsigned bb = __ballot_sync(0xFFFFFFFFu, pass2);
+        const int np = __popc(bb);
+        if (np) {
+          const int take = min(np, 32 - q_cnt);
+          const int dst_off = lane - q_cnt;
+          const bool in_fill = (dst_off >= 0 && dst_off < take);
+          const int src1 = in_fill ? (int)__fns(bb, 0, (unsigned)(dst_off + 1)) : 0;
+          const uint32_t fc1 = __shfl_sync(0xFFFFFFFFu, c_cur, src1);
+          const uint32_t fw1 = __shfl_sync(0xFFFFFFFFu, w0_cur, src1);
+          const float fe1 = __shfl_sync(0xFFFFFFFFu, e01_cur, src1);
+          const float fl1 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src1);
+          if (in_fill) { q_c = fc1; q_w0 = fw1; q_e01 = fe1; q_lb2 = fl1; }
+          q_cnt += take;
+          if (q_cnt == 32) {
+            flush_q12(32);
+            q_cnt = np - take;
+            if (q_cnt > 0) {
+              const bool in_rem = (lane < q_cnt);
+              const int src2 = in_rem ? (int)__fns(bb, 0, (unsigned)(take + lane + 1)) : 0;
+              const uint32_t fc2 = __shfl_sync(0xFFFFFFFFu, c_cur, src2);
+              const uint32_t fw2 = __shfl_sync(0xFFFFFFFFu, w0_cur, src2);
+              const float fe2 = __shfl_sync(0xFFFFFFFFu, e01_cur, src2);
+              const float fl2 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src2);
+              if (in_rem) { q_c = fc2; q_w0 = fw2; q_e01 = fe2; q_lb2 = fl2; }
+            }
+          }
+        }
+      }
+      if (q_cnt > 0) flush_q12(q_cnt);
+    }
   }
 }
 
@@ -4496,10 +4952,9 @@ __device__ __forceinline__ void syav_fwd_impl(
                 atomicAdd(&F->sci[12], max(128, K >> 3));
                 atomicExch(&F->sci[13], 0);
               }
-              uint32_t uw = 0;
-              if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-              T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
             }
+            const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+            T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
           }
         };
 
@@ -4730,345 +5185,19 @@ __device__ __forceinline__ void syav_fwd_impl(
             }
           }
         } else if constexpr (KS == 10) {
-          // ---- t2p5 (kS=10, R=1024 = 256 residues x 4 h2, LB=12, NBK=4096) ----
-          if (no_end_filter) {
-            // Phase 1: 1-slot-per-lane over 32 consecutive pure single-entry slots in ascending m_min order!
-            while (true) {
-              int idx0 = 0;
-              uint32_t u_tw = u_T0;
-              if (lane == 0) {
-                idx0 = atomicAdd(&F->sci[3], 32);
-                if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
-              }
-              idx0 = __shfl_sync(0xFFFFFFFFu, idx0, 0);
-              if (idx0 >= n_single) break;
-              float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
-              const int idx = idx0 + lane;
-              bool act_slot = (idx < n_single);
-              float m_min = QINF;
-              uint32_t sA = 0u, bk = 0u;
-              if (act_slot) {
-                const int s = (int)j_slot[idx];
-                const int m0 = (int)sst[s];
-                m_min = bM[mem[m0]];
-                if (m_min + emin0123 < T_work) {
-                  sA = slotA[m0];
-                  bk = (uint32_t)sbk[s];
-                } else {
-                  act_slot = false;
-                }
-              }
-              if (!__any_sync(0xFFFFFFFFu, act_slot)) break;
-              for (int i = 0; i < 256; i++) {
-                const bool act_r = act_slot && (m_min + F->e0lb[i] < T_work);
-                if (!__any_sync(0xFFFFFFFFu, act_r)) break;
-                const uint32_t baseA = sA + F->symK[i];
-                const float e0v = F->e0s[i];
-                const uint32_t r = (uint32_t)F->ro[i];
-                {
-                  const uint32_t w0 = syav_word(baseA, M1);
-                  const uint32_t w1 = syav_word(baseA + Cp256, M1);
-                  const float d1a = fmaf(-t256m<1>(w0, K256), u256, x1);
-                  const float d1b = fmaf(-t256m<1>(w1, K256), u256, x1);
-                  const float e1a = fmaf(d1a, d1a, e0v), e1b = fmaf(d1b, d1b, e0v);
-                  const float d2a = fmaf(-t256m<2>(w0, K256), u256, x2);
-                  const float d2b = fmaf(-t256m<2>(w1, K256), u256, x2);
-                  const float e2a = fmaf(d2a, d2a, e1a), e2b = fmaf(d2b, d2b, e1b);
-                  const float d3a = fmaf(-t256m<3>(w0, K256), u256, x3);
-                  const float d3b = fmaf(-t256m<3>(w1, K256), u256, x3);
-                  const float ca = m_min + fmaf(d3a, d3a, e2a);
-                  const float cb = m_min + fmaf(d3b, d3b, e2b);
-                  const bool ha = act_r && (ca < T_work);
-                  const bool hb = act_r && (cb < T_work);
-                  if (__any_sync(0xFFFFFFFFu, ha || hb)) {
-                    commit_hits(ha, ca, (bk << 10) | r, hb, cb, (bk << 10) | (r | 256u), T_work);
-                  }
-                }
-                {
-                  const uint32_t r2 = baseA + 2u * Cp256;
-                  const uint32_t w2 = syav_word(r2, M1);
-                  const uint32_t w3 = syav_word(r2 + Cp256, M1);
-                  const float d1a = fmaf(-t256m<1>(w2, K256), u256, x1);
-                  const float d1b = fmaf(-t256m<1>(w3, K256), u256, x1);
-                  const float e1a = fmaf(d1a, d1a, e0v), e1b = fmaf(d1b, d1b, e0v);
-                  const float d2a = fmaf(-t256m<2>(w2, K256), u256, x2);
-                  const float d2b = fmaf(-t256m<2>(w3, K256), u256, x2);
-                  const float e2a = fmaf(d2a, d2a, e1a), e2b = fmaf(d2b, d2b, e1b);
-                  const float d3a = fmaf(-t256m<3>(w2, K256), u256, x3);
-                  const float d3b = fmaf(-t256m<3>(w3, K256), u256, x3);
-                  const float ca = m_min + fmaf(d3a, d3a, e2a);
-                  const float cb = m_min + fmaf(d3b, d3b, e2b);
-                  const bool ha = act_r && (ca < T_work);
-                  const bool hb = act_r && (cb < T_work);
-                  if (__any_sync(0xFFFFFFFFu, ha || hb)) {
-                    commit_hits(ha, ca, (bk << 10) | (r | 512u), hb, cb, (bk << 10) | (r | 768u), T_work);
-                  }
-                }
-              }
-            }
-          }
-          // Phase 2 (or all slots when !no_end_filter): multi-entry t2p5 with hoisted w0 + __fns warp-register queue!
-          if (!no_end_filter || n_single < nslots) {
-            const int start_idx = no_end_filter ? n_single : 0;
-            while (true) {
-              int k_m = 0;
-              uint32_t u_tw = u_T0;
-              if (lane == 0) {
-                k_m = atomicAdd(&F->sci[52], 1);
-                if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
-              }
-              const int idx = start_idx + __shfl_sync(0xFFFFFFFFu, k_m, 0);
-              if (idx >= nslots) break;
-              float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
-              const int s = (int)j_slot[idx];
-              const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
-              const float m_min = bM[mem[m0]];
-              if (m_min + emin0123 >= T_work) {
-                if (no_end_filter) break;
-                continue;
-              }
-              const uint32_t bk = (uint32_t)sbk[s];
-              const uint32_t sA0 = slotA[m0];
-              uint32_t q_c = 0u, q_w0 = 0u;
-              float q_e01 = 0.f, q_lb2 = QINF;
-              int q_cnt = 0;
-
-              auto flush_q10 = [&](int cnt_q) __attribute__((always_inline)) {
-                float best = T_work;
-                if (lane < cnt_q) {
-                  const float c0 = m_min + err23m(q_w0, q_e01, x2, x3, K256, u256);
-                  if (c0 < best) best = c0;
-                  if (m0 + 1 < m1) {
-                    const uint32_t sK = q_c * Cp;
-                    for (int m = m0 + 1; m < m1; m++) {
-                      const float M = bM[mem[m]];
-                      if (M + q_lb2 >= best) break;
-                      const float cst = M + err23m(syav_word(slotA[m] + sK, M1), q_e01, x2, x3, K256, u256);
-                      if (cst < best) best = cst;
-                    }
-                  }
-                }
-                const bool hit = (lane < cnt_q) && (best < T_work);
-                if (__any_sync(0xFFFFFFFFu, hit)) {
-                  commit_hits(hit, best, (bk << 10) | q_c, false, QINF, 0u, T_work);
-                }
-              };
-
-              for (int r0 = 0; r0 < 256; r0 += 8) {
-                if (m_min + F->e0lb[r0] >= T_work) break;
-                const int ri = r0 + (lane >> 2);
-                const int h2 = lane & 3;
-                const uint32_t r = (uint32_t)F->ro[ri];
-                const uint32_t c_cur = r | ((uint32_t)h2 << 8);
-                const uint32_t u_cur = (bk << 10) | c_cur;
-                bool pass2 = (m_min + F->e0lb[ri] < T_work) && (no_end_filter || valid_u(u_cur));
-                uint32_t w0_cur = 0u;
-                float e01_cur = QINF, lb2_cur = QINF;
-                if (pass2) {
-                  w0_cur = syav_word(sA0 + F->symK[ri] + (uint32_t)h2 * Cp256, M1);
-                  const float d1 = fmaf(-t256m<1>(w0_cur, K256), u256, x1);
-                  e01_cur = fmaf(d1, d1, F->e0s[ri]);
-                  lb2_cur = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_cur));
-                  pass2 = (m_min + lb2_cur < T_work);
-                }
-                const unsigned bb = __ballot_sync(0xFFFFFFFFu, pass2);
-                const int np = __popc(bb);
-                if (np) {
-                  const int take = min(np, 32 - q_cnt);
-                  const int dst_off = lane - q_cnt;
-                  const bool in_fill = (dst_off >= 0 && dst_off < take);
-                  const int src1 = in_fill ? (int)__fns(bb, 0, (unsigned)(dst_off + 1)) : 0;
-                  const uint32_t fc1 = __shfl_sync(0xFFFFFFFFu, c_cur, src1);
-                  const uint32_t fw1 = __shfl_sync(0xFFFFFFFFu, w0_cur, src1);
-                  const float fe1 = __shfl_sync(0xFFFFFFFFu, e01_cur, src1);
-                  const float fl1 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src1);
-                  if (in_fill) { q_c = fc1; q_w0 = fw1; q_e01 = fe1; q_lb2 = fl1; }
-                  q_cnt += take;
-                  if (q_cnt == 32) {
-                    flush_q10(32);
-                    q_cnt = np - take;
-                    if (q_cnt > 0) {
-                      const bool in_rem = (lane < q_cnt);
-                      const int src2 = in_rem ? (int)__fns(bb, 0, (unsigned)(take + lane + 1)) : 0;
-                      const uint32_t fc2 = __shfl_sync(0xFFFFFFFFu, c_cur, src2);
-                      const uint32_t fw2 = __shfl_sync(0xFFFFFFFFu, w0_cur, src2);
-                      const float fe2 = __shfl_sync(0xFFFFFFFFu, e01_cur, src2);
-                      const float fl2 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src2);
-                      if (in_rem) { q_c = fc2; q_w0 = fw2; q_e01 = fe2; q_lb2 = fl2; }
-                    }
-                  }
-                }
-              }
-              if (q_cnt > 0) flush_q10(q_cnt);
-            }
-          }
+          cand_ks10_pass_dev(
+              F, buf, my_spill, sbk, sst, mem, j_slot, slotA, bM,
+              nslots, n_single, K, BUF, SPN, have_spill,
+              use_l46, u_T0, u_hlo, sh_l46, T,
+              Cp, M1, x0, x1, x2, x3, K256, u256, dm2, dm3, emin0123,
+              no_end_filter, end_exact, end_u, cbits, cmask, cval);
         } else {
-          // ---- t3 (kS=12, R=4096 = 256 residues x 16 h4, LB=8, NBK=256) ----
-          // Compacted j_slot[0..nslots) in strictly ascending m_min order (zero -1 holes!)
-          while (true) {
-            int idx = 0;
-            uint32_t u_tw = u_T0;
-            if (lane == 0) {
-              idx = atomicAdd(&F->sci[3], 1);
-              if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
-            }
-            idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
-            if (idx >= nslots) break;
-            float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
-            const int s = (int)j_slot[idx];
-            const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
-            const float m_min = bM[mem[m0]];
-            if (m_min + emin0123 >= T_work) break;
-            const uint32_t bk = (uint32_t)sbk[s];
-            const uint32_t sA0 = slotA[m0];
-            if (m1 == m0 + 1 && no_end_filter) {
-              const uint32_t h4 = (uint32_t)(lane & 15);
-              const uint32_t h4Cp = h4 * Cp256;
-              for (int r0 = 0; r0 < 256; r0 += 4) {
-                if (m_min + F->e0lb[r0] >= T_work) break;
-                const bool do_b = (m_min + F->e0lb[r0 + 2] < T_work);
-                const int ria = r0 + (lane >> 4);
-                const bool acta = (m_min + F->e0lb[ria] < T_work);
-                if (do_b) {
-                  const int rib = r0 + 2 + (lane >> 4);
-                  const bool actb = (m_min + F->e0lb[rib] < T_work);
-                  const uint32_t wa = syav_word(sA0 + F->symK[ria] + h4Cp, M1);
-                  const uint32_t wb = syav_word(sA0 + F->symK[rib] + h4Cp, M1);
-                  const float e0a = F->e0s[ria], e0b = F->e0s[rib];
-                  const float d1a = fmaf(-t256m<1>(wa, K256), u256, x1);
-                  const float d1b = fmaf(-t256m<1>(wb, K256), u256, x1);
-                  const float e1a = fmaf(d1a, d1a, e0a), e1b = fmaf(d1b, d1b, e0b);
-                  const float d2a = fmaf(-t256m<2>(wa, K256), u256, x2);
-                  const float d2b = fmaf(-t256m<2>(wb, K256), u256, x2);
-                  const float e2a = fmaf(d2a, d2a, e1a), e2b = fmaf(d2b, d2b, e1b);
-                  const float d3a = fmaf(-t256m<3>(wa, K256), u256, x3);
-                  const float d3b = fmaf(-t256m<3>(wb, K256), u256, x3);
-                  const float ca = m_min + fmaf(d3a, d3a, e2a);
-                  const float cb = m_min + fmaf(d3b, d3b, e2b);
-                  const bool ha = acta && (ca < T_work);
-                  const bool hb = actb && (cb < T_work);
-                  if (__any_sync(0xFFFFFFFFu, ha || hb)) {
-                    const uint32_t ua = ha ? ((bk << 12) | (uint32_t)F->ro[ria] | (h4 << 8)) : 0u;
-                    const uint32_t ub = hb ? ((bk << 12) | (uint32_t)F->ro[rib] | (h4 << 8)) : 0u;
-                    commit_hits(ha, ca, ua, hb, cb, ub, T_work);
-                  }
-                } else {
-                  float ca = QINF;
-                  bool ha = false;
-                  if (acta) {
-                    ca = m_min + err123m(syav_word(sA0 + F->symK[ria] + h4Cp, M1), F->e0s[ria], x1, x2, x3, K256, u256);
-                    ha = (ca < T_work);
-                  }
-                  if (__any_sync(0xFFFFFFFFu, ha)) {
-                    const uint32_t ua = ha ? ((bk << 12) | (uint32_t)F->ro[ria] | (h4 << 8)) : 0u;
-                    commit_hits(ha, ca, ua, false, QINF, 0u, T_work);
-                  }
-                  break;
-                }
-              }
-            } else {
-              // Multi-entry t3: hoist w0 + e01 + __fns zero-SMEM warp-register queue (never recomputes m0!)
-              const uint32_t h4 = (uint32_t)(lane & 15);
-              const uint32_t h4Cp = h4 * Cp256;
-              uint32_t q_c = 0u, q_w0 = 0u;
-              float q_e01 = 0.f, q_lb2 = QINF;
-              int q_cnt = 0;
-
-              auto flush_q12 = [&](int cnt_q) __attribute__((always_inline)) {
-                float best = T_work;
-                if (lane < cnt_q) {
-                  const float c0 = m_min + err23m(q_w0, q_e01, x2, x3, K256, u256);
-                  if (c0 < best) best = c0;
-                  if (m0 + 1 < m1) {
-                    const uint32_t sK = q_c * Cp;
-                    for (int m = m0 + 1; m < m1; m++) {
-                      const float M = bM[mem[m]];
-                      if (M + q_lb2 >= best) break;
-                      const float cst = M + err23m(syav_word(slotA[m] + sK, M1), q_e01, x2, x3, K256, u256);
-                      if (cst < best) best = cst;
-                    }
-                  }
-                }
-                const bool hit = (lane < cnt_q) && (best < T_work);
-                if (__any_sync(0xFFFFFFFFu, hit)) {
-                  commit_hits(hit, best, (bk << 12) | q_c, false, QINF, 0u, T_work);
-                }
-              };
-
-              if (cbits == 8) {
-                const uint32_t r_fix = cval & 255u;
-                const uint32_t c_cur = r_fix | (h4 << 8);
-                const bool act_l = (lane < 16);
-                float best = T_work;
-                if (act_l) {
-                  const uint32_t sK = c_cur * Cp;
-                  const uint32_t w0 = syav_word(sA0 + sK, M1);
-                  const float e01 = err01m(w0, x0, x1, K256, u256);
-                  const float lb2 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01));
-                  if (m_min + lb2 < best) {
-                    const float c0 = m_min + err23m(w0, e01, x2, x3, K256, u256);
-                    if (c0 < best) best = c0;
-                    for (int m = m0 + 1; m < m1; m++) {
-                      const float M = bM[mem[m]];
-                      if (M + lb2 >= best) break;
-                      const float cst = M + err23m(syav_word(slotA[m] + sK, M1), e01, x2, x3, K256, u256);
-                      if (cst < best) best = cst;
-                    }
-                  }
-                }
-                const bool hit = act_l && (best < T_work);
-                if (__any_sync(0xFFFFFFFFu, hit)) {
-                  commit_hits(hit, best, (bk << 12) | c_cur, false, QINF, 0u, T_work);
-                }
-              } else {
-                for (int r0 = 0; r0 < 256; r0 += 2) {
-                  if (m_min + F->e0lb[r0] >= T_work) break;
-                  const int ri = r0 + (lane >> 4);
-                  const uint32_t r = (uint32_t)F->ro[ri];
-                  const uint32_t c_cur = r | (h4 << 8);
-                  const uint32_t u_cur = (bk << 12) | c_cur;
-                  bool pass2 = (m_min + F->e0lb[ri] < T_work) && (no_end_filter || valid_u(u_cur));
-                  uint32_t w0_cur = 0u;
-                  float e01_cur = QINF, lb2_cur = QINF;
-                  if (pass2) {
-                    w0_cur = syav_word(sA0 + F->symK[ri] + h4Cp, M1);
-                    const float d1 = fmaf(-t256m<1>(w0_cur, K256), u256, x1);
-                    e01_cur = fmaf(d1, d1, F->e0s[ri]);
-                    lb2_cur = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_cur));
-                    pass2 = (m_min + lb2_cur < T_work);
-                  }
-                  const unsigned bb = __ballot_sync(0xFFFFFFFFu, pass2);
-                  const int np = __popc(bb);
-                  if (np) {
-                    const int take = min(np, 32 - q_cnt);
-                    const int dst_off = lane - q_cnt;
-                    const bool in_fill = (dst_off >= 0 && dst_off < take);
-                    const int src1 = in_fill ? (int)__fns(bb, 0, (unsigned)(dst_off + 1)) : 0;
-                    const uint32_t fc1 = __shfl_sync(0xFFFFFFFFu, c_cur, src1);
-                    const uint32_t fw1 = __shfl_sync(0xFFFFFFFFu, w0_cur, src1);
-                    const float fe1 = __shfl_sync(0xFFFFFFFFu, e01_cur, src1);
-                    const float fl1 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src1);
-                    if (in_fill) { q_c = fc1; q_w0 = fw1; q_e01 = fe1; q_lb2 = fl1; }
-                    q_cnt += take;
-                    if (q_cnt == 32) {
-                      flush_q12(32);
-                      q_cnt = np - take;
-                      if (q_cnt > 0) {
-                        const bool in_rem = (lane < q_cnt);
-                        const int src2 = in_rem ? (int)__fns(bb, 0, (unsigned)(take + lane + 1)) : 0;
-                        const uint32_t fc2 = __shfl_sync(0xFFFFFFFFu, c_cur, src2);
-                        const uint32_t fw2 = __shfl_sync(0xFFFFFFFFu, w0_cur, src2);
-                        const float fe2 = __shfl_sync(0xFFFFFFFFu, e01_cur, src2);
-                        const float fl2 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src2);
-                        if (in_rem) { q_c = fc2; q_w0 = fw2; q_e01 = fe2; q_lb2 = fl2; }
-                      }
-                    }
-                  }
-                }
-                if (q_cnt > 0) flush_q12(q_cnt);
-              }
-            }
-          }
+          cand_ks12_pass_dev(
+              F, buf, my_spill, sbk, sst, mem, j_slot, slotA, bM,
+              nslots, K, BUF, SPN, have_spill,
+              use_l46, u_T0, u_hlo, sh_l46, T,
+              Cp, M1, x0, x1, x2, x3, K256, u256, dm2, dm3, emin0123,
+              no_end_filter, end_exact, end_u, cbits, cmask, cval);
         }
         __syncthreads();
 
@@ -5151,7 +5280,7 @@ __device__ __forceinline__ void syav_fwd_impl(
     }
 
     // 4. Bit-exact 5-barrier bucket-radix top-K selection + warp-register sort
-    if (n_collected <= 4096) {
+    if (n_collected <= 8 * NT_T && n_collected <= 4096) {
       topk_and_sort_radix_dev<NT_T>(F, p_buf(), n_collected, K);
     } else {
       bitonic_fast<unsigned long long, NT_T>(p_buf(), n_collected);
@@ -5172,6 +5301,17 @@ __device__ __forceinline__ void syav_fwd_impl(
                          states_out, status_out, gc_out);
   RELEASE_SPILL;
 #undef RELEASE_SPILL
+}
+
+template <int KS>
+__global__ void __launch_bounds__(256, 4) syav_fwd_4b_256(
+    const float* __restrict__ X, const int* __restrict__ cstart, const int* __restrict__ cend,
+    int B, int n, int K, int BUF, int buf_in_smem, int par0, SyAvArgs a,
+    uint32_t* __restrict__ gl_or_bt, uint16_t* __restrict__ gp,
+    unsigned long long* __restrict__ gbuf_all,
+    int64_t* __restrict__ states_out, int* __restrict__ status_out, float* __restrict__ gc_out) {
+  syav_fwd_impl<KS, 256>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
+                         gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
 }
 
 template <int KS>
@@ -5284,12 +5424,17 @@ void clear_workspace() {
 
 template <int KS>
 static void launch_syav_spec(
-    int dev, cudaStream_t stream, bool use_1024, int target_blks,
+    int dev, cudaStream_t stream, int launch_nt, int target_blks,
     const float* Xp, const int* csp, const int* cep,
     int B, int n, int K, int BUF, bool buf_in_smem, int smem_bytes, int par0,
     const SyAvArgs& a, uint32_t* gl_or_bt, uint16_t* gp, unsigned long long* gbuf_p,
     int64_t* states_p, int* status_p, float* gc_p) {
-  if (use_1024) {
+  if (launch_nt == 256) {
+    auto kern = syav_fwd_4b_256<KS>;
+    configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes, 4);
+    kern<<<B, 256, smem_bytes, stream>>>(
+        Xp, csp, cep, B, n, K, BUF, buf_in_smem ? 1 : 0, par0, a, gl_or_bt, gp, gbuf_p, states_p, status_p, gc_p);
+  } else if (launch_nt == 1024) {
     auto kern = syav_fwd_1b_1024<KS>;
     configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes, 1);
     kern<<<B, 1024, smem_bytes, stream>>>(
@@ -5329,17 +5474,22 @@ static std::vector<torch::Tensor> run_syav_fast(
   const int max_smem = di.max_smem;
   const int smem_per_sm_avail = std::max(max_smem, di.smem_per_sm - 1024);
 
+  // Keep minimum BUF >= 512 (4096 B) so prepare_step_bounds_dev's 2432 B SMEM scratch in buf is always in-bounds
+  // even if g_buf32 is overridden small in tests.
   int P2K = NT;
   while (P2K < K) P2K <<= 1;
 
-  // Dynamic architecture-portable BUF & occupancy selection across sm_80 (163 KiB),
-  // sm_86/89/120 (99 KiB RTX 3090 / 4090 / RTX PRO 6000), and sm_90/100 (227 KiB H100/H200/B200):
-  //   - K <= 512: BUF = 2048 (~24-32 KiB -> 3 blk/SM on 99 KiB, 3-4 blk/SM on 163/227 KiB)
-  //   - K <= 1024: BUF = 4096 when 2 blk/SM fit (sm_80/90/100), else BUF = 2048 (~39-42 KiB -> 2 blk/SM on 99 KiB!)
-  //   - K <= 2048: BUF = 4096 (~78 KiB -> fits in SMEM even on 99 KiB sm_86/89/120, 2 blk/SM on sm_80/90/100!)
+  // Dynamic architecture-portable BUF & occupancy selection across sm_70 (96 KiB V100), sm_80 (163 KiB),
+  // sm_86/89/120 (99 KiB), and sm_90/100 (227 KiB):
+  //   - K <= 256: BUF = 1024 (~16.3 KiB -> 4 blk/SM x 256 threads even on 96 KiB sm_70 / 99 KiB sm_86!)
+  //   - K <= 512: BUF = 2048 (~31.8 KiB -> 4 blk/SM x 256 on 163 KiB sm_80+, 2 blk/SM x 512 on 96-99 KiB!)
+  //   - K <= 1024: BUF = 4096 when 2 blk/SM fit (sm_80/90/100), else BUF = 2048
+  //   - K <= 2048: BUF = 4096
   int BUF;
   if (g_buf32 > 0) {
     BUF = g_buf32;
+  } else if (K <= 256) {
+    BUF = 1024;
   } else if (K <= 512) {
     BUF = 2048;
   } else if (K <= 1024) {
@@ -5374,16 +5524,17 @@ static std::vector<torch::Tensor> run_syav_fast(
   a.u256 = a32.u256;
   a.tmul = 1.45f;
 
-  const int target_blks = (smem_bytes * 2 <= smem_per_sm_avail) ? 2 : 1;
-  // Adaptive 1024-thread launch (32 warps/block, 1 blk/SM, 64 regs):
-  //   - On 99 KiB GPUs (RTX 3090 / 4090 / RTX PRO 6000) at K=2048 (78 KiB SMEM -> target_blks==1):
-  //     doubles SM occupancy from 512 -> 1024 threads/SM (67% SM occupancy, full 65536 regs/SM)!
-  //   - On small batches (B <= sm_count) for K >= 1024: doubles warps per sequence from 16 -> 32!
-  const bool use_1024 = (target_blks == 1) || (B <= di.sm_count && K >= 1024);
+  // Adaptive 256 / 512 / 1024 thread-block selection (100% bit-exact):
+  //   - 256 threads x 4 blk/SM (1024 thr/SM, half barrier/serial wait) whenever BUF<=2048, 4*SMEM fits, and B > 2*SMs
+  //   - 512 threads x 2 blk/SM when 2*SMEM fits (e.g. 96-99 KiB at K=512, or small ramp-up batches B <= 2*SMs)
+  //   - 1024 threads x 1 blk/SM when target_blks==1 or small batches at K>=1024
+  const bool can_256_4b = (BUF <= 2048) && (smem_bytes * 4 <= smem_per_sm_avail) && (B > 2 * di.sm_count);
+  const int target_blks = can_256_4b ? 4 : ((smem_bytes * 2 <= smem_per_sm_avail) ? 2 : 1);
+  const int launch_nt = can_256_4b ? 256 : (((target_blks == 1) || (B <= di.sm_count && K >= 1024)) ? 1024 : 512);
 
   SpillPool sp_pool;
   if (BUF <= 4096) {
-    const int blk_per_sm = use_1024 ? 1 : std::max(1, di.max_threads_sm / NT);
+    const int blk_per_sm = (launch_nt == 1024) ? 1 : std::max(target_blks, di.max_threads_sm / launch_nt);
     const int nres = std::max(1, di.sm_count * blk_per_sm);
     const int spn = (K >= 2048) ? 32768 : DEFAULT_SPN;
     sp_pool = get_spill_pool(dev, stream, nres, spn, X.device());
@@ -5411,13 +5562,13 @@ static std::vector<torch::Tensor> run_syav_fast(
   float* gc_p = raw ? gc.data_ptr<float>() : nullptr;
 
   if (kS == 8) {
-    launch_syav_spec<8>(dev, stream, use_1024, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+    launch_syav_spec<8>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                         (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
   } else if (kS == 10) {
-    launch_syav_spec<10>(dev, stream, use_1024, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+    launch_syav_spec<10>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                          (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
   } else {
-    launch_syav_spec<12>(dev, stream, use_1024, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+    launch_syav_spec<12>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                          (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
   }
   {
