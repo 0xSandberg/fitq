@@ -1,19 +1,19 @@
 {
   "format": "fitq-default-corpora/1",
-  "version": 2,
-  "built_utc": "2026-12-04T11:39:24Z",
+  "version": 3,
+  "built_utc": "2026-12-06T20:42:41Z",
   "calib": {
     "file": "default_calib.jsonl.gz",
-    "sha256": "4e2cc21daff05b7882801b1568e13d139fb0b9044326d5f2e4aca5b453f62aec",
-    "bytes": 6706382,
-    "records": 3193,
+    "sha256": "86af8756317153bf0d04283822a107814912449af430a8f6e79b2eaed513d0d3",
+    "bytes": 7895719,
+    "records": 3351,
     "records_by_category": {
-      "chat": 485,
-      "code": 650,
-      "math": 485,
-      "multilingual": 470,
-      "structured": 485,
-      "tools": 618
+      "chat": 500,
+      "code": 651,
+      "math": 500,
+      "multilingual": 550,
+      "structured": 550,
+      "tools": 600
     },
     "default_domain_weights": {
       "code": 0.2,
@@ -22,7 +22,30 @@
       "multilingual": 0.15,
       "chat": 0.15,
       "structured": 0.15
-    }
+    },
+    "code_docs_by_sub_lang": {
+      "cpp": 93,
+      "go": 93,
+      "java": 93,
+      "python": 93,
+      "rust": 93,
+      "sql_shell": 93,
+      "typescript": 93
+    },
+    "multilingual_docs_by_sub_lang": {
+      "ar": 55,
+      "de": 55,
+      "es": 55,
+      "fr": 55,
+      "hi": 55,
+      "ja": 55,
+      "ko": 55,
+      "pt": 55,
+      "ru": 55,
+      "zh": 55
+    },
+    "multilingual_chat_share": 0.4545,
+    "tools_native_schema_valid": "600/600"
   },
   "eval": {
     "file": "default_eval.jsonl.gz",
@@ -47,17 +70,19 @@
     }
   },
   "disjointness": {
+    "eval_file_sha256": "2eb6bc84a51472a844ea35bb2d20e87c067d3ed053740843ba3f8fe4457b292d",
     "exact_overlap": 0,
     "shingle_150_overlap": 0,
-    "planted_leak_control_hits": 1,
+    "planted_real_eval_doc_cli_rc": 2,
+    "planted_160_char_control_hits": 1,
     "benchmark_80_overlap_calib": 0,
-    "benchmark_80_overlap_eval": 0,
     "benchmark_planted_control_hits": 1,
     "benchmarks_checked": [
       "openai/openai_humaneval:test",
       "google-research-datasets/mbpp:full(test+val+prompt)",
       "openai/gsm8k:main:test"
-    ]
+    ],
+    "benchmark_80_overlap_eval": 0
   },
   "hygiene_audit": {
     "calib_defects": 0,
@@ -66,37 +91,37 @@
   "sources": [
     {
       "bucket": "code",
-      "dataset": "codeparrot/codeparrot-clean",
+      "dataset": "bigcode/the-stack-smol-xl (7 balanced languages: python/cpp/rust/typescript/go/sql_shell/java; strictly filtered to MIT/Apache-2.0/BSD-3-Clause/BSD-2-Clause/ISC)",
       "license": "MIT/Apache-2.0/BSD/ISC (filtered)"
     },
     {
       "bucket": "code",
-      "dataset": "ise-uiuc/Magicoder-OSS-Instruct-75K",
+      "dataset": "m-a-p/CodeFeedback-Filtered-Instruction (balanced multi-language coding Q&A)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "code",
-      "dataset": "nvidia/OpenCodeInstruct",
+      "dataset": "ise-uiuc/Magicoder-OSS-Instruct-75K (multi-language coding Q&A)",
+      "license": "MIT"
+    },
+    {
+      "bucket": "tools",
+      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, glaive_func_calling; parsed into native OpenAI tools + tool_calls + role:tool)",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "tools",
+      "dataset": "argilla/apigen-function-calling (normalized into native OpenAI tools + parallel/single tool_calls)",
       "license": "CC-BY-4.0"
     },
     {
-      "bucket": "tools",
-      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, glaive_func_calling; real tools only)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "tools",
-      "dataset": "HuggingFaceTB/smoltalk (apigen-80k)",
+      "bucket": "math",
+      "dataset": "open-thoughts/OpenThoughts-114k (math domain, normalized reasoning_content)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "math",
-      "dataset": "AI-MO/NuminaMath-CoT",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "math",
-      "dataset": "open-thoughts/OpenThoughts-114k (math, normalized reasoning_content)",
+      "dataset": "AI-MO/NuminaMath-CoT (excluding gsm8k source)",
       "license": "Apache-2.0"
     },
     {
@@ -106,17 +131,27 @@
     },
     {
       "bucket": "multilingual",
-      "dataset": "CohereForAI/aya_dataset (filtered to major 10 languages, substantive Q&A only)",
+      "dataset": "CohereForAI/aya_dataset (10 balanced languages, substantive Q&A)",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "multilingual",
+      "dataset": "OpenAssistant/oasst2 (multi-turn multilingual chat top-up)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "chat",
-      "dataset": "HuggingFaceTB/smoltalk (smol-magpie-ultra; clean non-tool chats)",
+      "dataset": "HuggingFaceTB/smoltalk (smol-magpie-ultra, everyday-conversations; clean non-tool chats)",
       "license": "Apache-2.0"
     },
     {
       "bucket": "chat",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3)",
+      "dataset": "LibrAI/do-not-answer (~5% clean non-branded safety/refusal slice)",
+      "license": "Apache-2.0"
+    },
+    {
+      "bucket": "chat",
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, including 8K-16K essays)",
       "license": "ODC-BY-1.0"
     },
     {
@@ -126,66 +161,97 @@
     },
     {
       "bucket": "structured",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, structured/technical long docs)",
+      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, structured/technical long & 8K-16K docs)",
       "license": "ODC-BY-1.0"
+    },
+    {
+      "bucket": "structured",
+      "dataset": "bigcode/the-stack-smol-xl (markdown/restructuredtext/sql/code 8K-16K specs; strictly filtered to MIT/Apache-2.0/BSD/ISC)",
+      "license": "MIT/Apache-2.0/BSD/ISC (filtered)"
     }
   ],
   "tokenizer_audit": {
-    "qwen38_flash_next": {
-      "calib_total_tokens": 5076968,
-      "calib_by_category": {
-        "chat": 857086,
-        "code": 1004572,
-        "math": 902075,
-        "multilingual": 717521,
-        "structured": 707099,
-        "tools": 888615
-      },
-      "calib_unbroken_ge_2048_docs": {
-        "chat": 165,
-        "code": 210,
-        "math": 165,
-        "multilingual": 170,
-        "structured": 165,
-        "tools": 178
-      },
-      "calib_unbroken_ge_2048_total_docs": 1053,
-      "calib_unbroken_ge_2048_total_windows": 1171,
-      "calib_no_stitch_512_unbroken": 512,
-      "calib_no_stitch_512_stitched": 0,
-      "eval_total_tokens": 492781,
-      "eval_by_category": {
-        "chat": 107377,
-        "code": 69806,
-        "math": 93548,
-        "multilingual": 75481,
-        "structured": 68803,
-        "tools": 77766
-      },
-      "eval_skipped_no_asst_docs": 0
-    },
     "qwen4_35b_a3b": {
-      "calib_total_tokens": 5086690,
+      "tools_template_fallbacks": 0,
+      "calib_total_tokens": 6391828,
       "calib_by_category": {
-        "chat": 859501,
-        "code": 1008972,
-        "math": 896875,
-        "multilingual": 718196,
-        "structured": 710619,
-        "tools": 892527
+        "chat": 909970,
+        "code": 1317107,
+        "math": 1019078,
+        "multilingual": 827549,
+        "structured": 1516876,
+        "tools": 801248
       },
       "calib_unbroken_ge_2048_docs": {
-        "chat": 165,
-        "code": 210,
-        "math": 165,
-        "multilingual": 170,
-        "structured": 165,
-        "tools": 178
+        "chat": 180,
+        "code": 252,
+        "math": 175,
+        "multilingual": 200,
+        "structured": 220,
+        "tools": 164
       },
-      "calib_unbroken_ge_2048_total_docs": 1053,
-      "calib_unbroken_ge_2048_total_windows": 1167,
-      "calib_no_stitch_512_unbroken": 512,
-      "calib_no_stitch_512_stitched": 0,
+      "calib_unbroken_ge_2048_total_docs": 1191,
+      "calib_unbroken_ge_2048_total_windows": 1826,
+      "calib_unbroken_ge_4096_docs": {
+        "chat": 29,
+        "code": 51,
+        "math": 87,
+        "multilingual": 32,
+        "structured": 112,
+        "tools": 1
+      },
+      "calib_unbroken_ge_4096_total_windows": 449,
+      "calib_unbroken_8k_16k_docs": {
+        "chat": 10,
+        "code": 28,
+        "structured": 75
+      },
+      "calib_unbroken_8k_16k_total_docs": 113,
+      "code_ge_2048_by_sub_lang": {
+        "cpp": 36,
+        "go": 36,
+        "java": 36,
+        "python": 36,
+        "rust": 36,
+        "sql_shell": 36,
+        "typescript": 36
+      },
+      "code_ge_2048_max_share": 0.1429,
+      "code_tokens_by_sub_lang": {
+        "cpp": 182317,
+        "go": 199519,
+        "java": 182096,
+        "python": 178663,
+        "rust": 190394,
+        "sql_shell": 193409,
+        "typescript": 190709
+      },
+      "multilingual_ge_2048_by_sub_lang": {
+        "ar": 20,
+        "de": 20,
+        "es": 20,
+        "fr": 20,
+        "hi": 20,
+        "ja": 20,
+        "ko": 20,
+        "pt": 20,
+        "ru": 20,
+        "zh": 20
+      },
+      "multilingual_tokens_by_sub_lang": {
+        "ar": 83120,
+        "de": 84580,
+        "es": 86406,
+        "fr": 87425,
+        "hi": 87255,
+        "ja": 78678,
+        "ko": 74682,
+        "pt": 81487,
+        "ru": 78486,
+        "zh": 85430
+      },
+      "calib_no_stitch_512x2048_unbroken": 512,
+      "calib_no_stitch_128x4096_unbroken": 128,
       "eval_total_tokens": 494958,
       "eval_by_category": {
         "chat": 107832,
@@ -197,61 +263,179 @@
       },
       "eval_skipped_no_asst_docs": 0
     },
-    "qwen3_0p6b": {
-      "calib_total_tokens": 5124789,
+    "qwen38_flash_next": {
+      "tools_template_fallbacks": 0,
+      "calib_total_tokens": 6450119,
       "calib_by_category": {
-        "chat": 844021,
-        "code": 939507,
-        "math": 874861,
-        "multilingual": 890856,
-        "structured": 700261,
-        "tools": 875283
+        "chat": 907506,
+        "code": 1312806,
+        "math": 1024758,
+        "multilingual": 825216,
+        "structured": 1513250,
+        "tools": 866583
       },
       "calib_unbroken_ge_2048_docs": {
-        "chat": 165,
-        "code": 210,
-        "math": 165,
-        "multilingual": 170,
-        "structured": 165,
-        "tools": 178
+        "chat": 180,
+        "code": 252,
+        "math": 175,
+        "multilingual": 200,
+        "structured": 220,
+        "tools": 164
       },
-      "calib_unbroken_ge_2048_total_docs": 1053,
-      "calib_unbroken_ge_2048_total_windows": 1189,
-      "calib_no_stitch_512_unbroken": 512,
-      "calib_no_stitch_512_stitched": 0,
-      "eval_total_tokens": 500737,
+      "calib_unbroken_ge_2048_total_docs": 1191,
+      "calib_unbroken_ge_2048_total_windows": 1829,
+      "calib_unbroken_ge_4096_docs": {
+        "chat": 29,
+        "code": 51,
+        "math": 89,
+        "multilingual": 33,
+        "structured": 112,
+        "tools": 1
+      },
+      "calib_unbroken_ge_4096_total_windows": 452,
+      "calib_unbroken_8k_16k_docs": {
+        "chat": 10,
+        "code": 28,
+        "structured": 75
+      },
+      "calib_unbroken_8k_16k_total_docs": 113,
+      "code_ge_2048_by_sub_lang": {
+        "cpp": 36,
+        "go": 36,
+        "java": 36,
+        "python": 36,
+        "rust": 36,
+        "sql_shell": 36,
+        "typescript": 36
+      },
+      "code_ge_2048_max_share": 0.1429,
+      "code_tokens_by_sub_lang": {
+        "cpp": 181690,
+        "go": 198980,
+        "java": 181469,
+        "python": 178036,
+        "rust": 189767,
+        "sql_shell": 192782,
+        "typescript": 190082
+      },
+      "multilingual_ge_2048_by_sub_lang": {
+        "ar": 20,
+        "de": 20,
+        "es": 20,
+        "fr": 20,
+        "hi": 20,
+        "ja": 20,
+        "ko": 20,
+        "pt": 20,
+        "ru": 20,
+        "zh": 20
+      },
+      "multilingual_tokens_by_sub_lang": {
+        "ar": 83111,
+        "de": 84325,
+        "es": 86149,
+        "fr": 87150,
+        "hi": 86980,
+        "ja": 78403,
+        "ko": 74407,
+        "pt": 81224,
+        "ru": 78306,
+        "zh": 85161
+      },
+      "calib_no_stitch_512x2048_unbroken": 512,
+      "calib_no_stitch_128x4096_unbroken": 128,
+      "eval_total_tokens": 492781,
       "eval_by_category": {
-        "chat": 105499,
-        "code": 65640,
-        "math": 90331,
-        "multilingual": 94908,
-        "structured": 68110,
-        "tools": 76249
+        "chat": 107377,
+        "code": 69806,
+        "math": 93548,
+        "multilingual": 75481,
+        "structured": 68803,
+        "tools": 77766
       },
       "eval_skipped_no_asst_docs": 0
     },
     "inkling2_mini": {
-      "calib_total_tokens": 5761349,
+      "tools_template_fallbacks": 0,
+      "calib_total_tokens": 7016285,
       "calib_by_category": {
-        "chat": 905467,
-        "code": 1265699,
-        "math": 926709,
-        "multilingual": 831647,
-        "structured": 766010,
-        "tools": 1065817
+        "chat": 958479,
+        "code": 1578564,
+        "math": 1047463,
+        "multilingual": 935265,
+        "structured": 1641423,
+        "tools": 855091
       },
       "calib_unbroken_ge_2048_docs": {
-        "chat": 170,
-        "code": 213,
-        "math": 170,
-        "multilingual": 163,
-        "structured": 167,
-        "tools": 204
+        "chat": 180,
+        "code": 252,
+        "math": 175,
+        "multilingual": 200,
+        "structured": 220,
+        "tools": 164
       },
-      "calib_unbroken_ge_2048_total_docs": 1087,
-      "calib_unbroken_ge_2048_total_windows": 1328,
-      "calib_no_stitch_512_unbroken": 512,
-      "calib_no_stitch_512_stitched": 0,
+      "calib_unbroken_ge_2048_total_docs": 1191,
+      "calib_unbroken_ge_2048_total_windows": 2023,
+      "calib_unbroken_ge_4096_docs": {
+        "chat": 33,
+        "code": 129,
+        "math": 90,
+        "multilingual": 74,
+        "structured": 120,
+        "tools": 2
+      },
+      "calib_unbroken_ge_4096_total_windows": 618,
+      "calib_unbroken_8k_16k_docs": {
+        "chat": 10,
+        "code": 28,
+        "structured": 75
+      },
+      "calib_unbroken_8k_16k_total_docs": 113,
+      "code_ge_2048_by_sub_lang": {
+        "cpp": 36,
+        "go": 36,
+        "java": 36,
+        "python": 36,
+        "rust": 36,
+        "sql_shell": 36,
+        "typescript": 36
+      },
+      "code_ge_2048_max_share": 0.1429,
+      "code_tokens_by_sub_lang": {
+        "cpp": 215995,
+        "go": 234265,
+        "java": 223878,
+        "python": 224160,
+        "rust": 233178,
+        "sql_shell": 216882,
+        "typescript": 230206
+      },
+      "multilingual_ge_2048_by_sub_lang": {
+        "ar": 20,
+        "de": 20,
+        "es": 20,
+        "fr": 20,
+        "hi": 20,
+        "ja": 20,
+        "ko": 20,
+        "pt": 20,
+        "ru": 20,
+        "zh": 20
+      },
+      "multilingual_tokens_by_sub_lang": {
+        "ar": 93604,
+        "de": 86274,
+        "es": 88945,
+        "fr": 91579,
+        "hi": 71668,
+        "ja": 110507,
+        "ko": 108673,
+        "pt": 84895,
+        "ru": 84449,
+        "zh": 114671
+      },
+      "calib_no_stitch_512x2048_unbroken": 512,
+      "calib_no_stitch_128x4096_unbroken": 128,
       "eval_total_tokens": 557952,
       "eval_by_category": {
         "chat": 113224,
@@ -260,6 +444,99 @@
         "multilingual": 87475,
         "structured": 77180,
         "tools": 97952
+      },
+      "eval_skipped_no_asst_docs": 0
+    },
+    "qwen3_0p6b": {
+      "tools_template_fallbacks": 0,
+      "calib_total_tokens": 6421269,
+      "calib_by_category": {
+        "chat": 894904,
+        "code": 1218389,
+        "math": 996169,
+        "multilingual": 1050676,
+        "structured": 1493443,
+        "tools": 767688
+      },
+      "calib_unbroken_ge_2048_docs": {
+        "chat": 180,
+        "code": 252,
+        "math": 175,
+        "multilingual": 200,
+        "structured": 220,
+        "tools": 164
+      },
+      "calib_unbroken_ge_2048_total_docs": 1191,
+      "calib_unbroken_ge_2048_total_windows": 1864,
+      "calib_unbroken_ge_4096_docs": {
+        "chat": 29,
+        "code": 36,
+        "math": 81,
+        "multilingual": 85,
+        "structured": 110,
+        "tools": 1
+      },
+      "calib_unbroken_ge_4096_total_windows": 481,
+      "calib_unbroken_8k_16k_docs": {
+        "chat": 10,
+        "code": 28,
+        "multilingual": 8,
+        "structured": 75
+      },
+      "calib_unbroken_8k_16k_total_docs": 121,
+      "code_ge_2048_by_sub_lang": {
+        "cpp": 36,
+        "go": 36,
+        "java": 36,
+        "python": 36,
+        "rust": 36,
+        "sql_shell": 36,
+        "typescript": 36
+      },
+      "code_ge_2048_max_share": 0.1429,
+      "code_tokens_by_sub_lang": {
+        "cpp": 168148,
+        "go": 184301,
+        "java": 167289,
+        "python": 167546,
+        "rust": 173292,
+        "sql_shell": 183767,
+        "typescript": 174046
+      },
+      "multilingual_ge_2048_by_sub_lang": {
+        "ar": 20,
+        "de": 20,
+        "es": 20,
+        "fr": 20,
+        "hi": 20,
+        "ja": 20,
+        "ko": 20,
+        "pt": 20,
+        "ru": 20,
+        "zh": 20
+      },
+      "multilingual_tokens_by_sub_lang": {
+        "ar": 101386,
+        "de": 98801,
+        "es": 97555,
+        "fr": 96362,
+        "hi": 184722,
+        "ja": 92731,
+        "ko": 93633,
+        "pt": 93881,
+        "ru": 97931,
+        "zh": 93674
+      },
+      "calib_no_stitch_512x2048_unbroken": 512,
+      "calib_no_stitch_128x4096_unbroken": 128,
+      "eval_total_tokens": 500737,
+      "eval_by_category": {
+        "chat": 105499,
+        "code": 65640,
+        "math": 90331,
+        "multilingual": 94908,
+        "structured": 68110,
+        "tools": 76249
       },
       "eval_skipped_no_asst_docs": 0
     }
