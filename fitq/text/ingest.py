@@ -26,6 +26,7 @@ import json
 import math
 import os
 import random
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -583,15 +584,25 @@ def _render_record_text(obj: dict, tok: Any) -> str:
     return plain
 
 
-def _read_jsonl_file(
+def _extract_record_sub_lang(obj: dict) -> str | None:
+    """Extract optional normalized ``sub_lang`` tag from a JSONL / HF record, else ``None``."""
+    raw = obj.get("sub_lang")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            return s
+    return None
+
+
+def _read_jsonl_file_tagged(
     path: Path,
     default_cat: str,
     tok: Any,
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, str]]:
-    docs: list[tuple[str, str]] = []
+) -> list[tuple[str, str, str | None]]:
+    docs: list[tuple[str, str, str | None]] = []
     seen_chars = 0
     with _open_text_auto(path) as f:
         for lineno, line in enumerate(f, 1):
@@ -610,11 +621,27 @@ def _read_jsonl_file(
                 cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
             txt = _render_record_text(obj, tok)
             if txt.strip():
-                docs.append((cat, txt))
+                docs.append((cat, txt, _extract_record_sub_lang(obj)))
                 seen_chars += len(txt)
                 if max_chars is not None and seen_chars >= max_chars:
                     break
     return docs
+
+
+def _read_jsonl_file(
+    path: Path,
+    default_cat: str,
+    tok: Any,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, str]]:
+    return [
+        (cat, txt)
+        for cat, txt, _ in _read_jsonl_file_tagged(
+            path, default_cat, tok, explicit_cat=explicit_cat, max_chars=max_chars
+        )
+    ]
 
 
 def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None) -> list[tuple[str, str]]:
@@ -640,7 +667,7 @@ def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None
     return [(default_cat, raw.strip())]
 
 
-def _load_hf_dataset(
+def _load_hf_dataset_tagged(
     spec: str,
     default_cat: str,
     tok: Any,
@@ -648,7 +675,7 @@ def _load_hf_dataset(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, str | None]]:
     ds_name = spec[3:] if spec.startswith("hf:") else spec
     try:
         from datasets import load_dataset  # type: ignore
@@ -664,7 +691,7 @@ def _load_hf_dataset(
         ds = load_dataset(name, subset, split=split, streaming=True)
     except Exception as e:
         raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
-    docs: list[tuple[str, str]] = []
+    docs: list[tuple[str, str, str | None]] = []
     seen_chars = 0
     for idx, row in enumerate(ds):
         if idx >= max_docs:
@@ -676,7 +703,7 @@ def _load_hf_dataset(
                 cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
             txt = _render_record_text(row, tok)
             if txt.strip():
-                docs.append((cat, txt))
+                docs.append((cat, txt, _extract_record_sub_lang(row)))
                 seen_chars += len(txt)
                 if max_chars is not None and seen_chars >= max_chars:
                     break
@@ -687,6 +714,23 @@ def _load_hf_dataset(
             "prompt+completion/response/code, instruction+output, question+answer, problem+solution)"
         )
     return docs
+
+
+def _load_hf_dataset(
+    spec: str,
+    default_cat: str,
+    tok: Any,
+    max_docs: int = 8192,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, str]]:
+    return [
+        (cat, txt)
+        for cat, txt, _ in _load_hf_dataset_tagged(
+            spec, default_cat, tok, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars
+        )
+    ]
 
 
 _SHA_CHUNK = 1 << 24  # 16 MiB streaming SHA-256 chunks (never loads multi-GB files into RAM!)
@@ -850,23 +894,36 @@ def _load_plan_structured_documents(
     return docs
 
 
+def _load_plan_documents_tagged(
+    plan_items: list[tuple[str, str, Path | str, bool]],
+    tok: Any,
+    *,
+    max_chars_per_source: int | None = None,
+) -> list[tuple[str, str, str | None]]:
+    docs: list[tuple[str, str, str | None]] = []
+    for kind, cat, target, explicit in plan_items:
+        if kind == "jsonl":
+            docs.extend(_read_jsonl_file_tagged(Path(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
+        elif kind == "txt":
+            for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
+                docs.append((c, txt, None))
+        elif kind == "hf_dataset":
+            docs.extend(_load_hf_dataset_tagged(str(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
+    if not docs:
+        raise IngestError("calibration text sources contained 0 non-empty documents")
+    return docs
+
+
 def _load_plan_documents(
     plan_items: list[tuple[str, str, Path | str, bool]],
     tok: Any,
     *,
     max_chars_per_source: int | None = None,
 ) -> list[tuple[str, str]]:
-    docs: list[tuple[str, str]] = []
-    for kind, cat, target, explicit in plan_items:
-        if kind == "jsonl":
-            docs.extend(_read_jsonl_file(Path(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
-        elif kind == "txt":
-            docs.extend(_read_txt_file(Path(target), cat, max_chars=max_chars_per_source))
-        elif kind == "hf_dataset":
-            docs.extend(_load_hf_dataset(str(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
-    if not docs:
-        raise IngestError("calibration text sources contained 0 non-empty documents")
-    return docs
+    return [
+        (cat, txt)
+        for cat, txt, _ in _load_plan_documents_tagged(plan_items, tok, max_chars_per_source=max_chars_per_source)
+    ]
 
 
 def _collect_documents(specs: list[tuple[str | None, str]], tok: Any) -> tuple[list[tuple[str, str]], list[dict]]:
@@ -922,6 +979,51 @@ def _tokenizer_identity(model_path: Path, tok: Any) -> dict:
     }
 
 
+def _stratified_doc_order(
+    n: int,
+    sub_langs: list[str | None] | None,
+    rng: random.Random,
+) -> tuple[list[int], list[str] | None]:
+    """Return ``(doc_order, active_group_keys_or_None)``.
+
+    When ``sub_langs`` provides at least 2 distinct non-empty groups, shuffles deterministically
+    within each ``sub_lang`` group and interleaves indices round-robin across groups so small
+    calibration draws hit every language evenly. When ``sub_langs`` is absent or has < 2 groups,
+    falls back to a single uniform ``rng.shuffle`` (byte-identical to unstratified behavior).
+    """
+    if sub_langs is None or len(sub_langs) != n:
+        order = list(range(n))
+        rng.shuffle(order)
+        return order, None
+    non_empty = {s for s in sub_langs if isinstance(s, str) and s}
+    if len(non_empty) < 2:
+        order = list(range(n))
+        rng.shuffle(order)
+        return order, None
+
+    groups: dict[str, list[int]] = {}
+    for idx, sl in enumerate(sub_langs):
+        key = sl if (isinstance(sl, str) and sl) else ""
+        groups.setdefault(key, []).append(idx)
+    keys = sorted(groups.keys())
+    for k in keys:
+        rng.shuffle(groups[k])
+    rng.shuffle(keys)
+
+    order = []
+    pos = 0
+    while True:
+        progressed = False
+        for k in keys:
+            if pos < len(groups[k]):
+                order.append(groups[k][pos])
+                progressed = True
+        if not progressed:
+            break
+        pos += 1
+    return order, keys
+
+
 def _pack_category_rows_with_stats(
     texts: list[str],
     tok: Any,
@@ -933,6 +1035,7 @@ def _pack_category_rows_with_stats(
     batch_size: int = 64,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    sub_langs: list[str | None] | None = None,
 ) -> tuple[list[list[int]], int]:
     """Deterministically tokenize (in batches) and pack documents of one category into fixed ``seq_len`` token rows.
 
@@ -945,9 +1048,10 @@ def _pack_category_rows_with_stats(
     first — taking the first window from each distinct long document before taking additional windows round-robin
     so a single giant document never crowds out smaller documents — and only falls back to EOS-separated stream
     stitching when fewer than ``max_rows`` unbroken rows exist.
+    When ``sub_langs`` carries 2+ distinct language tags, interleaves both document order and first-window
+    unbroken selection round-robin across ``sub_lang`` groups.
     """
-    order = list(range(len(texts)))
-    rng.shuffle(order)
+    order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
     step = max(1, int(batch_size))
     cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
     need_tokens = (cap * int(seq_len)) if cap is not None else None
@@ -974,20 +1078,27 @@ def _pack_category_rows_with_stats(
         return rows, 0
 
     first_unbroken: list[list[int]] = []
+    first_unbroken_by_sl: dict[str, list[list[int]]] = {k: [] for k in strat_keys} if strat_keys else {}
     extra_doc_chunks: list[list[list[int]]] = []
     fallback_stream: list[int] = []
+    per_sl_cap = int(math.ceil(cap / len(strat_keys))) + 1 if (strat_keys and cap is not None) else None
     for off in range(0, len(order), step):
-        batch_texts = [texts[idx] for idx in order[off : off + step]]
-        for ids in _encode_batch(tok, batch_texts):
+        batch_indices = order[off : off + step]
+        batch_texts = [texts[idx] for idx in batch_indices]
+        for doc_idx, ids in zip(batch_indices, _encode_batch(tok, batch_texts)):
             if not ids:
                 continue
             n_tok = len(ids)
             if n_tok >= seq_len:
-                first_unbroken.append(ids[:seq_len])
+                if strat_keys is not None and sub_langs is not None:
+                    sl_key = sub_langs[doc_idx] if (isinstance(sub_langs[doc_idx], str) and sub_langs[doc_idx]) else ""
+                    first_unbroken_by_sl[sl_key].append(ids[:seq_len])
+                else:
+                    first_unbroken.append(ids[:seq_len])
                 n_full = n_tok // seq_len
                 if n_full > 1:
                     extra_doc_chunks.append([ids[k * seq_len : (k + 1) * seq_len] for k in range(1, n_full)])
-                if cap is not None and len(first_unbroken) >= cap:
+                if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
                     break
                 if not no_stitch:
                     rem_tok = ids[n_full * seq_len :]
@@ -998,8 +1109,25 @@ def _pack_category_rows_with_stats(
                 if need_tokens is None or len(fallback_stream) < need_tokens:
                     fallback_stream.extend(ids)
                     fallback_stream.append(eos_id)
-        if cap is not None and len(first_unbroken) >= cap:
+        if strat_keys is None:
+            if cap is not None and len(first_unbroken) >= cap:
+                break
+        elif per_sl_cap is not None and all(len(first_unbroken_by_sl[k]) >= per_sl_cap for k in strat_keys):
             break
+
+    if strat_keys is not None:
+        # Round-robin interleave unbroken first-windows across sub_lang groups!
+        pos = 0
+        while True:
+            progressed = False
+            for k in strat_keys:
+                bucket_k = first_unbroken_by_sl[k]
+                if pos < len(bucket_k):
+                    first_unbroken.append(bucket_k[pos])
+                    progressed = True
+            if not progressed:
+                break
+            pos += 1
 
     unbroken = list(first_unbroken[:cap] if cap is not None else first_unbroken)
     if (cap is None or len(unbroken) < cap) and extra_doc_chunks:
@@ -1042,6 +1170,7 @@ def _pack_category_rows(
     batch_size: int = 64,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    sub_langs: list[str | None] | None = None,
 ) -> list[list[int]]:
     rows, _ = _pack_category_rows_with_stats(
         texts,
@@ -1053,6 +1182,7 @@ def _pack_category_rows(
         batch_size=batch_size,
         prefer_unbroken=prefer_unbroken,
         no_stitch=no_stitch,
+        sub_langs=sub_langs,
     )
     return rows
 
@@ -1122,6 +1252,25 @@ def _load_tokenizer(model_dir: Path, *, trust_remote_code: bool = False) -> Any:
         return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc)
 
 
+def _norm_dedup_text(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _dedup_shingles(norm_text: str, *, k: int = 100, stride: int = 25) -> set[str]:
+    if len(norm_text) < k:
+        return set()
+    return {norm_text[i : i + k] for i in range(0, len(norm_text) - k + 1, stride)}
+
+
+def _is_same_local_file(plan_items: list[tuple[str, str, Path | str, bool]], target: Path) -> bool:
+    if len(plan_items) != 1 or plan_items[0][0] != "jsonl":
+        return False
+    try:
+        return Path(plan_items[0][2]).resolve() == target.resolve()
+    except OSError:
+        return False
+
+
 def ingest_calibration_text(
     specs: str | list[str] | tuple[str, ...],
     model_dir: Path | str,
@@ -1136,11 +1285,22 @@ def ingest_calibration_text(
     trust_remote_code: bool = False,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    pad_coverage_from_default: bool = True,
+    default_coverage_path: Path | str | None = None,
 ) -> dict:
     """Ingest calibration text into ``out_dir/tokens.pt`` + ``out_dir/manifest.json`` (deterministic & resumable).
 
     If ``specs`` is already a single pre-built calibration directory (``tokens.pt`` + ``manifest.json``),
     returns its path and manifest directly without re-tokenizing.
+
+    When ``extra_coverage_rows > 0`` (MoE coverage pool) and a custom ``--text`` source produces fewer
+    extra coverage rows than requested:
+      - All ``base`` rows (for ``H_out``, sensitivity, and dense ``H_in``) remain 100% from ``--text``.
+      - When ``pad_coverage_from_default=True`` (default), only the missing extra coverage rows are drawn
+        from bundled ``default_calib.jsonl.gz`` (deduplicated against ``--text``) with an explicit log notice
+        and ``coverage_padded_rows`` recorded in ``manifest.json``.
+      - When ``pad_coverage_from_default=False`` (``--no-coverage-pad``), refuses cleanly with ``IngestError``
+        naming the shortfall.
     """
     parsed = parse_text_specs(specs)
     if len(parsed) == 1 and parsed[0][0] is None and is_prebuilt_calib_dir(parsed[0][1]):
@@ -1166,21 +1326,29 @@ def ingest_calibration_text(
 
     # B5: Fingerprint input files (streaming 16 MiB SHA-256) and check cache hit BEFORE reading/parsing/tokenizing!
     src_meta, plan_items = _fingerprint_sources(parsed)
+    want_extra = max(0, int(extra_coverage_rows))
+    pad_src = Path(default_coverage_path) if default_coverage_path is not None else DEFAULT_CALIB_PATH
+    is_already_default = _is_same_local_file(plan_items, pad_src)
+    pad_src_sha: str | None = None
+    if want_extra > 0 and pad_coverage_from_default and not is_already_default and pad_src.is_file():
+        pad_src_sha = _sha256_file(pad_src)
 
     # Signature for resumable cache hit (includes tokenizer identity so switching models never reuses wrong tokens)
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload = {
         "format": INGEST_FORMAT,
-        "packing_v": 2,
+        "packing_v": 3,
         "sources": src_meta,
         "tokenizer": tok_identity,
         "rows": int(rows),
-        "extra_coverage_rows": int(extra_coverage_rows),
+        "extra_coverage_rows": want_extra,
         "seq_len": int(seq_len),
         "domain_weights": weights,
         "seed": int(seed),
         "prefer_unbroken": bool(prefer_unbroken),
         "no_stitch": bool(no_stitch),
+        "pad_coverage_from_default": bool(pad_coverage_from_default),
+        "pad_source_sha256": pad_src_sha,
     }
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -1194,14 +1362,16 @@ def ingest_calibration_text(
         except (OSError, json.JSONDecodeError):
             pass
 
-    want_total = int(rows) + max(0, int(extra_coverage_rows))
+    want_total = int(rows) + want_extra
     # Bound raw text loaded per source (generous 16 chars/tok + 64 MiB floor) so multi-GB JSONL files never OOM host RAM
     max_chars_src = max(64 << 20, want_total * int(seq_len) * 16)
-    docs = _load_plan_documents(plan_items, tok, max_chars_per_source=max_chars_src)
+    docs = _load_plan_documents_tagged(plan_items, tok, max_chars_per_source=max_chars_src)
 
     by_cat: dict[str, list[str]] = {}
-    for cat, txt in docs:
+    by_cat_sub_langs: dict[str, list[str | None]] = {}
+    for cat, txt, sl in docs:
         by_cat.setdefault(cat, []).append(txt)
+        by_cat_sub_langs.setdefault(cat, []).append(sl)
 
     # Cap tokenization per category: exact want_total when single-cat or weighted, or proportional char-budget cap
     # when unweighted multi-cat so huge multi-GB corpora don't tokenize 100% of unused rows.
@@ -1225,6 +1395,7 @@ def ingest_calibration_text(
             max_rows=cap_c,
             prefer_unbroken=prefer_unbroken,
             no_stitch=no_stitch,
+            sub_langs=by_cat_sub_langs[cat],
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
@@ -1250,7 +1421,7 @@ def ingest_calibration_text(
     take = _allocate_counts(avail, want_total, eff_alloc_weights)
 
     selected_base: list[tuple[str, list[int], bool]] = []
-    selected_extra: list[tuple[str, list[int], bool]] = []
+    selected_extra_user: list[tuple[str, list[int], bool]] = []
     cat_counts: dict[str, int] = {}
 
     # Interleave categories deterministically; split base rows vs extra coverage rows cleanly.
@@ -1262,10 +1433,113 @@ def ingest_calibration_text(
         n_base = base_quota.get(cat, 0)
         cat_counts[cat] = n_tot
         selected_base.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][:n_base])
-        selected_extra.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][n_base:n_tot])
+        selected_extra_user.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][n_base:n_tot])
+
+    selected_extra_padded: list[tuple[str, list[int], bool]] = []
+    coverage_padded_rows = 0
+    coverage_pad_source: str | None = None
+    extra_shortfall = want_extra - len(selected_extra_user)
+    base_shortfall = int(rows) - len(selected_base)
+
+    if want_extra > 0 and extra_shortfall > 0:
+        if not pad_coverage_from_default:
+            total_got = len(selected_base) + len(selected_extra_user)
+            detail = (
+                f"base={len(selected_base)}/{int(rows)}, extra_coverage={len(selected_extra_user)}/{want_extra}, "
+                f"shortfall={extra_shortfall} extra coverage row(s)"
+            )
+            if base_shortfall > 0:
+                detail += f" and {base_shortfall} base row(s)"
+            raise IngestError(
+                f"calibration text supplied {total_got}/{want_total} rows ({detail}), and --no-coverage-pad was set; "
+                f"provide more calibration text (e.g. fitq self-calib --preset moe), lower --coverage-rows, "
+                f"or omit --no-coverage-pad to pad extra MoE coverage rows from bundled default_calib"
+            )
+        if not is_already_default:
+            if not pad_src.is_file():
+                raise IngestError(
+                    f"calibration text ran short by {extra_shortfall}/{want_extra} extra MoE coverage row(s), "
+                    f"and bundled default_calib was not found at {pad_src}"
+                )
+            # Deduplicate bundled default_calib against user's --text (exact + 100-char shingles + token rows)
+            user_norms: set[str] = set()
+            user_shingles: set[str] = set()
+            for _c, txt, _sl in docs:
+                nt = _norm_dedup_text(txt)
+                if nt:
+                    user_norms.add(nt)
+                    user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
+            existing_row_keys = {tuple(r) for _, r, _ in selected_base}
+            existing_row_keys.update(tuple(r) for _, r, _ in selected_extra_user)
+
+            pad_max_chars = max(64 << 20, extra_shortfall * int(seq_len) * 20)
+            raw_pad_docs = _read_jsonl_file_tagged(pad_src, "general", tok, max_chars=pad_max_chars)
+            pad_by_cat: dict[str, list[str]] = {}
+            pad_by_cat_sl: dict[str, list[str | None]] = {}
+            for p_cat, p_txt, p_sl in raw_pad_docs:
+                nt = _norm_dedup_text(p_txt)
+                if not nt or nt in user_norms:
+                    continue
+                if user_shingles and (_dedup_shingles(nt, k=100, stride=10) & user_shingles):
+                    continue
+                pad_by_cat.setdefault(p_cat, []).append(p_txt)
+                pad_by_cat_sl.setdefault(p_cat, []).append(p_sl)
+
+            pad_rng = random.Random(seed + 1337)
+            pad_packed_by_cat: dict[str, list[tuple[list[int], bool]]] = {}
+            for p_cat in sorted(pad_by_cat):
+                p_rows, p_unb = _pack_category_rows_with_stats(
+                    pad_by_cat[p_cat],
+                    tok,
+                    seq_len,
+                    eos_id,
+                    pad_rng,
+                    max_rows=extra_shortfall,
+                    prefer_unbroken=prefer_unbroken,
+                    no_stitch=no_stitch,
+                    sub_langs=pad_by_cat_sl[p_cat],
+                )
+                deduped_rows: list[tuple[list[int], bool]] = []
+                for idx_r, r in enumerate(p_rows):
+                    rk = tuple(r)
+                    if rk not in existing_row_keys:
+                        existing_row_keys.add(rk)
+                        deduped_rows.append((r, idx_r < p_unb))
+                if deduped_rows:
+                    pad_packed_by_cat[p_cat] = deduped_rows
+
+            pad_avail = {c: len(rs) for c, rs in pad_packed_by_cat.items()}
+            if sum(pad_avail.values()) > 0:
+                pad_weights = (
+                    dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
+                    if all(c in pad_avail for c in DEFAULT_CALIB_DOMAIN_WEIGHTS)
+                    else None
+                )
+                pad_take = _allocate_counts(pad_avail, extra_shortfall, pad_weights)
+                for p_cat in sorted(pad_take):
+                    n_p = pad_take[p_cat]
+                    if n_p > 0:
+                        cat_counts[p_cat] = cat_counts.get(p_cat, 0) + n_p
+                        selected_extra_padded.extend(
+                            (p_cat, r, is_unb) for r, is_unb in pad_packed_by_cat[p_cat][:n_p]
+                        )
+                coverage_padded_rows = len(selected_extra_padded)
+                if coverage_padded_rows > 0:
+                    coverage_pad_source = str(pad_src)
+                    src_label = ", ".join(s for _, s in parsed)
+                    print(
+                        f"[fitq] MoE coverage pool: padded {coverage_padded_rows}/{want_extra} extra coverage rows "
+                        f"from bundled default_calib (base rows 100% from {src_label}; "
+                        f"pass --no-coverage-pad to require all rows from --text)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     rng.shuffle(selected_base)
-    rng.shuffle(selected_extra)
+    rng.shuffle(selected_extra_user)
+    rng.shuffle(selected_extra_padded)
+    # Keep user --text extra coverage rows ahead of padded rows so MoE early-stop consumes on-policy rows first!
+    selected_extra = selected_extra_user + selected_extra_padded
     all_tagged = selected_base + selected_extra
     all_rows = [r for _, r, _ in all_tagged]
     row_categories = [c for c, _, _ in all_tagged]
@@ -1288,6 +1562,9 @@ def ingest_calibration_text(
         "rows": int(tensor.shape[0]),
         "base_rows": len(selected_base),
         "extra_coverage_rows": len(selected_extra),
+        "coverage_padded_rows": int(coverage_padded_rows),
+        "coverage_pad_source": coverage_pad_source,
+        "pad_coverage_from_default": bool(pad_coverage_from_default),
         "unbroken_rows": int(total_unbroken_rows),
         "stitched_rows": int(total_stitched_rows),
         "base_unbroken_rows": int(base_unbroken_rows),

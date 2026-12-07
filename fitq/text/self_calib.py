@@ -56,9 +56,15 @@ from fitq.text.ingest import (
 
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
-DEFAULT_COUNT = 180
+PRESET_COUNTS: dict[str, int] = {
+    "standard": 300,
+    "max": 600,
+    "moe": 1200,
+}
+DEFAULT_PRESET = "standard"
+DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
 DEFAULT_CONCURRENCY = 8
-DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MAX_TOKENS = 16384
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
 DEFAULT_THINKING_MIX = "50,20,10,20"
@@ -104,6 +110,32 @@ _CANONICAL_MODE_ORDER = ("max", "med", "low", "on", "off")
 
 class SelfCalibError(ValueError):
     """Hard refusal error for invalid configuration, inputs, or quality gates."""
+
+
+def resolve_prompt_count(
+    *,
+    preset: str | None = None,
+    count: int | None = None,
+) -> tuple[int, str | None]:
+    """Resolve ``(--preset, --count)`` into ``(prompt_count, resolved_preset_or_None)``.
+
+    Refuses combining both ``--preset`` and ``--count`` explicitly. When neither is supplied,
+    defaults to ``--preset standard`` (300 prompts).
+    """
+    if preset is not None and count is not None:
+        raise SelfCalibError(
+            f"cannot combine --preset {preset!r} and --count {count}; "
+            "pass either --preset standard|max|moe or an explicit --count N"
+        )
+    if count is not None:
+        if int(count) < 1:
+            raise SelfCalibError(f"--count must be >= 1, got {count}")
+        return int(count), None
+    eff_preset = DEFAULT_PRESET if preset is None else str(preset).strip().lower()
+    if eff_preset not in PRESET_COUNTS:
+        valid = ", ".join(PRESET_COUNTS)
+        raise SelfCalibError(f"unknown --preset {preset!r} (expected one of: {valid})")
+    return PRESET_COUNTS[eff_preset], eff_preset
 
 
 def _normalize_completions_url(base_url: str) -> str:
@@ -813,7 +845,8 @@ def run_self_calib(
     model: str,
     out_path: str | Path,
     prompts_path: str | Path | None = None,
-    count: int = DEFAULT_COUNT,
+    count: int | None = None,
+    preset: str | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     temperature: float | None = DEFAULT_TEMPERATURE,
     top_p: float | None = DEFAULT_TOP_P,
@@ -838,8 +871,7 @@ def run_self_calib(
     model_id = str(model).strip()
     if not model_id:
         raise SelfCalibError("--model must not be empty")
-    if count < 1:
-        raise SelfCalibError(f"--count must be >= 1, got {count}")
+    eff_count, eff_preset = resolve_prompt_count(preset=preset, count=count)
     if concurrency < 1:
         raise SelfCalibError(f"--concurrency must be >= 1, got {concurrency}")
     if max_tokens < 16:
@@ -849,13 +881,13 @@ def run_self_calib(
 
     parsed_mix = None if no_thinking_toggle else parse_thinking_mix(thinking_mix)
     seeds = load_prompt_seeds(prompts_path)
-    if count > len(seeds):
+    if eff_count > len(seeds):
         print(
-            f"[fitq self-calib] WARNING: requested --count {count} exceeds available prompts ({len(seeds)}); "
+            f"[fitq self-calib] WARNING: requested count {eff_count} exceeds available prompts ({len(seeds)}); "
             f"using all {len(seeds)} prompts without duplication.",
             file=sys.stderr,
         )
-    selected = select_balanced_prompts(seeds, count, seed=seed)
+    selected = select_balanced_prompts(seeds, eff_count, seed=seed)
     scheduled = assign_thinking_modes(
         selected,
         parsed_mix,
@@ -1010,6 +1042,8 @@ def run_self_calib(
         "model": model_id,
         "base_url": url,
         "out": str(out_p),
+        "preset": eff_preset,
+        "requested_count": eff_count,
         "wrote_output": wrote_output,
         "scheduled": n_scheduled,
         "resumed": n_resumed,
@@ -1046,8 +1080,9 @@ def run_self_calib(
 
 def format_summary(summary: dict[str, Any]) -> str:
     """Format a human-readable quality & coverage report for ``fitq self-calib``."""
+    preset_tag = f" preset={summary['preset']}" if summary.get("preset") else ""
     lines = [
-        f"[fitq self-calib] model={summary['model']} out={summary['out']}",
+        f"[fitq self-calib] model={summary['model']}{preset_tag} out={summary['out']}",
         (
             f"  Prompts: scheduled={summary['scheduled']} resumed={summary['resumed']} "
             f"accepted={summary['accepted']} external_anchor={summary['external_anchor_count']} "
@@ -1087,21 +1122,48 @@ def format_summary(summary: dict[str, Any]) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fitq self-calib",
-        description="Generate on-policy FITQ calibration text via an OpenAI-compatible /v1/chat/completions endpoint.",
+        description=(
+            "Generate on-policy FITQ calibration text via an OpenAI-compatible /v1/chat/completions endpoint. "
+            "IMPORTANT: always point --base-url / --model at the UNQUANTIZED original model (BF16/FP16) using "
+            "its model-card sampling settings — NEVER a quantized checkpoint."
+        ),
+        epilog=(
+            "IMPORTANT: Always generate self-calibration corpora from the unquantized original model (BF16/FP16) "
+            "using its recommended model-card sampling settings (--temperature, --top-p, --top-k, "
+            "--presence-penalty). Never point fitq self-calib at a quantized checkpoint."
+        ),
     )
-    p.add_argument("--base-url", required=True, help="OpenAI-compatible API base URL (e.g. http://127.0.0.1:8000/v1)")
-    p.add_argument("--model", required=True, help="Model ID served by the endpoint")
+    p.add_argument(
+        "--base-url",
+        required=True,
+        help="OpenAI-compatible API base URL serving the UNQUANTIZED original model (e.g. http://127.0.0.1:8000/v1)",
+    )
+    p.add_argument("--model", required=True, help="Unquantized original model ID served by the endpoint")
     p.add_argument("--out", required=True, help="Output .jsonl.gz (or .jsonl) calibration file path")
     p.add_argument(
         "--prompts",
         default=None,
-        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 6-domain seed bank)",
+        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 1,200-prompt 6-domain seed bank)",
+    )
+    p.add_argument(
+        "--preset",
+        choices=tuple(PRESET_COUNTS.keys()),
+        default=None,
+        help=(
+            "Prompt volume preset (cannot be combined with --count; default when neither is given: standard): "
+            "standard=300 (dense standard 128 rows + MoE base 128 rows), "
+            "max=600 (dense --quality max 256 rows), "
+            "moe=1200 (full MoE 128 base + 384 coverage = 1.05M+ tokens on its own)"
+        ),
     )
     p.add_argument(
         "--count",
         type=int,
-        default=DEFAULT_COUNT,
-        help=f"Number of on-policy prompts to generate across the 6 domains (default: {DEFAULT_COUNT})",
+        default=None,
+        help=(
+            f"Explicit number of on-policy prompts to generate across the 6 domains "
+            f"(cannot be combined with --preset; default: --preset {DEFAULT_PRESET} = {DEFAULT_COUNT})"
+        ),
     )
     p.add_argument(
         "--concurrency",
@@ -1188,6 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
             out_path=args.out,
             prompts_path=args.prompts,
             count=args.count,
+            preset=args.preset,
             concurrency=args.concurrency,
             temperature=args.temperature,
             top_p=args.top_p,

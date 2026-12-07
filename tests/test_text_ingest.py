@@ -579,3 +579,311 @@ def test_chat_template_native_tools_rendering_fallback_and_byte_identity(tmp_pat
     assert "tools" not in tok_cmp.calls[-1]["kwargs"]
     assert out_no_tools == out_empty_tools == "<user>What is 2+2?</user>|<assistant>4</assistant>"
     assert ingest._render_record_text(plain_rec, _PlainTok()) == "user: What is 2+2?\nassistant: 4"
+
+
+def test_sub_lang_stratified_packing_and_unstratified_identity(tmp_path: Path):
+    """sub_lang round-robin stratification balances languages evenly at any small draw count,
+    while unstratified or single-group inputs remain byte-identical to uniform rng.shuffle."""
+    import random
+    from collections import Counter
+    import torch
+
+    tok = _AsciiTok()
+    langs = ["python", "cpp", "rust", "typescript", "go", "sql_shell", "java"]
+    # Assign each language a distinct ASCII character so we can decode each packed row's exact sub_lang
+    lang_char = {lang: chr(ord("A") + i) for i, lang in enumerate(langs)}
+    tok_to_lang = {10 + (ord(ch) % 200): lang for lang, ch in lang_char.items()}
+
+    # Build 28 unbroken docs (4 per language, clustered contiguously by language in input order)
+    jsonl_p = tmp_path / "code_7langs.jsonl"
+    recs = []
+    for lang in langs:
+        for j in range(4):
+            recs.append({"category": "code", "sub_lang": lang, "text": lang_char[lang] * (40 + j)})
+    jsonl_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    # 1. Exact round-robin balance at rows=7 (1 per language) and rows=14 (2 per language)
+    for draw_rows, want_each in ((7, 1), (14, 2)):
+        res = ingest.ingest_calibration_text(
+            [str(jsonl_p)],
+            tmp_path,
+            tmp_path / f"out_{draw_rows}",
+            rows=draw_rows,
+            seq_len=32,
+            tokenizer=tok,
+            seed=42,
+            no_stitch=True,
+        )
+        ids = torch.load(Path(res["dir"]) / "tokens.pt", weights_only=True)
+        assert ids.shape == (draw_rows, 32)
+        seen = Counter(tok_to_lang[int(ids[r, 0].item())] for r in range(draw_rows))
+        assert set(seen.keys()) == set(langs), f"missing sub_langs for rows={draw_rows}: {seen}"
+        assert all(v == want_each for v in seen.values()), f"unbalanced sub_langs for rows={draw_rows}: {seen}"
+
+    # 2. Unstratified (sub_langs=None) and single-group (<2 distinct sub_langs) match plain rng.shuffle identically
+    for sub_langs_case in (None, [None] * 12, ["python"] * 12):
+        rng_a = random.Random(123)
+        order_a, keys_a = ingest._stratified_doc_order(12, sub_langs_case, rng_a)
+        rng_b = random.Random(123)
+        order_b = list(range(12))
+        rng_b.shuffle(order_b)
+        assert keys_a is None
+        assert order_a == order_b
+
+    # 3. Legacy stitched path (prefer_unbroken=False) still packs cleanly with sub_lang tags
+    rows_stitched = ingest._pack_category_rows(
+        [r["text"] for r in recs],
+        tok,
+        seq_len=32,
+        rng=random.Random(7),
+        eos_id=tok.eos_token_id,
+        max_rows=7,
+        prefer_unbroken=False,
+        sub_langs=[r["sub_lang"] for r in recs],
+    )
+    assert len(rows_stitched) == 7 and all(len(r) == 32 for r in rows_stitched)
+
+
+def test_bundled_default_calib_v3_manifest_sub_langs_and_zero_leak():
+    """Bundled default_calib.jsonl.gz (v3) matches default_corpora_manifest.json exactly,
+    has balanced code/multilingual sub_langs + native tools schemas, and has zero overlap
+    against default_eval.jsonl.gz (verified with a planted-leak control)."""
+    import gzip
+    import hashlib
+    from collections import Counter
+
+    text_dir = ingest.DEFAULT_CALIB_PATH.parent
+    man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
+    assert man["version"] == 3
+
+    # 1. Exact file SHA-256 and byte size match for both calib and untouched eval
+    for sec in ("calib", "eval"):
+        p = text_dir / man[sec]["file"]
+        assert p.is_file(), f"missing bundled corpus: {p}"
+        raw = p.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == man[sec]["sha256"]
+        assert len(raw) == man[sec]["bytes"]
+
+    def _body(obj: dict) -> str:
+        if isinstance(obj.get("messages"), list):
+            parts = []
+            for m in obj["messages"]:
+                if not isinstance(m, dict) or m.get("role") == "system":
+                    continue
+                rc = m.get("reasoning_content")
+                if isinstance(rc, str) and rc.strip():
+                    parts.append(rc)
+                tc = m.get("tool_calls")
+                if tc:
+                    parts.append(json.dumps(tc, ensure_ascii=False, sort_keys=True))
+                c = str(m.get("content") or "")
+                if c.strip():
+                    parts.append(c)
+            return "\n".join(parts).strip()
+        return str(obj.get("text") or "").strip()
+
+    def _norm(s: str) -> str:
+        return " ".join(s.split()).lower()
+
+    def _shingles(s: str, k: int = 150, stride: int = 25) -> set[str]:
+        ns = _norm(s)
+        if len(ns) < k:
+            return set()
+        return {ns[i : i + k] for i in range(0, len(ns) - k + 1, stride)}
+
+    # 2. Verify calib v3 counts, sub_lang balance, and native OpenAI tools schema coverage
+    calib_cats: Counter[str] = Counter()
+    code_sl: Counter[str] = Counter()
+    multi_sl: Counter[str] = Counter()
+    tools_valid = 0
+    calib_norms: set[str] = set()
+    calib_shingles: set[str] = set()
+    with gzip.open(ingest.DEFAULT_CALIB_PATH, "rt", encoding="utf-8") as f:
+        for line in f:
+            obj = json.loads(line)
+            cat = obj["category"]
+            calib_cats[cat] += 1
+            if cat == "code":
+                code_sl[obj.get("sub_lang", "")] += 1
+            elif cat == "multilingual":
+                multi_sl[obj.get("sub_lang", "")] += 1
+            elif cat == "tools":
+                if isinstance(obj.get("tools"), list) and obj["tools"] and isinstance(obj.get("messages"), list):
+                    tools_valid += 1
+            b = _body(obj)
+            calib_norms.add(_norm(b))
+            calib_shingles.update(_shingles(b))
+
+    assert sum(calib_cats.values()) == man["calib"]["records"] == 3351
+    assert dict(sorted(calib_cats.items())) == man["calib"]["records_by_category"]
+    assert dict(sorted(code_sl.items())) == man["calib"]["code_docs_by_sub_lang"]
+    assert dict(sorted(multi_sl.items())) == man["calib"]["multilingual_docs_by_sub_lang"]
+    assert tools_valid == calib_cats["tools"] == 600
+
+    # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
+    eval_bodies: list[str] = []
+    with gzip.open(ingest.DEFAULT_EVAL_PATH, "rt", encoding="utf-8") as f:
+        for line in f:
+            eval_bodies.append(_body(json.loads(line)))
+    assert len(eval_bodies) == man["eval"]["records"] == 540
+
+    exact_hits = sum(1 for b in eval_bodies if _norm(b) in calib_norms)
+    shingle_hits = sum(1 for b in eval_bodies if _shingles(b) & calib_shingles)
+    assert exact_hits == 0, f"exact overlap between default_calib and default_eval: {exact_hits}"
+    assert shingle_hits == 0, f"150-char shingle overlap between default_calib and default_eval: {shingle_hits}"
+
+    # Planted-leak control MUST fire on a real eval document
+    probe = next(b for b in eval_bodies if len(_norm(b)) >= 200)
+    planted_norms = calib_norms | {_norm(probe)}
+    planted_shingles = calib_shingles | _shingles(probe)
+    assert sum(1 for b in eval_bodies if _norm(b) in planted_norms) >= 1
+    assert sum(1 for b in eval_bodies if _shingles(b) & planted_shingles) >= 1
+
+
+def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_pad(tmp_path: Path, capsys):
+    """When custom --text supplies base rows + partial MoE coverage rows:
+    1. Base rows stay 100% from --text; user extra coverage rows stay first.
+    2. Missing extra coverage rows are padded from bundled default_calib (deduplicated vs --text)
+       with an explicit log notice and coverage_padded_rows recorded in manifest.json.
+    3. --no-coverage-pad refuses cleanly naming the shortfall, and fitq quantize wires it end-to-end."""
+    import torch
+    from fitq import quantize
+
+    tok = _AsciiTok()
+
+    # User --text has 10 distinct unbroken docs (chars 'A'..'J', each 40 chars >= seq_len=32 -> exactly 10 rows)
+    user_chars = "ABCDEFGHIJ"
+    user_tok_ids = {10 + (ord(c) % 200) for c in user_chars}
+    user_p = tmp_path / "user_self_calib.jsonl"
+    user_recs = [
+        {"category": "code" if i % 2 == 0 else "chat", "text": ch * 40}
+        for i, ch in enumerate(user_chars)
+    ]
+    user_p.write_text("\n".join(json.dumps(r) for r in user_recs) + "\n", encoding="utf-8")
+
+    # Synthetic default_calib with 2 planted duplicates of user docs ('A'*40, 'B'*40) + 12 distinct docs ('M'..'X')
+    pad_chars = "MNOPQRSTUVWX"
+    pad_tok_ids = {10 + (ord(c) % 200) for c in pad_chars}
+    assert user_tok_ids.isdisjoint(pad_tok_ids)
+    def_p = tmp_path / "mock_default_calib.jsonl"
+    cats6 = ("code", "tools", "math", "multilingual", "chat", "structured")
+    def_recs = [
+        {"category": "code", "text": "A" * 40},  # planted exact duplicate of user doc!
+        {"category": "chat", "text": "B" * 40},  # planted exact duplicate of user doc!
+    ] + [
+        {"category": cats6[i % 6], "text": ch * 40}
+        for i, ch in enumerate(pad_chars)
+    ]
+    def_p.write_text("\n".join(json.dumps(r) for r in def_recs) + "\n", encoding="utf-8")
+
+    # 1. Default pad_coverage_from_default=True: want base=6, extra=10 (user has 6 base + 4 extra -> pad 6/10!)
+    res = ingest.ingest_calibration_text(
+        [str(user_p)],
+        tmp_path,
+        tmp_path / "out_padded",
+        rows=6,
+        extra_coverage_rows=10,
+        seq_len=32,
+        tokenizer=tok,
+        seed=0,
+        no_stitch=True,
+        pad_coverage_from_default=True,
+        default_coverage_path=def_p,
+    )
+    err_pad = capsys.readouterr().err
+    man = res["manifest"]
+    assert man["base_rows"] == 6
+    assert man["extra_coverage_rows"] == 10
+    assert man["rows"] == 16
+    assert man["coverage_padded_rows"] == 6
+    assert man["pad_coverage_from_default"] is True
+    assert "[fitq] MoE coverage pool: padded 6/10 extra coverage rows from bundled default_calib" in err_pad
+    assert "--no-coverage-pad" in err_pad
+
+    ids = torch.load(Path(res["dir"]) / "tokens.pt", weights_only=True)
+    assert ids.shape == (16, 32)
+    # All 6 base rows MUST be 100% from user --text!
+    base_first_toks = [int(ids[r, 0].item()) for r in range(6)]
+    assert all(t in user_tok_ids for t in base_first_toks)
+    # First 4 extra coverage rows MUST be the remaining 4 user --text rows (zero duplication of base rows!)
+    extra_user_toks = [int(ids[r, 0].item()) for r in range(6, 10)]
+    assert all(t in user_tok_ids for t in extra_user_toks)
+    assert len(set(base_first_toks) | set(extra_user_toks)) == 10
+    # Last 6 extra coverage rows MUST come from default_calib with ZERO overlap with user docs (duplicates skipped!)
+    extra_pad_toks = [int(ids[r, 0].item()) for r in range(10, 16)]
+    assert all(t in pad_tok_ids for t in extra_pad_toks)
+    assert len(set(extra_pad_toks)) == 6
+
+    # 2. Verify padding works seamlessly against the REAL bundled default_calib.jsonl.gz v3!
+    res_real = ingest.ingest_calibration_text(
+        [str(user_p)],
+        tmp_path,
+        tmp_path / "out_real_default_pad",
+        rows=6,
+        extra_coverage_rows=10,
+        seq_len=32,
+        tokenizer=tok,
+        seed=0,
+        no_stitch=True,
+        pad_coverage_from_default=True,
+    )
+    err_real = capsys.readouterr().err
+    assert res_real["manifest"]["base_rows"] == 6
+    assert res_real["manifest"]["extra_coverage_rows"] == 10
+    assert res_real["manifest"]["coverage_padded_rows"] == 6
+    assert "padded 6/10 extra coverage rows from bundled default_calib" in err_real
+    ids_real = torch.load(Path(res_real["dir"]) / "tokens.pt", weights_only=True)
+    assert all(int(ids_real[r, 0].item()) in user_tok_ids for r in range(6))
+
+    # 3. --no-coverage-pad (pad_coverage_from_default=False) MUST refuse cleanly naming the shortfall!
+    with pytest.raises(ingest.IngestError, match=r"shortfall=6 extra coverage row\(s\).*--no-coverage-pad"):
+        ingest.ingest_calibration_text(
+            [str(user_p)],
+            tmp_path,
+            tmp_path / "out_nopad_fail",
+            rows=6,
+            extra_coverage_rows=10,
+            seq_len=32,
+            tokenizer=tok,
+            seed=0,
+            no_stitch=True,
+            pad_coverage_from_default=False,
+        )
+
+    # 4. fitq quantize _run_ingest_stage honors pad_coverage_from_default=False (exit 2) and True (exit 0)
+    orig_load = ingest._load_tokenizer
+    ingest._load_tokenizer = lambda *a, **kw: tok  # type: ignore[assignment]
+    try:
+        stage_base = {
+            "config": {
+                "specs": [str(user_p)],
+                "model": str(tmp_path),
+                "out": str(tmp_path / "q_nopad"),
+                "rows": 6,
+                "extra_coverage_rows": 10,
+                "seq_len": 32,
+                "domain_weights": None,
+                "no_stitch": True,
+                "pad_coverage_from_default": False,
+                "trust_remote_code": False,
+            }
+        }
+        rc_refuse = quantize._run_ingest_stage(stage_base)
+        err_q = capsys.readouterr().err
+        assert rc_refuse == 2
+        assert "shortfall=6" in err_q and "--no-coverage-pad" in err_q
+
+        stage_pad = {"config": {**stage_base["config"], "out": str(tmp_path / "q_pad"), "pad_coverage_from_default": True}}
+        rc_ok = quantize._run_ingest_stage(stage_pad)
+        out_q = capsys.readouterr()
+        assert rc_ok == 0
+        assert "coverage_padded=6" in out_q.out
+        assert "padded 6/10 extra coverage rows" in out_q.err
+    finally:
+        ingest._load_tokenizer = orig_load  # type: ignore[assignment]
+
+    # 5. quantize CLI parser accepts --no-coverage-pad cleanly
+    args_def = quantize.parser().parse_args(["--model", str(tmp_path), "--out", str(tmp_path / "o")])
+    args_np = quantize.parser().parse_args(["--model", str(tmp_path), "--out", str(tmp_path / "o"), "--no-coverage-pad"])
+    assert args_def.no_coverage_pad is False
+    assert args_np.no_coverage_pad is True

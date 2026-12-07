@@ -1026,6 +1026,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "seq_len": eff_seq_len,
             "domain_weights": eff_domain_weights,
             "no_stitch": bool(getattr(a, "no_stitch", False)),
+            "pad_coverage_from_default": not bool(getattr(a, "no_coverage_pad", False)),
             "trust_remote_code": bool(getattr(a, "trust_remote_code", False)),
         }
         stages.append({
@@ -1460,6 +1461,9 @@ def parser() -> argparse.ArgumentParser:
     g_exec.add_argument("--no-stitch", action="store_true",
                         help="Refuse to concatenate short documents across row boundaries during text ingestion "
                              "(recommended for hybrid linear-attention/SSM models)")
+    g_exec.add_argument("--no-coverage-pad", action="store_true",
+                        help="MoE only: refuse instead of padding missing extra coverage rows from bundled default_calib "
+                             "when custom --text has fewer rows than base + coverage")
     g_exec.add_argument("--dry-run", action="store_true", help="Validate inputs and print the stage plan JSON without running")
 
     g_adv.add_argument("--effort", default=None, metavar="EFFORT",
@@ -1495,15 +1499,18 @@ def _run_ingest_stage(stage: dict) -> int:
             seq_len=cfg["seq_len"],
             domain_weights=cfg["domain_weights"],
             no_stitch=bool(cfg.get("no_stitch", False)),
+            pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),
         )
         man = res["manifest"]
         unb = int(man.get("unbroken_rows", man["rows"]))
         st = int(man.get("stitched_rows", 0))
         base_st = int(man.get("base_stitched_rows", 0))
+        cov_pad = int(man.get("coverage_padded_rows", 0))
+        pad_suffix = f", coverage_padded={cov_pad}" if cov_pad > 0 else ""
         print(
             f"[fitq quantize] ingested {man['rows']}x{man['seq_len']} calibration rows "
-            f"(unbroken={unb}, stitched={st}) -> {res['dir']}",
+            f"(unbroken={unb}, stitched={st}{pad_suffix}) -> {res['dir']}",
             flush=True,
         )
         if st > 0:

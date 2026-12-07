@@ -83,7 +83,7 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Target / Component | Status | Notes |
 |---|---|---|
-| **FITQ Converter (`fitq plan \| quantize \| eval \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package + multi-arch CUDA trellis encoders (`sm_80+`: Ampere, Ada, Hopper, Blackwell), streamed layer-by-layer conversion, multi-GPU sharding, sensitivity-aware per-expert bit allocation (`--quality max`), held-out KL/top-1/PPL evaluation (`fitq eval`), and automatic generic Hugging Face dense & MoE model support. |
+| **FITQ Converter (`fitq plan \| quantize \| self-calib \| eval \| eval-compare \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package + multi-arch CUDA trellis encoders (`sm_80+`: Ampere, Ada, Hopper, Blackwell), streamed layer-by-layer conversion, single-pass exact FP64 reverse Cholesky + lower-triangle Triton SYRK, multi-GPU sharding, worst-domain sensitivity-aware per-expert bit allocation (`--quality max`), on-policy self-calibration (`fitq self-calib`), held-out Forward/Reverse KL + paired statistical comparison (`fitq eval` / `fitq eval-compare`), and automatic generic Hugging Face dense & MoE model support. |
 | **Normative C99 decoder (`FORMAT.md`) & Python reader (`reader2/`)** | **Tested** | `19 / 19` spec vectors and `3 / 3` golden `.fitq` files pass (`check_spec.py --plant-fault` fails loudly). Correctness references only, not fast inference kernels. |
 | **NVIDIA CUDA — Ampere (`sm_80` / `sm_86`, e.g. `CMP 170HX`, `RTX 3090`, `A100`)** | **Hardware-tested & tuned (early)** | First-generation kernels in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks, with substantial optimization headroom still ahead. |
 | **NVIDIA CUDA — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Compiled only (untested on hardware)** | Release binaries emit SASS via the Ampere `mma.sync` path and should run, but have not been hardware-tested or tuned for Ada, Hopper (`WGMMA`/TMA), or Blackwell yet. |
@@ -111,7 +111,7 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Path | Description |
 |---|---|
-| [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq plan`, `fitq quantize`, `fitq eval`, `fitq drafter`, `fitq verify`), CUDA trellis encoders (`t2`–`t6`), two-sided input/output sensitivity statistics (`H_in`/`H_out`), sensitivity-based bit allocator, and model profiles |
+| [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq plan`, `fitq quantize`, `fitq self-calib`, `fitq eval`, `fitq eval-compare`, `fitq drafter`, `fitq verify`), CUDA trellis encoders (`t2`–`t6`), two-sided input/output sensitivity statistics (`H_in`/`H_out`), sensitivity-based bit allocator, and model profiles |
 | [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: quality tiers, calibration text, held-out `fitq eval`, hardware requirements, and adding new model architectures |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Repository map, 2-file model plugin guide (`@register_family`, `@register_router`), source-format registry, and test checklist |
 | [`pyproject.toml`](pyproject.toml) | Python package metadata (`pip install -e ".[cuda]"`) |
@@ -174,27 +174,54 @@ fitq quantize \
 
 Key options:
 - **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
-- **Quality tiers (`--quality`):** `fast` (one-sided `H_in`), `standard` *(default, two-sided `H_in` + `H_out`)*, or **`max` *(recommended for MoE and hybrid models)*** — runs a fast `32`-row KL sensitivity probe paired with an automatic clean MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation.
-- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, `tool_calls`, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v2 6-domain calibration corpus** (`3,193` records, `~5.1M–5.8M` permissive-license tokens, `1,053+` unbroken `≥ 2,048`-token documents across `code`, `tools`, `math`, `multilingual`, `chat`, and `structured` with automatic MoE coverage sizing); supply your own `--text` (or own-model replies) for specialized workloads or heavy reasoning models.
+- **Quality tiers (`--quality`):** `fast` (one-sided `H_in`), `standard` *(default, two-sided `H_in` + `H_out`)*, or **`max` *(recommended for MoE and hybrid models)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.7 × max + 0.3 × mean` across domains) paired with an automatic clean MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, and automatically sets `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired).
+- **Fast exact Hessian math:** uses single-pass exact FP64 reverse Cholesky (`FITQ_HINV_MODE=auto|fp64|stock`, `~2×` faster than 3-pass Cholesky) and exact IEEE FP32 lower-triangle Triton SYRK (`FITQ_SYRK=auto|triton|torch`) automatically when available for faster quantization with zero precision loss.
+- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v3 6-domain calibration corpus** (`3,351` records, `~6.4M–7.0M` permissive-license tokens, `1,191` unbroken `≥ 2,048`-token documents and `113+` `8K–16K` long documents across `code` [7 balanced languages], `tools` [600/600 native OpenAI schemas], `math`, `multilingual` [10 balanced languages], `chat`, and `structured` with automatic MoE coverage sizing). When a custom `--text` (such as a `300`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
 - **Resumable:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts).
 - **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
 
-### 3. Verify integrity, measure held-out quality & convert a drafter
+### 3. Optional: generate on-policy self-calibration data (`fitq self-calib`)
+
+> **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its **model-card sampling settings** (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`) — **never** a quantized checkpoint. Generating calibration text from a quantized model bakes quantization drift into the Hessian statistics.
+
+```bash
+# Generate an on-policy 6-domain corpus from an OpenAI-compatible server running the unquantized BF16/FP16 model
+# (uses the bundled leak-disjoint 1,200-prompt seed bank across 6 domains, 7 coding languages, and 10 human languages;
+#  enforces >=95% natural-EOS and loop/empty gates, blends 20% external non-thinking anchors by default, and supports --resume)
+fitq self-calib \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model Qwen/Qwen3-8B \
+  --preset standard \
+  --temperature 0.7 --top-p 0.8 --top-k 20 \
+  --out ./my_self_calib.jsonl.gz
+
+# Feed directly into fitq quantize (on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
+fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --quality max --out ./Qwen3-8B-FITQ-4.0bpw
+```
+
+Key flags:
+- `--preset standard|max|moe`: `standard` *(default when neither `--preset` nor `--count` is given)* = **`300`** prompts (covers dense `standard` `128` rows + MoE `128` base rows), `max` = **`600`** prompts (covers dense `--quality max` `256` rows), `moe` = **`1200`** prompts (covers full MoE `128` base + `384` coverage = `1.05M+` tokens on its own); or pass an explicit `--count N` (cannot be combined with `--preset`).
+- `--concurrency`, `--max-tokens`, `--thinking-mix` (`50,20,10,20` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.20`), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
+
+### 4. Verify integrity, measure held-out quality & convert a drafter
 
 ```bash
 # Verify header signature, per-tensor SHA-256 digests, finite scales, and multi-GPU tensor-parallel alignment
 fitq verify ./Qwen3-8B-FITQ-4.0bpw
 
-# Measure forward KL divergence, top-1/top-5 agreement, perplexity, and Teacher BF16 noise floor
-# (evaluates unpacked single documents with assistant-only token masking on chats;
-#  omitting --text uses the bundled strictly disjoint v2 6-domain eval set with a By Domain table;
-#  pass --text ./heldout.jsonl for your own benchmark, or --no-teacher-noise to skip the BF16 floor)
+# Measure Forward & Reverse KL divergence, equal-row macro averages, top-1/top-5 agreement, perplexity,
+# and Teacher BF16 noise floor (unpacked single docs with assistant-only masking on chats;
+#  omitting --text uses the bundled strictly disjoint 6-domain eval set: 48 rows default, or
+#  --preset fast [24 rows] / --preset full [180 rows]; pass --no-teacher-noise to skip the BF16 floor)
 fitq eval \
   --orig Qwen/Qwen3-8B \
   --quant ./Qwen3-8B-FITQ-4.0bpw \
   --out ./eval_report.json
 
-# Convert a standalone speculative drafter (pairs generically across all quant tiers of the same base model)
+# Run paired statistical comparison (paired bootstrap CIs + Wilcoxon signed-rank test on per-row KL)
+fitq eval-compare ./eval_a.json ./eval_b.json
+
+# Convert a standalone speculative drafter (defaults to unrotated plain8; pairs generically across quant tiers)
 fitq drafter --model /path/to/DFlash2 --target ./Qwen3-8B-FITQ-4.0bpw --out ./DFlash2-FITQ
 ```
 
@@ -249,7 +276,7 @@ FITQ is completely engine-agnostic — nothing in the container format, header s
 
 - **Specification (`FORMAT.md`) and test vectors (`vectors/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
 - **Converter package (`fitq/` code and CUDA encoders), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
-- **Bundled default calibration and evaluation corpora (`fitq/text/default_*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
+- **Bundled default corpora & prompt seed bank (`fitq/text/*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
 
 ---
 

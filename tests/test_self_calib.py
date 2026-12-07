@@ -112,31 +112,48 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
 
 
 def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
-    """Bundled seeds satisfy >=180 count, 6-domain balance, sub-lang caps, valid tools, and 0 eval overlap."""
+    """Bundled 1,200-seed bank satisfies exact 6-domain balance, 7 code langs (<=15%), 10 human langs (18 each),
+    100% native OpenAI tools schemas, prefix balance, and 0 overlap vs default_eval + default_calib (with planted controls)."""
     seeds = sc.load_prompt_seeds()
-    assert len(seeds) >= 180
+    assert len(seeds) == 1200
     ids = [s["id"] for s in seeds]
     assert len(ids) == len(set(ids))
 
+    gz_size = sc.DEFAULT_SEEDS_PATH.stat().st_size
+    assert 100_000 <= gz_size <= 400_000, f"unexpected compressed seed bank size: {gz_size} bytes"
+
+    # Every seed MUST end on a user prompt (zero trailing answers; at most the 2 original multi-turn follow-ups)
+    multi_turn = 0
+    for s in seeds:
+        assert len(s["messages"]) >= 1
+        assert s["messages"][-1]["role"] == "user", f"seed {s['id']} ends on non-user turn {s['messages'][-1]['role']!r}"
+        if len(s["messages"]) > 1:
+            multi_turn += 1
+    assert multi_turn <= 2, f"unexpected multi-turn seed count: {multi_turn}"
+
     cats = Counter(s["category"] for s in seeds)
-    assert set(cats.keys()) == {"code", "tools", "math", "multilingual", "chat", "structured"}
-    total = len(seeds)
-    for domain, want_ratio in sc.DEFAULT_DOMAIN_WEIGHTS.items():
-        actual_ratio = cats[domain] / total
-        assert abs(actual_ratio - want_ratio) <= 0.01, f"{domain}: {actual_ratio:.3f} vs {want_ratio:.3f}"
+    assert dict(cats) == {
+        "code": 240,
+        "tools": 240,
+        "math": 180,
+        "multilingual": 180,
+        "chat": 180,
+        "structured": 180,
+    }
 
-    # Code sub-language cap (<= 25% each across all 6 language groups)
+    # Code sub-language cap (<= 15% each across all 7 languages: 34-35 each)
     code_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "code")
-    assert set(code_langs.keys()) == {"python", "cpp", "rust", "typescript", "go", "sql_shell"}
+    assert set(code_langs.keys()) == {"python", "cpp", "rust", "typescript", "go", "java", "sql_shell"}
     for lang, n in code_langs.items():
-        assert n / cats["code"] <= 0.25, f"code sub_lang {lang} exceeds 25%: {n}/{cats['code']}"
+        assert 34 <= n <= 35, f"code sub_lang {lang} out of 34..35 range: {n}"
+        assert n / cats["code"] <= 0.15, f"code sub_lang {lang} exceeds 15%: {n}/{cats['code']}"
 
-    # Multilingual balance across all 10 languages
+    # Multilingual exact 18 per language across all 10 languages
     multi_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "multilingual")
     assert set(multi_langs.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
-    assert min(multi_langs.values()) == max(multi_langs.values()) >= 3
+    assert all(v == 18 for v in multi_langs.values()), f"unbalanced multilingual counts: {multi_langs}"
 
-    # Every tools prompt carries genuine multi-tool OpenAI function schemas
+    # Every tools prompt carries genuine multi-tool OpenAI function schemas and zero legacy <tools> XML
     tool_seeds = [s for s in seeds if s["category"] == "tools"]
     for s in tool_seeds:
         tools = s.get("tools")
@@ -147,31 +164,43 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
             assert isinstance(fn, dict) and fn.get("name") and fn.get("description")
             params = fn.get("parameters")
             assert isinstance(params, dict) and params.get("type") == "object" and isinstance(params.get("properties"), dict)
+        txt_low = _flatten_text(s).lower()
+        assert "<tools>" not in txt_low and "<tool_call>" not in txt_low and "<tool_response>" not in txt_low
 
-    # Balanced selection at default --count 180 preserves exact 20/20/15/15/15/15 and code/multilingual spread
-    sel180 = sc.select_balanced_prompts(seeds, 180, seed=0)
-    assert len(sel180) == 180
-    sel_cats = Counter(s["category"] for s in sel180)
-    assert dict(sel_cats) == {"code": 36, "tools": 36, "math": 27, "multilingual": 27, "chat": 27, "structured": 27}
-    sel_code_langs = Counter(s["sub_lang"] for s in sel180 if s["category"] == "code")
-    assert all(v == 6 for v in sel_code_langs.values()) and len(sel_code_langs) == 6
-    sel_multi_langs = Counter(s["sub_lang"] for s in sel180 if s["category"] == "multilingual")
-    assert len(sel_multi_langs) == 10 and min(sel_multi_langs.values()) >= 2
+    # Raw file prefixes AND select_balanced_prompts at preset counts (300/600/1200) hit all domains & languages evenly
+    for n_pref in (100, 300, 600):
+        pref = seeds[:n_pref]
+        p_cats = Counter(s["category"] for s in pref)
+        assert set(p_cats.keys()) == {"code", "tools", "math", "multilingual", "chat", "structured"}
+        assert len({s["sub_lang"] for s in pref if s["category"] == "code"}) == 7
+        assert len({s["sub_lang"] for s in pref if s["category"] == "multilingual"}) == 10
 
-    # Leak-disjointness vs default_eval.jsonl.gz WITH a planted-leak control!
+    for preset_name, want_n in (("standard", 300), ("max", 600), ("moe", 1200)):
+        sel = sc.select_balanced_prompts(seeds, want_n, seed=0)
+        assert len(sel) == want_n
+        sel_cats = Counter(s["category"] for s in sel)
+        assert dict(sel_cats) == {
+            "code": want_n * 20 // 100,
+            "tools": want_n * 20 // 100,
+            "math": want_n * 15 // 100,
+            "multilingual": want_n * 15 // 100,
+            "chat": want_n * 15 // 100,
+            "structured": want_n * 15 // 100,
+        }
+        sel_code = Counter(s["sub_lang"] for s in sel if s["category"] == "code")
+        assert len(sel_code) == 7 and (max(sel_code.values()) - min(sel_code.values())) <= 1
+        sel_multi = Counter(s["sub_lang"] for s in sel if s["category"] == "multilingual")
+        assert len(sel_multi) == 10 and (max(sel_multi.values()) - min(sel_multi.values())) <= 1
+
+    # Leak-disjointness vs BOTH default_eval.jsonl.gz AND default_calib.jsonl.gz WITH planted-leak controls!
     eval_path = ingest.DEFAULT_EVAL_PATH
-    assert eval_path.is_file()
+    calib_path = ingest.DEFAULT_CALIB_PATH
+    assert eval_path.is_file() and calib_path.is_file()
     seed_texts = [_flatten_text(s) for s in seeds]
     seed_exact = {" ".join(t.lower().split()) for t in seed_texts}
     seed_sh100: set[str] = set()
     for t in seed_texts:
         seed_sh100.update(_shingles(t, k=100, step=1))
-
-    eval_texts: list[str] = []
-    with gzip.open(eval_path, "rt", encoding="utf-8") as f:
-        for line in f:
-            eval_texts.append(_flatten_text(json.loads(line)))
-    assert len(eval_texts) > 0
 
     def _count_overlaps(candidates: list[str]) -> tuple[int, int]:
         ex, sh = 0, 0
@@ -183,12 +212,88 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
                 sh += 1
         return ex, sh
 
-    real_exact, real_sh = _count_overlaps(eval_texts)
-    assert real_exact == 0 and real_sh == 0, f"leak detected vs default_eval: exact={real_exact}, sh100={real_sh}"
+    eval_texts: list[str] = []
+    with gzip.open(eval_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            eval_texts.append(_flatten_text(json.loads(line)))
+    assert len(eval_texts) == 540
+    ev_exact, ev_sh = _count_overlaps(eval_texts)
+    assert ev_exact == 0 and ev_sh == 0, f"leak detected vs default_eval: exact={ev_exact}, sh100={ev_sh}"
 
-    # Planted-leak control MUST trigger FAIL (proves detector is live!)
+    calib_texts: list[str] = []
+    with gzip.open(calib_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            calib_texts.append(_flatten_text(json.loads(line)))
+    assert len(calib_texts) == 3351
+    cal_exact, cal_sh = _count_overlaps(calib_texts)
+    assert cal_exact == 0 and cal_sh == 0, f"leak detected vs default_calib: exact={cal_exact}, sh100={cal_sh}"
+
+    # Planted-leak controls MUST trigger FAIL for both exact and 100-char shingle detection!
     planted_exact, planted_sh = _count_overlaps([seed_texts[0], "prefix noise " + seed_texts[1][:180] + " suffix"])
     assert planted_exact >= 1 and planted_sh >= 2
+    # Also verify a real default_calib doc planted into seed_texts would be caught!
+    probe_calib = next(t for t in calib_texts if len(" ".join(t.lower().split())) >= 160)
+    probe_sh = _shingles(probe_calib, k=100, step=1)
+    assert bool(_shingles("noise " + probe_calib[:160] + " tail", k=100, step=10) & probe_sh)
+
+
+def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
+    """--preset standard|max|moe maps to 300|600|1200 (default standard=300), and combining --preset + --count refuses."""
+    assert sc.resolve_prompt_count() == (300, "standard")
+    assert sc.resolve_prompt_count(preset="standard") == (300, "standard")
+    assert sc.resolve_prompt_count(preset="max") == (600, "max")
+    assert sc.resolve_prompt_count(preset="moe") == (1200, "moe")
+    assert sc.resolve_prompt_count(count=42) == (42, None)
+
+    with pytest.raises(sc.SelfCalibError, match="cannot combine --preset"):
+        sc.resolve_prompt_count(preset="max", count=100)
+    with pytest.raises(sc.SelfCalibError, match="unknown --preset"):
+        sc.resolve_prompt_count(preset="ultra")
+
+    # CLI must refuse --preset + --count with exit code 2 and clear stderr message
+    rc_conflict = cli.main([
+        "self-calib",
+        "--base-url", "http://127.0.0.1:9/v1",
+        "--model", "m",
+        "--out", str(tmp_path / "nope.jsonl.gz"),
+        "--preset", "max",
+        "--count", "100",
+    ])
+    err = capsys.readouterr().err
+    assert rc_conflict == 2
+    assert "cannot combine --preset" in err
+
+    # CLI with --preset standard on a 4-prompt custom file records preset='standard' & requested_count=300
+    prompts_file = tmp_path / "p4.jsonl"
+    prompts_file.write_text(
+        "\n".join(
+            json.dumps({"id": f"pr_{i}", "category": "chat", "messages": [{"role": "user", "content": f"Question {i}"}]})
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _ok_handler(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Clean complete reply."}}]}
+
+    rep_p = tmp_path / "preset_rep.json"
+    with _MockOpenAIServer(_ok_handler) as srv:
+        rc_ok = cli.main([
+            "self-calib",
+            "--base-url", srv.base_url,
+            "--model", "m",
+            "--prompts", str(prompts_file),
+            "--out", str(tmp_path / "preset_out.jsonl.gz"),
+            "--preset", "standard",
+            "--external-anchor", "0.0",
+            "--report-json", str(rep_p),
+        ])
+        assert rc_ok == 0
+    rep = json.loads(rep_p.read_text(encoding="utf-8"))
+    assert rep["preset"] == "standard"
+    assert rep["requested_count"] == 300
+    assert rep["accepted"] == 4
 
 
 def test_thinking_mix_parsing_and_request_kwargs():
@@ -701,14 +806,43 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
 
 
 def test_cli_help_lists_self_calib(capsys):
+    assert sc.DEFAULT_MAX_TOKENS == 16384
     assert cli.main(["--help"]) == 0
     top_help = capsys.readouterr().out
     assert "fitq self-calib" in top_help
     assert cli.main(["self-calib", "--help"]) == 0
     sub_help = capsys.readouterr().out
     assert "--base-url" in sub_help
+    assert "--preset" in sub_help
     assert "--thinking-mix" in sub_help
     assert "--external-anchor" in sub_help
     assert "--resume" in sub_help
     assert "--allow-partial" in sub_help
+    assert "UNQUANTIZED" in sub_help
+
+
+def test_bundled_corpora_no_secret_patterns():
+    """Bundled text corpora must contain zero API keys, tokens, or private keys."""
+    import re
+    text_dir = Path(sc.__file__).resolve().parent
+    pats = (
+        re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+        re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}"),
+        re.compile(r"\bhf_[A-Za-z0-9]{20,}"),
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    )
+    checked = 0
+    for name in ("default_calib.jsonl.gz", "default_eval.jsonl.gz", "self_calib_seeds.jsonl.gz"):
+        p = text_dir / name
+        assert p.is_file(), f"missing bundled corpus {p}"
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                for pat in pats:
+                    assert pat.search(line) is None, f"secret pattern {pat.pattern!r} matched {name}:{lineno}"
+        checked += 1
+    assert checked == 3
+
 

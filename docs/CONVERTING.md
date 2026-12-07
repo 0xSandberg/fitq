@@ -306,14 +306,14 @@ Every layer and stage saves atomically into `<out>.work`. If a machine reboots o
 
 ### Built-in Offline Defaults (Zero Flags Needed)
 If you omit `--text`:
-- **`fitq quantize`** uses the **bundled offline v2 6-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `3,193` records / `~5.1M–5.8M` permissive-license tokens depending on tokenizer, with `1,053+` unbroken `≥ 2,048`-token documents across `code` 20%, `tools` 20%, `math` 15%, `multilingual` 15%, `chat` 15%, and `structured` 15%, enabling zero-stitch MoE coverage out of the box).
+- **`fitq quantize`** uses the **bundled offline v3 6-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `3,351` records / `~6.4M–7.0M` permissive-license tokens depending on tokenizer, with `1,191` unbroken `≥ 2,048`-token documents and `113+` `8K–16K` long documents across `code` 20% [7 balanced languages], `tools` 20% [600/600 native OpenAI schemas], `math` 15%, `multilingual` 15% [10 balanced languages], `chat` 15%, and `structured` 15%, with `sub_lang`-stratified packing and zero-stitch MoE coverage out of the box).
 - **`fitq eval`** uses the **bundled strictly disjoint v2 6-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `540` records / `~495K–558K` tokens — 90 per domain across 6 domains and 10 balanced languages, audited for zero overlap with `default_calib.jsonl.gz`, HumanEval, MBPP, and GSM8K).
 
 ### Accepted `--text` Inputs (Repeatable)
 
 | Format | Example | Notes |
 |---|---|---|
-| **Bundled default (omitted)** | *(omit `--text`)* | Offline v2 6-domain calibration (`fitq quantize`) or strictly disjoint v2 6-domain eval (`fitq eval`). |
+| **Bundled default (omitted)** | *(omit `--text`)* | Offline v3 6-domain calibration (`fitq quantize`) or strictly disjoint v2 6-domain eval (`fitq eval`). |
 | **JSONL (plain text / code)** | `--text ./docs.jsonl` or `./docs.jsonl.gz` | Auto-detects `"text"`, `"content"`, `"code"`, or `"prompt"` + `"completion"` from each JSON line (`.gz` supported transparently). |
 | **JSONL (chat / tools / reasoning / ShareGPT)** | `--text ./chats.jsonl` | Auto-detects `"messages"` (taking precedence over preview `"text"` fields), `"conversations"` (ShareGPT `from`/`value`), `"instruction"` (+ `"input"`) + `"output"`, `"question"` + `"answer"`, `"problem"` + `"solution"`, or `"prompt"` + `"response"`/`"code"`. Preserves `tool_calls` (normalizing OpenAI stringified JSON arguments to dicts), `name`, `tool_call_id`, and reasoning fields (`reasoning_content`, `thinking`, `reasoning`, `<think>`, `<|begin_of_thought|>`), aligning `enable_thinking` with the tokenizer's `chat_template`. |
 | **Plain `.txt` / `.txt.gz` or directory** | `--text ./my_corpus/` | Recursively reads `.jsonl`, `.jsonl.gz`, `.txt`, and `.txt.gz` files. Continuous `.txt` files are kept intact (never shattered on `\n\n` or shuffled) so long-document context stays coherent. |
@@ -353,8 +353,9 @@ fitq eval \
 
 ### How Much Calibration Text Do You Need?
 - **Auto sizing (`--calib-rows auto`, default):** `128` rows × `2,048` tokens (`262,144` tokens) for dense `fast`/`standard` and MoE base rows; `256` rows for dense `--quality max`.
-- **Automatic MoE coverage pool (`--coverage auto` + `--coverage-rows auto`):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. When passing custom `--text` for a flagship MoE, provide enough source tokens to feed both base and coverage rows.
-- **When to use own-model calibration text:** The bundled 6-domain default already matches strong multi-domain baselines out of the box. Generating calibration completions from the **unquantized original model** is still recommended for specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models with idiosyncratic output traces.
+- **Automatic MoE coverage pool (`--coverage auto` + `--coverage-rows auto` + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `300`-prompt `fitq self-calib --preset standard` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset moe`).
+- **On-policy self-calibration (`fitq self-calib`):** The bundled v3 6-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`1,200`-prompt seed bank** (6 domains, 7 coding languages, 10 human languages, 100% native OpenAI `tools` schemas) and **`--preset standard` (`300`, default) / `--preset max` (`600`) / `--preset moe` (`1200`)** (or explicit `--count N`, mutually exclusive with `--preset`).
+  > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
 ---
@@ -450,6 +451,7 @@ FITQ Held-Out Evaluation Report
 | `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
 | `--calib-rows` / `--seq-len` | `auto` / `2048` | Packed calibration shape (`auto` = `128` dense `fast`/`standard` & MoE base, `256` dense `max`) |
 | `--coverage-rows` | `auto` | Extra MoE coverage pool rows (`auto` scales from expert count, `top_k`, and hidden size) |
+| `--no-coverage-pad` | off (auto-pad ON) | MoE only: refuse instead of topping up missing extra coverage rows from bundled `default_calib` when custom `--text` is short |
 | `--no-stitch` | off | Refuse stitched multi-doc calibration rows (require 100% unbroken single-document windows) |
 | `--allow-lowbit` | off | Required to place `> 1B` weights at `2.0` or `2.5` bits (also available on `fitq plan`, where default is off to match `fitq quantize`) |
 | `--trust-remote-code` | off | Allow custom Hub modeling/tokenizer code |
