@@ -33,6 +33,9 @@ from typing import Any
 
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.text.schema import (
+    DEFAULT_V3_CALIB_DOMAIN_WEIGHTS,
+    DEFAULT_V3_EVAL_DOMAIN_WEIGHTS,
+    allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
     extract_record_tags,
     extract_sub_domain,
@@ -56,22 +59,8 @@ TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent / "default_calib.jsonl.gz"
 DEFAULT_EVAL_PATH = Path(__file__).resolve().parent / "default_eval.jsonl.gz"
 FALLBACK_HF_CALIB = "hf:Salesforce/wikitext:wikitext-2-raw-v1"
-DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
-    "code": 0.20,
-    "tools": 0.20,
-    "math": 0.15,
-    "multilingual": 0.15,
-    "chat": 0.15,
-    "structured": 0.15,
-}
-DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
-    "code": 1.0 / 6.0,
-    "tools": 1.0 / 6.0,
-    "math": 1.0 / 6.0,
-    "multilingual": 1.0 / 6.0,
-    "chat": 1.0 / 6.0,
-    "structured": 1.0 / 6.0,
-}
+DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
+DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V3_EVAL_DOMAIN_WEIGHTS)
 
 
 def default_calib_source() -> tuple[str, bool]:
@@ -1295,55 +1284,7 @@ def _pack_category_rows(
 
 def _allocate_counts(avail: dict[str, int], target: int, weights: dict[str, float] | None) -> dict[str, int]:
     """Allocate ``target`` rows across categories respecting ``weights`` (or natural proportions when None)."""
-    cats = sorted(k for k, v in avail.items() if v > 0)
-    if not cats:
-        return {}
-    total_avail = sum(avail[c] for c in cats)
-    target = min(target, total_avail)
-    if weights is None:
-        w = {c: float(avail[c]) / float(total_avail) for c in cats}
-    else:
-        missing = [c for c in weights if c not in avail]
-        if missing:
-            raise IngestError(f"--domain-weights references categories not found in text input: {missing} (have {cats})")
-        w_sum = sum(weights.get(c, 0.0) for c in cats)
-        if w_sum <= 0:
-            raise IngestError("--domain-weights leaves 0 weight on available categories")
-        w = {c: weights.get(c, 0.0) / w_sum for c in cats}
-
-    # Iterative water-filling so categories capped by availability redistribute remaining quota cleanly
-    take = {c: 0 for c in cats}
-    rem = target
-    active = [c for c in cats if w[c] > 0]
-    while rem > 0 and active:
-        w_tot = sum(w[c] for c in active)
-        progressed = False
-        exact = {c: rem * (w[c] / w_tot) for c in active}
-        for c in active:
-            add = min(avail[c] - take[c], int(math.floor(exact[c])))
-            if add > 0:
-                take[c] += add
-                rem -= add
-                progressed = True
-        if rem <= 0:
-            break
-        # Distribute fractional remainders deterministically
-        frac_order = sorted(
-            [c for c in active if take[c] < avail[c]],
-            key=lambda c: (-(exact[c] - math.floor(exact[c])), c),
-        )
-        if not frac_order:
-            break
-        for c in frac_order:
-            if rem <= 0:
-                break
-            take[c] += 1
-            rem -= 1
-            progressed = True
-        active = [c for c in active if take[c] < avail[c]]
-        if not progressed:
-            break
-    return take
+    return _schema_allocate_counts(avail, target, weights, strict_missing=True, error_cls=IngestError)
 
 
 def _load_tokenizer(model_dir: Path, *, trust_remote_code: bool = False) -> Any:

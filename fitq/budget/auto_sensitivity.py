@@ -46,6 +46,10 @@ import torch.nn.functional as F
 from fitq.budget import automap
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.text.schema import (
+    extract_row_domains as _extract_row_domains,
+    stratified_row_indices as _stratified_row_indices,
+)
 
 SENSITIVITY_FORMAT = "fitq-sensitivity/1"
 SHARD_FORMAT = "fitq-sensitivity-shard/2"
@@ -313,58 +317,6 @@ def _median_pos(vals: list[float]) -> float:
         return 1.0
     m = len(pos) // 2
     return pos[m] if len(pos) % 2 == 1 else 0.5 * (pos[m - 1] + pos[m])
-
-
-def _extract_row_domains(man: dict | None, total_rows: int) -> list[str]:
-    """Extract per-row domain labels from ``manifest.json`` when available, else ``['all'] * total_rows``."""
-    if not isinstance(man, dict):
-        return ["all"] * total_rows
-    for key in ("row_categories", "rows_kind", "row_kinds", "kinds"):
-        raw = man.get(key)
-        if isinstance(raw, list) and len(raw) >= total_rows and all(isinstance(x, str) and x for x in raw[:total_rows]):
-            return [str(x) for x in raw[:total_rows]]
-    cats = man.get("categories")
-    if isinstance(cats, dict) and len(cats) == 1:
-        only_cat = next(iter(cats))
-        return [str(only_cat)] * total_rows
-    return ["all"] * total_rows
-
-
-def _stratified_row_indices(
-    domains: list[str],
-    max_rows: int,
-    *,
-    is_unbroken: list[bool] | None = None,
-) -> list[int]:
-    """Select up to ``max_rows`` row indices balanced round-robin across all domains.
-
-    When ``is_unbroken`` metadata is available, prioritizes unbroken single-document rows ahead of
-    stitched rows within each domain so hybrid linear-attention/SSM sensitivity avoids corrupted states.
-    """
-    n = len(domains)
-    target = min(max(1, int(max_rows)), n)
-    by_dom: dict[str, list[int]] = {}
-    for idx, dom in enumerate(domains):
-        by_dom.setdefault(dom, []).append(idx)
-    if is_unbroken is not None and len(is_unbroken) >= n:
-        for dom, idxs in by_dom.items():
-            by_dom[dom] = [i for i in idxs if is_unbroken[i]] + [i for i in idxs if not is_unbroken[i]]
-    dom_order = sorted(by_dom.keys())
-    selected: list[int] = []
-    pos = {d: 0 for d in dom_order}
-    while len(selected) < target:
-        progressed = False
-        for d in dom_order:
-            if len(selected) >= target:
-                break
-            p = pos[d]
-            if p < len(by_dom[d]):
-                selected.append(by_dom[d][p])
-                pos[d] = p + 1
-                progressed = True
-        if not progressed:
-            break
-    return selected
 
 
 def _load_calib_tokens_stratified_plan(

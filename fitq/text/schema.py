@@ -3,6 +3,9 @@
 """Canonical domain and sub-domain schema for FITQ evaluation and text ingestion."""
 from __future__ import annotations
 
+import json
+import math
+from pathlib import Path
 from typing import Any
 
 # Canonical v4 top-level domains (7 total; 6 standard 2K domains + long_context).
@@ -81,6 +84,11 @@ DEFAULT_V3_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
     "structured": 0.15,
 }
 
+DEFAULT_V3_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS))
+    for d in DEFAULT_V3_CALIB_DOMAIN_WEIGHTS
+}
+
 DEFAULT_V4_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
     "agentic": 0.20,
     "code": 0.16,
@@ -94,6 +102,10 @@ DEFAULT_V4_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
 DEFAULT_V4_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V4_DOMAINS)) for d in CANONICAL_V4_DOMAINS
 }
+
+CALIB_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+EVAL_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_EVAL_DOMAIN_WEIGHTS
+NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("code", "tools", "multilingual", "structured")
 
 DEFAULT_HC_THRESHOLD: float = 0.90
 CODE_SUB_DOMAIN_HC_THRESHOLD: float = 0.70
@@ -149,3 +161,161 @@ def extract_sub_lang(obj: dict[str, Any]) -> str | None:
 def extract_record_tags(obj: dict[str, Any]) -> tuple[str | None, str | None]:
     """Extract optional ``(sub_domain, sub_lang)`` metadata tags from a record."""
     return extract_sub_domain(obj), extract_sub_lang(obj)
+
+
+def allocate_counts(
+    avail: dict[str, int],
+    target: int,
+    weights: dict[str, float] | None,
+    *,
+    strict_missing: bool = False,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, int]:
+    """Largest-remainder water-filling integer allocation across categories respecting availability caps."""
+    cats = sorted(k for k, v in avail.items() if v > 0)
+    if not cats:
+        return {}
+    if target <= 0:
+        return {c: 0 for c in cats}
+    total_avail = sum(avail[c] for c in cats)
+    target = min(int(target), total_avail)
+    if weights is None:
+        w = {c: float(avail[c]) / float(total_avail) for c in cats}
+    else:
+        if strict_missing:
+            missing = [c for c in weights if c not in avail]
+            if missing:
+                raise error_cls(
+                    f"--domain-weights references categories not found in text input: {missing} (have {cats})"
+                )
+        w_sum = sum(weights.get(c, 0.0) for c in cats)
+        if w_sum <= 0.0:
+            if strict_missing:
+                raise error_cls("--domain-weights leaves 0 weight on available categories")
+            w = {c: float(avail[c]) / float(total_avail) for c in cats}
+        else:
+            w = {c: weights.get(c, 0.0) / w_sum for c in cats}
+
+    take = {c: 0 for c in cats}
+    rem = target
+    active = [c for c in cats if w[c] > 0.0]
+    while rem > 0 and active:
+        w_tot = sum(w[c] for c in active)
+        exact = {c: rem * (w[c] / w_tot) for c in active}
+        progressed = False
+        for c in active:
+            add = min(avail[c] - take[c], int(math.floor(exact[c])))
+            if add > 0:
+                take[c] += add
+                rem -= add
+                progressed = True
+        if rem <= 0:
+            break
+        frac_order = sorted(
+            [c for c in active if take[c] < avail[c]],
+            key=lambda c: (-(exact[c] - math.floor(exact[c])), c),
+        )
+        if not frac_order:
+            break
+        for c in frac_order:
+            if rem <= 0:
+                break
+            take[c] += 1
+            rem -= 1
+            progressed = True
+        active = [c for c in active if take[c] < avail[c]]
+        if not progressed:
+            break
+    return take
+
+
+def extract_row_domains(man: dict | None, total_rows: int) -> list[str]:
+    """Extract per-row domain labels from ``manifest.json`` when available, else ``['all'] * total_rows``."""
+    if not isinstance(man, dict):
+        return ["all"] * total_rows
+    for key in ("row_categories", "rows_kind", "row_kinds", "kinds"):
+        raw = man.get(key)
+        if isinstance(raw, list) and len(raw) >= total_rows and all(isinstance(x, str) and x for x in raw[:total_rows]):
+            return [str(x) for x in raw[:total_rows]]
+    cats = man.get("categories")
+    if isinstance(cats, dict) and len(cats) == 1:
+        only_cat = next(iter(cats))
+        return [str(only_cat)] * total_rows
+    return ["all"] * total_rows
+
+
+def stratified_row_indices(
+    domains: list[str],
+    max_rows: int,
+    *,
+    is_unbroken: list[bool] | None = None,
+) -> list[int]:
+    """Select up to ``max_rows`` row indices balanced round-robin across all domains.
+
+    When ``is_unbroken`` metadata is available, prioritizes unbroken single-document rows ahead of
+    stitched rows within each domain so hybrid linear-attention/SSM sensitivity avoids corrupted states.
+    """
+    n = len(domains)
+    if n == 0 or int(max_rows) <= 0:
+        return []
+    target = min(max(1, int(max_rows)), n)
+    by_dom: dict[str, list[int]] = {}
+    for idx, dom in enumerate(domains):
+        by_dom.setdefault(dom, []).append(idx)
+    if is_unbroken is not None and len(is_unbroken) >= n:
+        for dom, idxs in by_dom.items():
+            by_dom[dom] = [i for i in idxs if is_unbroken[i]] + [i for i in idxs if not is_unbroken[i]]
+    dom_order = sorted(by_dom.keys())
+    selected: list[int] = []
+    pos = {d: 0 for d in dom_order}
+    while len(selected) < target:
+        progressed = False
+        for d in dom_order:
+            if len(selected) >= target:
+                break
+            p = pos[d]
+            if p < len(by_dom[d]):
+                selected.append(by_dom[d][p])
+                pos[d] = p + 1
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
+def peek_calib_meta(text_dir: Path) -> tuple[int | None, int | None, int | None]:
+    """Return ``(rows, base_rows, seq_len)`` from a prebuilt calibration directory's ``manifest.json`` (or ``tokens.pt``)."""
+    rows: int | None = None
+    base_rows: int | None = None
+    seq_len: int | None = None
+    mp = Path(text_dir) / "manifest.json"
+    if mp.is_file():
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            man = None
+        if isinstance(man, dict):
+            frec = (man.get("files") or {}).get("tokens.pt") or {}
+            r = man.get("rows") if man.get("rows") is not None else frec.get("rows")
+            b = man.get("base_rows")
+            sl = man.get("seq_len") if man.get("seq_len") is not None else frec.get("seq_len")
+            if isinstance(r, int) and r > 0:
+                rows = int(r)
+            if isinstance(b, int) and b > 0:
+                base_rows = int(b)
+            if isinstance(sl, int) and sl > 0:
+                seq_len = int(sl)
+    if rows is None or seq_len is None:
+        tp = Path(text_dir) / "tokens.pt"
+        if tp.is_file():
+            try:
+                import torch
+                obj = torch.load(tp, map_location="cpu", weights_only=True)
+                if isinstance(obj, torch.Tensor) and obj.ndim >= 1 and int(obj.shape[0]) > 0:
+                    if rows is None:
+                        rows = int(obj.shape[0])
+                    if seq_len is None and obj.ndim >= 2 and int(obj.shape[1]) > 0:
+                        seq_len = int(obj.shape[1])
+            except Exception:
+                pass
+    return rows, base_rows, seq_len

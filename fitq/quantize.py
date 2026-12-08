@@ -38,6 +38,7 @@ from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import ASYM_MAX_EFFORT, LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
 from fitq.text import ingest as text_ingest
+from fitq.text.schema import peek_calib_meta as _peek_prebuilt_calib_meta
 
 DEFAULT_CALIB_TEXT = text_ingest.FALLBACK_HF_CALIB
 DEFAULT_DENSE_CALIB_ROWS = 128
@@ -366,45 +367,6 @@ def _validate_text_inputs(text_specs: list[str] | None, domain_weights: str | No
         if not p.exists() and not text_ingest.is_hf_dataset_spec(src):
             raise QuantizeError(f"--text {src}: file or directory not found")
     return parsed, False, used_default, used_bundled
-
-
-def _peek_prebuilt_calib_meta(text_dir: Path) -> tuple[int | None, int | None, int | None]:
-    """Return ``(rows, base_rows, seq_len)`` from a prebuilt calibration directory's ``manifest.json`` (or ``tokens.pt``)."""
-    rows: int | None = None
-    base_rows: int | None = None
-    seq_len: int | None = None
-    mp = text_dir / "manifest.json"
-    if mp.is_file():
-        try:
-            man = json.loads(mp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            man = None
-        if isinstance(man, dict):
-            frec = (man.get("files") or {}).get("tokens.pt") or {}
-            r = man.get("rows") if man.get("rows") is not None else frec.get("rows")
-            b = man.get("base_rows")
-            sl = man.get("seq_len") if man.get("seq_len") is not None else frec.get("seq_len")
-            if isinstance(r, int) and r > 0:
-                rows = int(r)
-            if isinstance(b, int) and b > 0:
-                base_rows = int(b)
-            if isinstance(sl, int) and sl > 0:
-                seq_len = int(sl)
-    # P2-3: If manifest.json omitted rows/seq_len, inspect tokens.pt shape directly instead of guessing 128.
-    if rows is None or seq_len is None:
-        tp = text_dir / "tokens.pt"
-        if tp.is_file():
-            try:
-                import torch
-                obj = torch.load(tp, map_location="cpu", weights_only=True)
-                if isinstance(obj, torch.Tensor) and obj.ndim >= 1 and int(obj.shape[0]) > 0:
-                    if rows is None:
-                        rows = int(obj.shape[0])
-                    if seq_len is None and obj.ndim >= 2 and int(obj.shape[1]) > 0:
-                        seq_len = int(obj.shape[1])
-            except Exception:
-                pass
-    return rows, base_rows, seq_len
 
 
 def _peek_prebuilt_calib_rows(text_dir: Path) -> tuple[int | None, int | None]:

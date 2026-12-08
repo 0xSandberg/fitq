@@ -54,6 +54,7 @@ from fitq.text.ingest import (
     _has_reasoning_trace,
     _open_text_auto,
 )
+from fitq.text.schema import NON_THINK_FLOOR_DOMAINS, allocate_counts as _schema_allocate_counts
 
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
@@ -73,7 +74,6 @@ DEFAULT_EXTERNAL_ANCHOR = 0.20
 
 NATURAL_EOS_FLOOR = 0.95
 NON_THINK_FLOOR_RATIO = 0.40
-NON_THINK_FLOOR_DOMAINS = ("code", "tools", "multilingual", "structured")
 
 NATURAL_EOS_REASONS = frozenset({"stop", "tool_calls", "function_call", "end_turn", "eos"})
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
@@ -232,47 +232,7 @@ def thinking_request_kwargs(
 
 def _allocate_counts(avail: dict[str, int], target: int, weights: dict[str, float]) -> dict[str, int]:
     """Largest-remainder water-filling integer allocation respecting availability caps."""
-    cats = sorted(k for k, v in avail.items() if v > 0)
-    if not cats or target <= 0:
-        return {c: 0 for c in cats}
-    target = min(int(target), sum(avail[c] for c in cats))
-    w_sum = sum(weights.get(c, 0.0) for c in cats)
-    if w_sum <= 0.0:
-        w = {c: float(avail[c]) / float(sum(avail[x] for x in cats)) for c in cats}
-    else:
-        w = {c: weights.get(c, 0.0) / w_sum for c in cats}
-
-    take = {c: 0 for c in cats}
-    rem = target
-    active = [c for c in cats if w[c] > 0.0]
-    while rem > 0 and active:
-        w_tot = sum(w[c] for c in active)
-        exact = {c: rem * (w[c] / w_tot) for c in active}
-        progressed = False
-        for c in active:
-            add = min(avail[c] - take[c], int(math.floor(exact[c])))
-            if add > 0:
-                take[c] += add
-                rem -= add
-                progressed = True
-        if rem <= 0:
-            break
-        frac_order = sorted(
-            [c for c in active if take[c] < avail[c]],
-            key=lambda c: (-(exact[c] - math.floor(exact[c])), c),
-        )
-        if not frac_order:
-            break
-        for c in frac_order:
-            if rem <= 0:
-                break
-            take[c] += 1
-            rem -= 1
-            progressed = True
-        active = [c for c in active if take[c] < avail[c]]
-        if not progressed:
-            break
-    return take
+    return _schema_allocate_counts(avail, target, weights, strict_missing=False)
 
 
 def _serialize_openai_tool_calls(tc: list[Any]) -> list[Any]:
