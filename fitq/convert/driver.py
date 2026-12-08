@@ -37,6 +37,7 @@ from pathlib import Path
 
 import torch
 
+from fitq.convert.runner import LayerPrefetcher, arch_schedule_info, free_cuda_mem
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
 from fitq.format.codes import canonical_value
@@ -288,8 +289,9 @@ def main(argv=None, *, hout_legacy: str | None = None):
     # the ORIGINAL model's states (as between layers): a later application cannot see its own layer quantised (it is
     # rounded only after its last application), and every earlier layer's output is the original one, as everywhere in
     # this driver. Every other code path: no schedule (or the trivial one) = one application per layer, the same loop.
-    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(arch.n_layers)])
-    looped = [j for j, _ in sched] != list(range(arch.n_layers))
+    sched_info = arch_schedule_info(arch)
+    sched = sched_info.sched
+    looped = sched_info.is_looped
     if looped:
         bad = [s for s, on in (("--mode inmemory", a.mode != "streamed"),
                                ("--pipeline", a.pipeline), ("--record-to", a.record_to),
@@ -2298,11 +2300,13 @@ def main(argv=None, *, hout_legacy: str | None = None):
             lead_idle()
             time.sleep(25)
 
-    from concurrent.futures import ThreadPoolExecutor as _PfPool
-    _pf_pool = _PfPool(max_workers=1, thread_name_prefix="fitq-prefetch") if a.mode == "streamed" else None
-    if _pf_pool is not None:
-        atexit.register(_pf_pool.shutdown, wait=False)
-    _pf_item: tuple[int, object] | None = None
+    _prefetcher = (
+        LayerPrefetcher(arch, thread_prefix="fitq-prefetch")
+        if a.mode == "streamed"
+        else None
+    )
+    if _prefetcher is not None:
+        atexit.register(_prefetcher.close)
     if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
@@ -2347,18 +2351,12 @@ def main(argv=None, *, hout_legacy: str | None = None):
             done = f"layers {l}-{b - 1} (in-memory chunk)"
         else:
             tc = time.time()
-            raw_pref = None
-            if _pf_item is not None and _pf_item[0] == l:
-                raw_pref = _pf_item[1].result()
-                _pf_item = None
-            elif _pf_item is not None:
-                _pf_item[1].cancel()
-                _pf_item = None
-            layer = arch.build_layer(l, raw=raw_pref)
-            del raw_pref
-            if _pf_pool is not None and ai + 1 <= last_app:
-                nxt_l = sched[ai + 1][0] if looped else (ai + 1)
-                _pf_item = (nxt_l, _pf_pool.submit(arch.read_layer, nxt_l, arch.read_pool))
+            nxt_l = (
+                (sched[ai + 1][0] if looped else (ai + 1))
+                if (_prefetcher is not None and ai + 1 <= last_app)
+                else None
+            )
+            layer = _prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l)
             ex = arch.experts(layer)
             # a layer outside --layers is only forwarded (its output feeds the next layer): no input statistics and no
             # host copies of its experts' inputs, only their routing (the coverage record); the same hidden states

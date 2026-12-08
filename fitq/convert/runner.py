@@ -1,0 +1,684 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Shared layer-streaming runner utilities for conversion, H_out, sensitivity, and evaluation.
+
+Single source of truth for:
+  - Host RAM (/proc/meminfo + cgroup v2/v1) and CUDA VRAM probing + memory cleanup
+  - Background 1-layer-ahead safetensors prefetching + optional VRAM/host-RAM loop caching
+  - Architecture schedule / looped / history detection & layer-application execution
+  - Checkpoint parameter matching (``checkpoint_local`` inversion + ``checkpoint_renames``)
+  - MoE routing-hook capture (``RoutingTap``), expert input extraction, and cold-expert coverage checks
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import dataclass
+import gc
+import inspect
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_PROC_MEMINFO_PATH = Path("/proc/meminfo")
+_CGROUP_V2_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
+_CGROUP_V2_CUR_PATH = Path("/sys/fs/cgroup/memory.current")
+_CGROUP_V1_LIM_PATH = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+_CGROUP_V1_USE_PATH = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+
+
+def available_host_ram_bytes(
+    *,
+    meminfo_path: Path | None = None,
+    cgroup_v2_max: Path | None = None,
+    cgroup_v2_cur: Path | None = None,
+    cgroup_v1_lim: Path | None = None,
+    cgroup_v1_use: Path | None = None,
+    fallback: int | None = 8 * (1 << 30),
+    use_sysconf_fallback: bool = False,
+) -> int | None:
+    """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom)."""
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    v2_max_p = _CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max)
+    v2_cur_p = _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)
+    v1_lim_p = _CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim)
+    v1_use_p = _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)
+
+    candidates: list[int] = []
+    try:
+        if mi_p.is_file():
+            for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemAvailable:"):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        candidates.append(int(parts[1]) * 1024)
+                    break
+    except OSError:
+        pass
+
+    try:
+        if v2_max_p.is_file() and v2_cur_p.is_file():
+            raw_max = v2_max_p.read_text(encoding="utf-8").strip()
+            raw_cur = v2_cur_p.read_text(encoding="utf-8").strip()
+            if raw_max.isdigit() and raw_cur.isdigit():
+                lim, cur = int(raw_max), int(raw_cur)
+                if 0 < lim < (1 << 60):
+                    candidates.append(max(0, lim - cur))
+    except OSError:
+        pass
+
+    try:
+        if v1_lim_p.is_file() and v1_use_p.is_file():
+            raw_lim = v1_lim_p.read_text(encoding="utf-8").strip()
+            raw_use = v1_use_p.read_text(encoding="utf-8").strip()
+            if raw_lim.isdigit() and raw_use.isdigit():
+                lim, use = int(raw_lim), int(raw_use)
+                if 0 < lim < (1 << 60):
+                    candidates.append(max(0, lim - use))
+    except OSError:
+        pass
+
+    if not candidates and use_sysconf_fallback:
+        try:
+            avail = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))
+            if avail > 0:
+                candidates.append(avail)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    if not candidates:
+        return fallback
+    return min(candidates)
+
+
+def free_vram_bytes(dev: torch.device | None) -> int:
+    """Return free CUDA VRAM in bytes on ``dev`` (0 on CPU or unavailable CUDA)."""
+    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    try:
+        free_b, _ = torch.cuda.mem_get_info(dev)
+        return int(free_b)
+    except Exception:
+        return 0
+
+
+def looped_vram_reserve_gib(dev: torch.device) -> float:
+    """Conservative VRAM reserve (GiB) for looped-model prefetch caching so FP32 attention softmax cannot OOM."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 18.0
+    try:
+        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        total_gib = float(total_vram) / float(1 << 30)
+    except Exception:
+        return 24.0
+    if total_gib >= 48.0:
+        return 24.0
+    return min(18.0, total_gib * 0.40)
+
+
+def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
+    """Available CUDA VRAM above headroom reserve (0 on CPU or unavailable CUDA)."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    try:
+        free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+    except Exception:
+        return 0
+    eff_reserve = max(reserve_gib, 10.0) if int(total_vram) >= (32 << 30) else reserve_gib
+    avail = int(free_vram) + cached_free
+    return max(0, avail - int(eff_reserve * (1 << 30)))
+
+
+def same_device(a: torch.device, b: torch.device) -> bool:
+    """Compare torch devices safely (handles ``torch.device('cuda')`` vs ``torch.device('cuda:0')``)."""
+    if a.type != b.type:
+        return False
+    if a.index is None or b.index is None:
+        return True
+    return a.index == b.index
+
+
+def free_cuda_mem(
+    dev: torch.device | None = None,
+    *,
+    min_free_gib: float | None = None,
+    collect_gc: bool = True,
+) -> None:
+    """Release Python garbage and cached CUDA blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
+    if min_free_gib is not None:
+        if dev is None or dev.type != "cuda":
+            return
+        if free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
+            return
+    if collect_gc:
+        gc.collect()
+    if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
+        torch.cuda.empty_cache()
+
+
+def loop_cache_budget_bytes(*, env_disable: str = "FITQ_EVAL_NO_LOOP_CACHE") -> int:
+    """Host-RAM budget for caching repeated physical layers on looped architectures (max 32 GiB or 35% available)."""
+    if env_disable and os.environ.get(env_disable, "").strip() == "1":
+        return 0
+    avail = available_host_ram_bytes(fallback=0, use_sysconf_fallback=True) or 0
+    return min(32 << 30, int(avail * 0.35)) if avail > 0 else 0
+
+
+def module_bytes(mod: nn.Module) -> int:
+    """Total unique parameter + buffer bytes owned by ``mod``."""
+    seen: set[int] = set()
+    total = 0
+    for t in list(mod.parameters()) + list(mod.buffers()):
+        if id(t) not in seen:
+            seen.add(id(t))
+            total += int(t.numel()) * int(t.element_size())
+    return total
+
+
+class LayerPrefetcher:
+    """Background 1-layer-ahead safetensors prefetcher with optional VRAM-first + bounded-RAM loop cache.
+
+    Falls back directly to ``arch.build_layer(l)`` when ``arch`` has no ``read_layer`` method (unit-test mocks).
+    When ``read_threads > 1`` and ``arch.read_pool`` is None, creates and owns ``arch.read_pool`` until ``close()``.
+    """
+
+    def __init__(
+        self,
+        arch,
+        *,
+        dev: torch.device | None = None,
+        raw_cache_cap_bytes: int = 0,
+        priority_layers: set[int] | None = None,
+        vram_reserve_gib: float = 18.0,
+        read_threads: int = 0,
+        thread_prefix: str = "fitq-prefetch",
+    ):
+        self.arch = arch
+        self.enabled = hasattr(arch, "read_layer")
+        self._dev = dev
+        self._dev_is_cuda = dev is not None and dev.type == "cuda"
+        self._raw_cap = max(0, int(raw_cache_cap_bytes))
+        self._vram_reserve_gib = float(vram_reserve_gib)
+        self._priority = set(priority_layers or ())
+        self._vram_cache: dict[int, dict] = {}
+        self._raw_cache: dict[int, dict] = {}
+        self._raw_bytes = 0
+        self._own_read_pool: ThreadPoolExecutor | None = None
+        if self.enabled and read_threads > 1 and getattr(arch, "read_pool", None) is None:
+            self._own_read_pool = ThreadPoolExecutor(
+                max_workers=int(read_threads), thread_name_prefix=f"{thread_prefix}-ck"
+            )
+            arch.read_pool = self._own_read_pool
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
+        self._fut: dict[int, Any] = {}
+
+    @staticmethod
+    def _raw_nbytes(raw: dict) -> int:
+        total = 0
+        for v in raw.values():
+            if isinstance(v, torch.Tensor):
+                total += int(v.numel()) * int(v.element_size())
+            elif hasattr(v, "nbytes"):
+                total += int(v.nbytes)
+        return total
+
+    def _is_cached(self, l: int) -> bool:
+        return (l in self._vram_cache) or (l in self._raw_cache)
+
+    def _maybe_cache(self, l: int, raw: dict | None) -> None:
+        if raw is None or self._raw_cap <= 0 or self._is_cached(l):
+            return
+        nb = self._raw_nbytes(raw)
+        is_prio = (not self._priority) or (l in self._priority)
+        if (
+            is_prio
+            and self._dev_is_cuda
+            and self._dev is not None
+            and nb > 0
+            and getattr(self.arch, "offload_experts", "auto") != "always"
+        ):
+            if nb <= vram_budget_bytes(self._dev, reserve_gib=self._vram_reserve_gib):
+                try:
+                    self._vram_cache[l] = {
+                        k: (v.to(self._dev) if isinstance(v, torch.Tensor) else v)
+                        for k, v in raw.items()
+                    }
+                    return
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+        if nb > self._raw_cap:
+            return
+        if is_prio and self._raw_bytes + nb > self._raw_cap:
+            for k in [k for k in list(self._raw_cache) if k not in self._priority]:
+                evicted = self._raw_cache.pop(k)
+                self._raw_bytes = max(0, self._raw_bytes - self._raw_nbytes(evicted))
+                if self._raw_bytes + nb <= self._raw_cap:
+                    break
+        if self._raw_bytes + nb <= self._raw_cap:
+            self._raw_cache[l] = raw
+            self._raw_bytes += nb
+
+    def _raw_for_build(self, raw: dict) -> dict:
+        out: dict = {}
+        for k, v in raw.items():
+            if isinstance(v, torch.Tensor) and (self._dev is None or same_device(v.device, self._dev)):
+                out[k] = v.clone()
+            else:
+                out[k] = v
+        return out
+
+    def prefetch(self, nxt: int | None) -> None:
+        if not self.enabled or nxt is None or nxt in self._fut or self._is_cached(nxt):
+            return
+        assert self._io is not None
+        self._fut[nxt] = self._io.submit(self.arch.read_layer, nxt, getattr(self.arch, "read_pool", None))
+
+    def build(self, l: int, nxt: int | None = None):
+        if not self.enabled:
+            return self.arch.build_layer(l)
+        cached = self._vram_cache.get(l)
+        if cached is None:
+            cached = self._raw_cache.get(l)
+        if cached is not None:
+            raw = self._raw_for_build(cached)
+            for k in list(self._fut):
+                if k != nxt:
+                    self._fut.pop(k).cancel()
+            if nxt is not None:
+                self.prefetch(nxt)
+            return self.arch.build_layer(l, raw)
+        f = self._fut.pop(l, None)
+        if f is not None:
+            raw = f.result()
+        elif self._raw_cap > 0:
+            raw = self.arch.read_layer(l, getattr(self.arch, "read_pool", None))
+        else:
+            raw = None
+        if raw is not None:
+            self._maybe_cache(l, raw)
+            if l in self._vram_cache:
+                raw = self._raw_for_build(self._vram_cache[l])
+            elif l in self._raw_cache:
+                raw = self._raw_for_build(raw)
+        for k in list(self._fut):
+            if k != nxt:
+                self._fut.pop(k).cancel()
+        if nxt is not None:
+            self.prefetch(nxt)
+        return self.arch.build_layer(l, raw)
+
+    def clear_cache(self) -> None:
+        self._vram_cache.clear()
+        self._raw_cache.clear()
+        self._raw_bytes = 0
+
+    def close(self) -> None:
+        for f in self._fut.values():
+            f.cancel()
+        self._fut.clear()
+        self.clear_cache()
+        if self._io is not None:
+            self._io.shutdown(wait=True)
+            self._io = None
+        if self._own_read_pool is not None:
+            self._own_read_pool.shutdown(wait=True)
+            if getattr(self.arch, "read_pool", None) is self._own_read_pool:
+                self.arch.read_pool = None
+            self._own_read_pool = None
+
+
+@dataclass(frozen=True)
+class ArchScheduleInfo:
+    """Normalized execution schedule metadata for a decoder architecture."""
+
+    sched: list[tuple[int, int]]
+    is_looped: bool
+    has_history: bool
+    apps_of: dict[int, list[int]]
+    last_use: dict[int, int]
+    takes_app: bool
+
+
+def is_looped_arch(arch) -> bool:
+    n_layers = int(arch.n_layers)
+    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(n_layers)])
+    return [j for j, _ in sched] != list(range(n_layers))
+
+
+def has_history_arch(arch) -> bool:
+    return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
+
+
+def arch_schedule_info(arch) -> ArchScheduleInfo:
+    """Return normalized schedule, looped/history flags, per-layer apps, last-use map, and ``takes_app``."""
+    n_layers = int(arch.n_layers)
+    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(n_layers)])
+    is_looped = [j for j, _ in sched] != list(range(n_layers))
+    has_history = has_history_arch(arch)
+    apps_of: dict[int, list[int]] = {}
+    for app_i, (phys_l, _pass_i) in enumerate(sched):
+        apps_of.setdefault(int(phys_l), []).append(app_i)
+    last_use: dict[int, int] = {}
+    if has_history:
+        for app_i in range(len(sched)):
+            for js in arch.history_refs(app_i).values():
+                for j in js:
+                    last_use[int(j)] = max(last_use.get(int(j), -1), app_i)
+    else:
+        for app_i in range(len(sched)):
+            last_use[app_i] = app_i
+    takes_app = "app" in inspect.signature(arch.run_layer).parameters
+    return ArchScheduleInfo(
+        sched=sched,
+        is_looped=is_looped,
+        has_history=has_history,
+        apps_of=apps_of,
+        last_use=last_use,
+        takes_app=takes_app,
+    )
+
+
+def run_app(arch, layer, phys_l: int, x: torch.Tensor, ids: torch.Tensor, app_idx: int, is_looped: bool) -> torch.Tensor:
+    """Run one layer application, passing ``app=app_idx`` only for looped schedules."""
+    if is_looped:
+        return arch.run_layer(layer, phys_l, x, ids, app=app_idx)
+    return arch.run_layer(layer, phys_l, x, ids)
+
+
+def ple_ctx(arch, layers: list[int], ids: torch.Tensor):
+    """Return ``arch.ple_cache(layers, ids)`` context manager when supported, else ``nullcontext()``."""
+    if hasattr(arch, "ple_cache"):
+        return arch.ple_cache(layers, ids)
+    return nullcontext()
+
+
+def build_ckpt_local_inv(st) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Return ``(inv_local, renames)`` inverted checkpoint-local and rename tables from model settings ``st``."""
+    renames = (st.arch.get("checkpoint_renames") or {}) if st is not None else {}
+    ckpt_local = (st.arch.get("checkpoint_local") or {}) if st is not None else {}
+    inv_local: dict[str, list[str]] = {}
+    for mod_name, ck_name in ckpt_local.items():
+        inv_local.setdefault(str(ck_name), []).append(str(mod_name))
+    return inv_local, renames
+
+
+def candidate_param_keys(
+    short_name: str,
+    inv_local: dict[str, list[str]],
+    renames: dict[str, str],
+) -> list[str]:
+    """Generate ordered candidate ``layer.named_parameters()`` keys for checkpoint local name ``short_name``."""
+    cands = [f"{short_name}.weight", short_name]
+    for mod_name in inv_local.get(short_name, ()):
+        cands.extend([f"{mod_name}.weight", mod_name])
+    for a, b in renames.items():
+        if a in f"{short_name}.weight":
+            loc_w = f"{short_name}.weight".replace(a, b)
+            cands.append(loc_w)
+            if loc_w.endswith(".weight"):
+                loc_stem = loc_w[: -len(".weight")]
+                cands.append(loc_stem)
+                for mod_name in inv_local.get(loc_stem, ()):
+                    cands.extend([f"{mod_name}.weight", mod_name])
+        if a in short_name:
+            loc_r = short_name.replace(a, b)
+            cands.extend([f"{loc_r}.weight", loc_r])
+            for mod_name in inv_local.get(loc_r, ()):
+                cands.extend([f"{mod_name}.weight", mod_name])
+    return cands
+
+
+def resolve_unit_params(
+    layer_mod: nn.Module,
+    layer_idx: int,
+    layer_pfx: str,
+    keys: tuple[str, ...] | list[str],
+    role: str,
+    uid: str,
+    st=None,
+    *,
+    error_cls: type[Exception] = RuntimeError,
+) -> list[nn.Parameter]:
+    """Find the PyTorch parameter(s) inside ``layer_mod`` belonging to an allocation unit."""
+    params = dict(layer_mod.named_parameters())
+    inv_local, renames = build_ckpt_local_inv(st)
+    xm = st.experts_module if st is not None else "mlp.experts"
+    matched: list[nn.Parameter] = []
+
+    if role == "experts":
+        kind = "down" if uid.endswith(".down") else "gate_up"
+        fused = ((st.arch.get("experts") or {}).get("fused") or {}) if st is not None else {}
+        cands = [
+            f"{xm}.{kind}_proj",
+            f"{xm}.{kind}",
+            f"mlp.experts.{kind}_proj",
+            f"block_sparse_moe.experts.{kind}_proj",
+        ]
+        if fused.get(kind):
+            cands.append(f"{xm}.{fused[kind]}")
+        for cand in cands:
+            if cand in params:
+                return [params[cand]]
+        toks = ("down", "w2") if kind == "down" else ("gate", "up", "w1", "w3")
+        for pname, p in params.items():
+            if "experts" in pname and pname.endswith(".weight"):
+                if any(f".{t}_proj.weight" in pname or f".{t}.weight" in pname for t in toks):
+                    matched.append(p)
+        if not matched:
+            raise error_cls(
+                f"layer {layer_idx} unit {uid}: matched 0 expert parameters in {type(layer_mod).__name__} "
+                f"(checked {cands}; available expert params: {[k for k in params if 'expert' in k][:6]})"
+            )
+        return matched
+
+    seen_ids: set[int] = set()
+    for k in keys:
+        loc = k[len(layer_pfx):] if k.startswith(layer_pfx) else k
+        cands = candidate_param_keys(loc, inv_local, renames)
+        found = False
+        for c in cands:
+            if c in params:
+                p = params[c]
+                if id(p) not in seen_ids:
+                    matched.append(p)
+                    seen_ids.add(id(p))
+                found = True
+                break
+        if not found:
+            raise error_cls(
+                f"layer {layer_idx} unit {uid}: key {k!r} (local {loc!r}) matched 0 parameters in "
+                f"{type(layer_mod).__name__} (tried {cands[:6]}; available: {sorted(params)[:8]})"
+            )
+    if not matched:
+        raise error_cls(f"layer {layer_idx} unit {uid}: matched 0 parameters for keys {keys}")
+    return matched
+
+
+def extract_experts_inputs(
+    args: tuple,
+    kwargs: dict,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Extract ``(hidden_states, top_k_index, top_k_weights)`` from an MoE experts module call."""
+    x = args[0] if len(args) >= 1 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
+    idx: torch.Tensor | None = None
+    wts: torch.Tensor | None = None
+    for a in args[1:3]:
+        if not isinstance(a, torch.Tensor):
+            continue
+        if not a.is_floating_point() and idx is None:
+            idx = a
+        elif a.is_floating_point() and wts is None:
+            wts = a
+    if idx is None:
+        for k in ("top_k_index", "selected_experts", "router_indices"):
+            v = kwargs.get(k)
+            if isinstance(v, torch.Tensor) and not v.is_floating_point():
+                idx = v
+                break
+    if wts is None:
+        for k in ("top_k_weights", "routing_weights", "router_weights"):
+            v = kwargs.get(k)
+            if isinstance(v, torch.Tensor) and v.is_floating_point():
+                wts = v
+                break
+    return x, idx, wts
+
+
+def apply_expert_gate(ex_mod: nn.Module, gu: torch.Tensor, inter_dim: int) -> torch.Tensor:
+    """Apply an MoE expert module's native gating activation across all supported families."""
+    if hasattr(ex_mod, "_apply_gate"):
+        return ex_mod._apply_gate(gu)
+    act = getattr(ex_mod, "act_fn", F.silu)
+    if gu.shape[-1] == 2 * inter_dim:
+        g, u = gu.chunk(2, dim=-1)
+        return act(g) * u
+    return act(gu)
+
+
+class RoutingTap:
+    """Attach MoE experts/router hooks on a layer to capture per-chunk ``top_k_index`` tensors."""
+
+    def __init__(self, arch, layer_mod: nn.Module):
+        self._handles: list = []
+        self._ex_captured: list[torch.Tensor] = []
+        self._rtr_captured: list[torch.Tensor] = []
+        ex_mod = arch.experts(layer_mod) if hasattr(arch, "experts") else None
+        rtr_mod = arch.router(layer_mod) if hasattr(arch, "router") else None
+        if ex_mod is not None:
+            def _pre_ex(_mod, args, kwargs):
+                _x, idx, _w = extract_experts_inputs(args, kwargs)
+                if idx is not None:
+                    self._ex_captured.append(idx.detach().cpu())
+            self._handles.append(ex_mod.register_forward_pre_hook(_pre_ex, with_kwargs=True))
+        if rtr_mod is not None:
+            def _post_rtr(_mod, _inp, out):
+                if isinstance(out, tuple):
+                    if len(out) >= 3 and isinstance(out[2], torch.Tensor) and not out[2].is_floating_point():
+                        self._rtr_captured.append(out[2].detach().cpu())
+                    elif len(out) >= 2 and isinstance(out[1], torch.Tensor) and not out[1].is_floating_point():
+                        self._rtr_captured.append(out[1].detach().cpu())
+            self._handles.append(rtr_mod.register_forward_hook(_post_rtr))
+
+    def reset_chunk(self) -> None:
+        self._ex_captured.clear()
+        self._rtr_captured.clear()
+
+    def last_indices(self) -> torch.Tensor | None:
+        if self._ex_captured:
+            return self._ex_captured[-1]
+        if self._rtr_captured:
+            return self._rtr_captured[-1]
+        return None
+
+    def accumulate(
+        self,
+        route_counts: dict[str, dict[str, list[int]]],
+        layer_idx: int,
+        domains: list[str],
+        n_experts: int,
+    ) -> None:
+        top_idx = self.last_indices()
+        if top_idx is None:
+            return
+        b_cur = len(domains)
+        if b_cur <= 0:
+            return
+        top_idx_b = top_idx.reshape(b_cur, -1)
+        l_key = str(layer_idx)
+        for j, dom in enumerate(domains):
+            cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
+            bc = torch.bincount(top_idx_b[j].long(), minlength=n_experts)[:n_experts].tolist()
+            for e_i, v_i in enumerate(bc):
+                cnts[e_i] += int(v_i)
+
+    def remove(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+    def __enter__(self) -> "RoutingTap":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.remove()
+
+
+def check_cold_expert_coverage(
+    route_counts: dict[str, dict[str, list[int]]] | None,
+    *,
+    n_layers: int | None = None,
+    n_experts: int | None = None,
+    low_hit_threshold: int = 16,
+    zero_frac_warn: float = 0.05,
+    low_frac_warn: float = 0.15,
+) -> dict[str, Any] | None:
+    """Check finalized MoE ``route_counts`` for dead (0-hit) or cold (<16-hit) experts across all domains."""
+    if not route_counts:
+        return None
+    moe_layers = sorted({str(lk) for dom_map in route_counts.values() if isinstance(dom_map, dict) for lk in dom_map})
+    if not moe_layers:
+        return None
+    eff_e = (
+        int(n_experts)
+        if (n_experts is not None and int(n_experts) > 0)
+        else max(
+            (
+                len(cnts)
+                for dom_map in route_counts.values()
+                if isinstance(dom_map, dict)
+                for cnts in dom_map.values()
+                if isinstance(cnts, list)
+            ),
+            default=0,
+        )
+    )
+    if eff_e <= 0:
+        return None
+
+    total_slots = len(moe_layers) * eff_e
+    zero_hit_count = 0
+    low_hit_count = 0
+    for lk in moe_layers:
+        totals_e = [0] * eff_e
+        for dom_map in route_counts.values():
+            if not isinstance(dom_map, dict):
+                continue
+            cnts = dom_map.get(lk)
+            if isinstance(cnts, list):
+                for e_i in range(min(eff_e, len(cnts))):
+                    totals_e[e_i] += int(cnts[e_i])
+        for c in totals_e:
+            if c == 0:
+                zero_hit_count += 1
+            if c < low_hit_threshold:
+                low_hit_count += 1
+
+    zero_frac = zero_hit_count / float(total_slots)
+    low_frac = low_hit_count / float(total_slots)
+    warned = (zero_frac > zero_frac_warn) or (low_frac > low_frac_warn)
+    if warned:
+        print(
+            f"[fitq auto_sensitivity] WARNING: cold-expert routing coverage detected across {len(moe_layers)} MoE layer(s) "
+            f"({total_slots} expert slots): {zero_hit_count}/{total_slots} ({zero_frac * 100:.1f}%) had 0 hits and "
+            f"{low_hit_count}/{total_slots} ({low_frac * 100:.1f}%) had < {low_hit_threshold} hits across all domains. "
+            f"Supply more calibration rows (--calib-rows / --route-rows) or mix with the bundled default corpus "
+            f"for reliable per-expert bit allocation.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return {
+        "total_slots": total_slots,
+        "moe_layers": len(moe_layers),
+        "n_experts": eff_e,
+        "zero_hit_count": zero_hit_count,
+        "low_hit_count": low_hit_count,
+        "zero_frac": zero_frac,
+        "low_frac": low_frac,
+        "warned": warned,
+    }

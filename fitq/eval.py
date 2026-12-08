@@ -45,6 +45,17 @@ from fitq.convert.a8 import (
     bind_a8_linear as _bind_a8_linear,
     quantize_activation_a8,
 )
+from fitq.convert.runner import (
+    LayerPrefetcher,
+    arch_schedule_info,
+    build_ckpt_local_inv,
+    candidate_param_keys,
+    free_cuda_mem,
+    free_vram_bytes as _free_vram_bytes,
+    loop_cache_budget_bytes as _loop_cache_budget_bytes,
+    module_bytes as _module_bytes,
+    ple_ctx as _ple_ctx,
+)
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.format.hadamard import RHT, unrotate_weight
 from fitq.format.header import (
@@ -136,16 +147,6 @@ def _kish_eff_n(weights: np.ndarray) -> float:
     return (s * s) / sq if sq > 0.0 else 0.0
 
 
-def _free_vram_bytes(dev: torch.device | None) -> int:
-    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
-        return 0
-    try:
-        free_b, _ = torch.cuda.mem_get_info(dev)
-        return int(free_b)
-    except Exception:
-        return 0
-
-
 def _effective_batch_size(batch_size: int | None, seq_len: int, *, device: torch.device | None = None) -> int:
     """Resolve layer forward batch size: explicit positive int, or VRAM-aware auto cap."""
     if batch_size is not None and int(batch_size) > 0:
@@ -160,11 +161,7 @@ def _effective_batch_size(batch_size: int | None, seq_len: int, *, device: torch
 
 
 def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
-    if dev.type != "cuda":
-        return
-    if _free_vram_bytes(dev) < int(min_free_gib * (1 << 30)):
-        gc.collect()
-        torch.cuda.empty_cache()
+    free_cuda_mem(dev, min_free_gib=min_free_gib)
 
 
 def _common_prefix_len_str(a: str, b: str) -> int:
@@ -953,9 +950,7 @@ def _apply_hx_layer(
     """
     params = dict(layer.named_parameters())
     modules = dict(layer.named_modules())
-    renames = (arch.st.arch.get("checkpoint_renames") or {}) if hasattr(arch, "st") else {}
-    ckpt_local = (arch.st.arch.get("checkpoint_local") or {}) if hasattr(arch, "st") else {}
-    ckpt_local_inv = {v: k for k, v in ckpt_local.items()}
+    inv_local, renames = build_ckpt_local_inv(arch.st if hasattr(arch, "st") else None)
     use_a8 = activation == "a8"
     applied = 0
     a8_bound = 0
@@ -968,19 +963,7 @@ def _apply_hx_layer(
             if skipped_tables is not None and tname not in skipped_tables:
                 skipped_tables.append(tname)
             continue
-        candidates = [f"{short_name}.weight", short_name]
-        if short_name in ckpt_local_inv:
-            mod_name = ckpt_local_inv[short_name]
-            candidates.extend([f"{mod_name}.weight", mod_name])
-        for a, b in renames.items():
-            if a in f"{short_name}.weight":
-                renamed_w = f"{short_name}.weight".replace(a, b)
-                candidates.append(renamed_w)
-                if renamed_w.endswith(".weight"):
-                    candidates.append(renamed_w[: -len(".weight")])
-            if a in short_name:
-                renamed = short_name.replace(a, b)
-                candidates.extend([f"{renamed}.weight", renamed])
+        candidates = candidate_param_keys(short_name, inv_local, renames)
         target_key = next((c for c in candidates if c in params), None)
         if target_key is None:
             raise EvalError(
@@ -1162,37 +1145,6 @@ def _run_batched_embed(
         out[i:j, :b_len].copy_(yb)
     assert out is not None
     return out
-
-
-def _loop_cache_budget_bytes() -> int:
-    """Host-RAM budget for caching repeated physical layers on looped architectures (max 32 GiB or 35% available)."""
-    if os.environ.get("FITQ_EVAL_NO_LOOP_CACHE", "").strip() == "1":
-        return 0
-    avail = 0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for ln in f:
-                if ln.startswith("MemAvailable:"):
-                    avail = int(ln.split()[1]) * 1024
-                    break
-    except OSError:
-        pass
-    if avail <= 0:
-        try:
-            avail = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))
-        except (AttributeError, OSError, ValueError):
-            avail = 0
-    return min(32 << 30, int(avail * 0.35)) if avail > 0 else 0
-
-
-def _module_bytes(mod: nn.Module) -> int:
-    seen: set[int] = set()
-    total = 0
-    for t in list(mod.parameters()) + list(mod.buffers()):
-        if id(t) not in seen:
-            seen.add(id(t))
-            total += int(t.numel()) * int(t.element_size())
-    return total
 
 
 def _run_batched_layer(
@@ -1738,33 +1690,27 @@ def evaluate_checkpoint(
             hasattr(arch, "read_layer")
             and "raw" in inspect.signature(arch.build_layer).parameters
         )
-        own_read_pool: ThreadPoolExecutor | None = None
-        pf_pool: ThreadPoolExecutor | None = None
-        pf_item: tuple[int, object] | None = None
-        if can_prefetch:
-            if getattr(arch, "read_pool", None) is None:
-                own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="eval-ck-read")
-                arch.read_pool = own_read_pool
-            pf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eval-prefetch")
+        prefetcher = (
+            LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch")
+            if can_prefetch
+            else None
+        )
 
-        def _kick_prefetch(after_step: int, *, skip_phys: int | None = None) -> None:
-            nonlocal pf_item
-            if pf_pool is None or pf_item is not None:
-                return
+        def _next_uncached(after_step: int, *, skip_phys: int | None = None) -> int | None:
             for nxt_idx in range(after_step + 1, len(schedule)):
                 nxt_l = schedule[nxt_idx][0]
                 if (nxt_l in orig_cache and nxt_l in quant_cache) or nxt_l == skip_phys:
                     continue
-                pf_item = (nxt_l, pf_pool.submit(arch.read_layer, nxt_l, getattr(arch, "read_pool", None)))
-                return
+                return nxt_l
+            return None
 
         try:
-            _kick_prefetch(-1)
+            if prefetcher is not None:
+                prefetcher.prefetch(_next_uncached(-1))
             for step_idx, (phys_l, _pass_idx) in enumerate(schedule):
                 rem_uses[phys_l] -= 1
                 keep_after = rem_uses[phys_l] > 0
-                ple_ctx = arch.ple_cache([phys_l], ids) if hasattr(arch, "ple_cache") else contextlib.nullcontext()
-                with ple_ctx:
+                with _ple_ctx(arch, [phys_l], ids):
                     if phys_l in orig_cache and phys_l in quant_cache:
                         orig_layer = orig_cache[phys_l].to(dev)
                         orig_h = _run_batched_layer(
@@ -1796,15 +1742,8 @@ def evaluate_checkpoint(
                         continue
 
                     skip_p = phys_l if (keep_after and max_cache_bytes > 0) else None
-                    if pf_item is not None and pf_item[0] == phys_l:
-                        raw = pf_item[1].result()  # type: ignore[attr-defined]
-                        pf_item = None
-                        _kick_prefetch(step_idx, skip_phys=skip_p)
-                        layer = arch.build_layer(phys_l, raw=raw)
-                        del raw
-                    else:
-                        layer = arch.build_layer(phys_l)
-                        _kick_prefetch(step_idx, skip_phys=skip_p)
+                    nxt_l = _next_uncached(step_idx, skip_phys=skip_p)
+                    layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
                     orig_h = _run_batched_layer(
                         arch, layer, phys_l, orig_h, ids, eff_bs,
                         app=step_idx, takes_app=takes_app, row_lens=row_lens,
@@ -1846,18 +1785,8 @@ def evaluate_checkpoint(
                         del layer
                     _maybe_clear_cuda(dev)
         finally:
-            if pf_item is not None:
-                try:
-                    pf_item[1].result()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-                pf_item = None
-            if pf_pool is not None:
-                pf_pool.shutdown(wait=True)
-            if own_read_pool is not None:
-                own_read_pool.shutdown(wait=True)
-                if getattr(arch, "read_pool", None) is own_read_pool:
-                    arch.read_pool = None
+            if prefetcher is not None:
+                prefetcher.close()
         orig_cache.clear()
         quant_cache.clear()
 

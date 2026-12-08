@@ -95,6 +95,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runner import (
+    LayerPrefetcher,
+    available_host_ram_bytes,
+    free_cuda_mem,
+    has_history_arch as _has_history,
+    is_looped_arch as _is_looped,
+)
 from fitq.convert.sources import file_sha256, ids_sha256, pathfree
 from fitq.convert.runtime.streamio import (
     CACHE_SHARE as _STREAMIO_CACHE_SHARE,
@@ -1061,34 +1068,8 @@ def _mean_draws(acc: dict, K: int) -> dict:
     return out
 
 
-class _LayerReads:
-    """The next layer step's weights read from the checkpoint on a background thread while this step runs (same
-    bytes as arch.read_layer when the step starts)."""
-
-    def __init__(self, arch, read_threads: int = 4):
-        self.arch, self.fut = arch, {}
-        self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-layer-read")
-        self._own_pool = getattr(arch, "read_pool", None) is None and read_threads > 1
-        if self._own_pool:
-            arch.read_pool = ThreadPoolExecutor(max_workers=read_threads, thread_name_prefix="hout-ck-read")
-
-    def build(self, l: int, nxt: int | None):
-        f = self.fut.pop(l, None)
-        raw = f.result() if f is not None else None
-        for k in list(self.fut):          # a read for another layer than wanted (resumed elsewhere) is dropped
-            self.fut.pop(k).cancel()
-        if nxt is not None:
-            self.fut[nxt] = self.io.submit(self.arch.read_layer, nxt, getattr(self.arch, "read_pool", None))
-        return self.arch.build_layer(l, raw)
-
-    def close(self) -> None:
-        for f in self.fut.values():
-            f.cancel()
-        self.fut = {}
-        self.io.shutdown(wait=True)
-        if self._own_pool and getattr(self.arch, "read_pool", None) is not None:
-            self.arch.read_pool.shutdown(wait=True)
-            self.arch.read_pool = None
+def _LayerReads(arch, read_threads: int = 4) -> LayerPrefetcher:
+    return LayerPrefetcher(arch, read_threads=read_threads, thread_prefix="hout-layer-read")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1484,11 +1465,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         _atomic_json(st_p, st)
 
     def free():
-        # a dropped layer's modules sit in reference cycles (patched forwards = bound methods of their own module):
-        # ~5 GB of Flash-Next weights per layer stayed on the card until a cyclic collection (CUDA OOM at layer 11)
-        gc.collect()
-        if torch.device(dev).type == "cuda":
-            torch.cuda.empty_cache()
+        # a dropped layer's modules sit in reference cycles (patched forwards = bound methods of their own module)
+        free_cuda_mem(torch.device(dev))
 
     def _hash_torch_save(obj, tmp_path: Path) -> str:
         """Write ``torch.save`` while hashing bytes in-memory (eliminates re-reading the file from disk to SHA-256 it)."""
@@ -2339,24 +2317,8 @@ def text_rows(text_dir, legacy, model_dir, rows: int | None, sampletext_root, ro
 
 
 def _mem_available() -> int | None:
-    """MemAvailable of /proc/meminfo in bytes (None elsewhere)."""
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
-    except OSError:
-        return None
-    return None
-
-
-def _is_looped(arch) -> bool:
-    L = arch.n_layers
-    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(L)])
-    return [j for j, _ in sched] != list(range(L))
-
-
-def _has_history(arch) -> bool:
-    return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
+    """Available host RAM in bytes (cgroup-aware via runner.available_host_ram_bytes; None elsewhere)."""
+    return available_host_ram_bytes(fallback=None)
 
 
 def chunk_plan(a, arch, n_rows: int, seq_len: int, log=print) -> tuple[int | None, Path | None]:

@@ -39,15 +39,10 @@ _END = object()
 
 
 def _mem_available() -> int:
-    """MemAvailable in bytes (Linux); elsewhere a size that keeps every file cached"""
-    try:
-        with open("/proc/meminfo") as f:
-            for ln in f:
-                if ln.startswith("MemAvailable:"):
-                    return int(ln.split()[1]) * 1024
-    except OSError:
-        pass
-    return 1 << 62
+    """Available host RAM in bytes (cgroup-aware via runner.available_host_ram_bytes); huge fallback elsewhere."""
+    from fitq.convert.runner import available_host_ram_bytes
+    avail = available_host_ram_bytes(fallback=1 << 62)
+    return int(avail) if avail is not None else (1 << 62)
 
 
 def punch(path, off: int = 0, n: int | None = None) -> bool:
