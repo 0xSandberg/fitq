@@ -31,6 +31,11 @@ import json
 import re
 from pathlib import Path
 
+from fitq.convert.families.registry import (
+    CODE_PATHS,
+    discover_family_code_paths,
+    register_code_path,
+)
 from fitq.convert.hf_generic import (
     discover_hf_classes,
     generic_dense_settings,
@@ -40,9 +45,6 @@ from fitq.convert.roles import PACKED_ROLES, ROLES, UnknownRole
 
 FORMAT = "fitq-model/1"
 DIR = Path(__file__).resolve().parents[1] / "format" / "models"
-# architecture.code_path -> (module, class), populated dynamically by AST scan + @register_family.
-CODE_PATHS: dict[str, tuple[str, str]] = {}
-_FAMILIES_SCANNED = False
 
 KINDS = ("packed", "exact", "int8row", "plain8")
 LEGACY_LAYER_TYPES = {"mamba": "linear_attention", "attention": "full_attention"}
@@ -229,49 +231,6 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
         kind=kind, hc_mult=hc_mult, loop_passes=loop_passes,
         has_history=has_history, carry_mult=carry_mult, n_apps=n_apps,
     )
-
-
-def register_code_path(code_path: str, module: str, cls_name: str) -> None:
-    """Register a model-family adapter class for ``architecture.code_path``."""
-    CODE_PATHS[str(code_path)] = (str(module), str(cls_name))
-
-
-def _scan_register_family_file(py_path: Path, mod: str) -> None:
-    try:
-        tree = ast.parse(py_path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
-        return
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        for dec in node.decorator_list:
-            if not isinstance(dec, ast.Call):
-                continue
-            fn = dec.func
-            fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if fname == "register_family" and dec.args:
-                arg0 = dec.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value:
-                    CODE_PATHS[arg0.value] = (mod, node.name)
-
-
-def discover_family_code_paths(force: bool = False) -> dict[str, tuple[str, str]]:
-    """Discover ``@register_family("...")`` adapters under ``fitq/convert/families/*.py`` without importing torch."""
-    global _FAMILIES_SCANNED
-    if _FAMILIES_SCANNED and not force:
-        return CODE_PATHS
-    conv_dir = Path(__file__).resolve().parent
-    arch_py = conv_dir / "arch.py"
-    if arch_py.is_file():
-        _scan_register_family_file(arch_py, "fitq.convert.arch")
-    fam_dir = conv_dir / "families"
-    if fam_dir.is_dir():
-        for py_path in sorted(fam_dir.glob("*.py")):
-            if py_path.name.startswith("_") or py_path.stem in ("base", "registry"):
-                continue
-            _scan_register_family_file(py_path, f"fitq.convert.families.{py_path.stem}")
-    _FAMILIES_SCANNED = True
-    return CODE_PATHS
 
 
 def _compile(pattern: str, prefix: str) -> re.Pattern:

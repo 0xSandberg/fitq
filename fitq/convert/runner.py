@@ -307,6 +307,8 @@ def is_looped_arch(arch) -> bool:
 
 
 def has_history_arch(arch) -> bool:
+    if hasattr(arch, "has_history"):
+        return bool(arch.has_history)
     return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
 
 
@@ -487,13 +489,15 @@ def extract_experts_inputs(
 
 def apply_expert_gate(ex_mod: nn.Module, gu: torch.Tensor, inter_dim: int) -> torch.Tensor:
     """Apply an MoE expert module's native gating activation across all supported families."""
-    if hasattr(ex_mod, "_apply_gate"):
-        return ex_mod._apply_gate(gu)
-    act = getattr(ex_mod, "act_fn", F.silu)
-    if gu.shape[-1] == 2 * inter_dim:
-        g, u = gu.chunk(2, dim=-1)
-        return act(g) * u
-    return act(gu)
+    from fitq.convert.families._common import apply_expert_gate as _common_apply_gate
+
+    if not hasattr(ex_mod, "_apply_gate") and not hasattr(ex_mod, "act_fn"):
+        g = gu.shape[-1] == 2 * inter_dim
+        if g:
+            a, b = gu.chunk(2, dim=-1)
+            return F.silu(a) * b
+        return F.silu(gu)
+    return _common_apply_gate(ex_mod, gu, gated=(gu.shape[-1] == 2 * inter_dim))
 
 
 class RoutingTap:

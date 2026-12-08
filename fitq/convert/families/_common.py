@@ -1,0 +1,802 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Shared building blocks for FITQ model-family adapters (routers, expert dispatch, tensor I/O, host tables)."""
+from __future__ import annotations
+
+import contextlib
+import re
+import threading
+import types
+from collections import Counter
+from typing import Any, Callable
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
+from fitq.convert.runtime.compat import mm_f32
+
+_ROUTER_OK: dict = {}
+
+OFFLOAD_EXPERTS_MODES = ("auto", "always", "never")
+DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
+DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Pinned deterministic MoE routers
+# ----------------------------------------------------------------------------------------------------------------------
+def topk_lowest(v: torch.Tensor, k: int):
+    """(values, indices) of the k largest entries, largest first; ties to the lowest index (stable sort)."""
+    s = torch.sort(v, dim=-1, descending=True, stable=True)
+    return s.values[..., :k], s.indices[..., :k]
+
+
+@register_router("softmax_topk_renorm")
+def _route_softmax(self, hidden_states):
+    """Softmax over all experts in fp32, top-k of logits (lowest-index tie-break), unconditionally renormalised."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits, dtype=torch.float, dim=-1)
+    idx = topk_lowest(logits, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val.to(logits.dtype), idx
+
+
+@register_router("softmax_topk")
+def _route_softmax_flag(self, hidden_states):
+    """Softmax over all experts in fp32, top-k (lowest-index tie-break), renormalised iff ``self.norm_topk_prob``."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits, dtype=torch.float, dim=-1)
+    idx = topk_lowest(logits, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    if self.norm_topk_prob:
+        val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val.to(logits.dtype), idx
+
+
+@register_router("sigmoid_bias_topk")
+def _route_sigmoid_bias(self, hidden_states):
+    """FP32 logits, top-k of ``logits + e_score_correction_bias`` (lowest-index tie-break), sigmoid weights."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    if x.is_cuda and x.dtype == self.weight.dtype and not torch.is_grad_enabled():
+        logits = mm_f32(x, self.weight.t())
+    else:
+        logits = F.linear(x.float(), self.weight.float())
+    idx = topk_lowest(logits + self.e_score_correction_bias, self.top_k)[1]
+    val = logits.gather(1, idx).sigmoid()
+    if self.norm_topk_prob:
+        val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val, idx
+
+
+@register_router("sigmoid_bias_group_topk_scaled")
+def _route_sigmoid_group(self, hidden_states):
+    """FP32 logits, sigmoid scores + bias, optional group top-k selection, renormalised (+1e-20) * scaling factor."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x.float(), self.weight.float())
+    scores = logits.sigmoid()
+    choice = scores + self.e_score_correction_bias
+    n_grp = int(getattr(self, "num_group", getattr(self, "n_group", 1)) or 1)
+    if n_grp > 1:
+        g = choice.view(choice.shape[0], n_grp, -1)
+        keep = topk_lowest(g.topk(2, dim=-1)[0].sum(-1), self.topk_group)[1]
+        gm = torch.zeros(g.shape[:2], dtype=torch.bool, device=g.device).scatter_(1, keep, True)
+        choice = choice.masked_fill(~gm.repeat_interleave(g.shape[2], dim=1), float("-inf"))
+    idx = topk_lowest(choice, self.top_k)[1]
+    val = scores.gather(1, idx)
+    if self.norm_topk_prob:
+        val = val / (val.sum(dim=-1, keepdim=True) + 1e-20)
+    return logits, val * self.routed_scaling_factor, idx
+
+
+@register_router("sigmoid_score_bias_topk_scaled")
+def _route_sigmoid_score_bias_scaled(self, hidden_states):
+    """FP32 logits -> score_fn -> top-k of scores + bias -> renormalised (+1e-20) * routed_scaling_factor."""
+    x = hidden_states.float().reshape(-1, self.hidden_dim)
+    logits = F.linear(x, self.weight)
+    scores = self.score_fn(logits)
+    idx = topk_lowest(scores + self.e_score_correction_bias, self.top_k)[1]
+    val = scores.gather(1, idx)
+    val = val / (val.sum(dim=-1, keepdim=True) + 1e-20)
+    return logits, val * self.routed_scaling_factor, idx
+
+
+@register_router("softmax_topk_renorm_f32")
+def _route_softmax_f32(self, hidden_states):
+    """Softmax over all experts in fp32, top-k on probs (lowest-index tie-break), renormalised in fp32."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x, self.weight)
+    probs = F.softmax(logits.float(), dim=-1)
+    idx = topk_lowest(probs, self.top_k)[1]
+    val = probs.gather(-1, idx)
+    val = val / val.sum(dim=-1, keepdim=True)
+    return logits, val, idx
+
+
+@torch.no_grad()
+def pin_router(mod, routers: dict):
+    """Install the pinned router forward after verifying exact parity against ``cls.forward`` on random tokens."""
+    cls = type(mod)
+    if cls.__name__ not in routers:
+        raise TypeError(f"router class {cls.__name__} is not known to the model settings (no unpinned fallback)")
+    if routers[cls.__name__] not in ROUTER_FUNCTIONS:
+        raise TypeError(f"router class {cls.__name__}: router function {routers[cls.__name__]!r} is not in "
+                        f"ROUTER_FUNCTIONS (register with @register_router)")
+    route = ROUTER_FUNCTIONS[routers[cls.__name__]]
+    key = (cls, routers[cls.__name__], getattr(mod, "norm_topk_prob", None))
+    if key not in _ROUTER_OK:
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(64, mod.weight.shape[1], generator=g).to(mod.weight.device, mod.weight.dtype)
+        ref, own = cls.forward(mod, x), route(mod, x)
+        k = own[2].shape[-1]
+        ok = torch.equal(ref[0], own[0]) and ref[1].dtype == own[1].dtype and torch.allclose(
+            ref[1].float().sort(-1).values, own[1].float().sort(-1).values, rtol=1e-5, atol=1e-7)
+        v = torch.sort(own[0], dim=-1, descending=True).values
+        clear = v[..., k - 1] != v[..., k]
+        same = (ref[2].sort(-1).values == own[2].sort(-1).values).all(-1)
+        ok = ok and bool((same | ~clear).all())
+        if not ok:
+            raise RuntimeError(f"{cls.__name__}: the pinned router forward does not reproduce the class's own forward")
+        _ROUTER_OK[key] = True
+    mod.forward = types.MethodType(route, mod)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Module & tensor utilities
+# ----------------------------------------------------------------------------------------------------------------------
+def _attr(obj, dotted: str):
+    """Resolve dotted attribute path ``obj.a.b.c`` (returns None if any step is missing)."""
+    for p in dotted.split("."):
+        obj = getattr(obj, p, None)
+    return obj
+
+
+def set_module_tensor(mod: nn.Module, name: str, val: torch.Tensor) -> None:
+    """Replace a parameter or buffer (including meta-device tensors) directly on ``mod`` with 1x VRAM."""
+    sub = mod
+    parts = name.split(".")
+    for part in parts[:-1]:
+        sub = getattr(sub, part)
+    leaf = parts[-1]
+    if leaf in sub._parameters:
+        sub._parameters[leaf] = nn.Parameter(val, requires_grad=False)
+    elif leaf in sub._buffers:
+        sub._buffers[leaf] = val
+    else:
+        raise KeyError(f"{name}: not a parameter or buffer on {type(mod).__name__}")
+
+
+def refuse_empty_buffers(mod: nn.Module, where: str, filled=()) -> None:
+    """Refuse if any module buffer remained uninitialised after meta-device materialisation."""
+    bad = [n for n, _ in mod.named_buffers() if n not in filled]
+    if bad:
+        raise KeyError(f"{where}: module buffers not filled from the checkpoint (uninitialised after to_empty): {bad[:8]}")
+
+
+class RMSNormFP32(nn.Module):
+    """Exact FP32 RMSNorm (manual rsqrt or ``F.rms_norm``)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6, *, use_fused: bool = False):
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.use_fused = bool(use_fused)
+        self.weight = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused:
+            return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (y * self.weight.float()).to(x.dtype)
+
+
+class CarryStreamLayout:
+    """Named contiguous slice packing / unpacking over carried ``[B, S, W]`` hidden tensors."""
+
+    def __init__(self, widths: dict[str, int]):
+        self.widths = dict(widths)
+        self.slices: dict[str, slice] = {}
+        off = 0
+        for name, w in self.widths.items():
+            self.slices[name] = slice(off, off + int(w))
+            off += int(w)
+        self.total_width = off
+
+    def get(self, x: torch.Tensor, name: str) -> torch.Tensor:
+        return x[..., self.slices[name]]
+
+    def pack(self, parts: dict[str, torch.Tensor]) -> torch.Tensor:
+        return torch.cat([parts[name] for name in self.widths], dim=-1)
+
+
+class ThreadLocalSlot:
+    """Thread-local value carrier for passing auxiliary tensors (token ids / app index) into module forwards."""
+
+    def __init__(self):
+        self._tls = threading.local()
+
+    def get(self, default=None):
+        return getattr(self._tls, "val", default)
+
+    @contextlib.contextmanager
+    def bind(self, val):
+        prev = getattr(self._tls, "val", None)
+        self._tls.val = val
+        try:
+            yield val
+        finally:
+            self._tls.val = prev
+
+
+def next_prime(start: int, seen: set[int]) -> int:
+    """Smallest odd prime >= ``start`` not already in ``seen``."""
+    n = max(3, int(start))
+    if n % 2 == 0:
+        n += 1
+    while True:
+        if n not in seen:
+            ok = True
+            d = 3
+            while d * d <= n:
+                if n % d == 0:
+                    ok = False
+                    break
+                d += 2
+            if ok:
+                return n
+        n += 2
+
+
+class HostTableCache:
+    """Sorted unique-row host-table cache (``np.searchsorted``) with optional ``max_bytes`` frequency eviction."""
+
+    def __init__(self, row_keys_np: np.ndarray, values: torch.Tensor, *, exact: bool = True):
+        self.keys = row_keys_np   # sorted 1D int64
+        self.values = values      # [M, C] on target device/dtype
+        self.exact = bool(exact)
+
+    @classmethod
+    def build(
+        cls,
+        raw_indices: np.ndarray,
+        fetch_rows: Callable[[np.ndarray], torch.Tensor],
+        *,
+        max_bytes: int | None = None,
+        row_bytes: int = 1,
+    ) -> "HostTableCache":
+        flat = np.asarray(raw_indices, dtype=np.int64).reshape(-1)
+        if flat.size == 0:
+            empty_k = np.empty((0,), dtype=np.int64)
+            return cls(empty_k, fetch_rows(empty_k), exact=True)
+        uniq, counts = np.unique(flat, return_counts=True)
+        exact = True
+        if max_bytes is not None and max_bytes > 0 and row_bytes > 0:
+            cap = max(1, int(max_bytes) // int(row_bytes))
+            if uniq.size > cap:
+                top_idx = np.argpartition(-counts, cap - 1)[:cap]
+                uniq = np.sort(uniq[top_idx])
+                exact = False
+        return cls(uniq, fetch_rows(uniq), exact=exact)
+
+    def lookup(self, indices: np.ndarray, fetch_miss: Callable[[np.ndarray], torch.Tensor] | None = None) -> torch.Tensor:
+        flat = np.asarray(indices, dtype=np.int64).reshape(-1)
+        if flat.size == 0:
+            return self.values[:0].reshape(*indices.shape, self.values.shape[-1])
+        pos = np.searchsorted(self.keys, flat)
+        in_bounds = pos < self.keys.size
+        safe_pos = np.where(in_bounds, pos, 0)
+        hit = in_bounds & (self.keys[safe_pos] == flat)
+        if bool(hit.all()):
+            idx_t = torch.from_numpy(safe_pos.astype(np.int64)).to(self.values.device)
+            return self.values.index_select(0, idx_t).reshape(*indices.shape, self.values.shape[-1])
+        if fetch_miss is None:
+            raise KeyError(f"HostTableCache miss on {int((~hit).sum())} rows with no fetch_miss handler")
+        out = torch.empty((flat.size, self.values.shape[-1]), dtype=self.values.dtype, device=self.values.device)
+        if bool(hit.any()):
+            hit_i = np.nonzero(hit)[0]
+            out[torch.from_numpy(hit_i).to(self.values.device)] = self.values.index_select(
+                0, torch.from_numpy(safe_pos[hit_i].astype(np.int64)).to(self.values.device)
+            )
+        miss_i = np.nonzero(~hit)[0]
+        miss_vals = fetch_miss(flat[miss_i]).to(self.values.device, self.values.dtype)
+        out[torch.from_numpy(miss_i).to(self.values.device)] = miss_vals
+        return out.reshape(*indices.shape, self.values.shape[-1])
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Grouped expert dispatch & CPU-offload chunk streaming
+# ----------------------------------------------------------------------------------------------------------------------
+def _offload_chunk_size(ex, E: int) -> int:
+    """Resolve experts-per-GPU-transfer chunk size for CPU-offloaded routed experts."""
+    explicit = getattr(ex, "_offload_expert_chunk", None)
+    if explicit is not None and int(explicit) > 0:
+        return max(1, min(E, int(explicit)))
+    if E <= 0:
+        return 1
+    gu, dn = ex.gate_up_proj, ex.down_proj
+    per_e = int(gu[0].numel()) * int(gu.element_size()) + int(dn[0].numel()) * int(dn.element_size())
+    budget = int(getattr(ex, "_offload_chunk_budget_bytes", DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES))
+    raw = max(1, min(E, budget // max(1, per_e)))
+    if raw >= 16 and raw < E:
+        raw = (raw // 16) * 16
+    return max(1, raw)
+
+
+def apply_expert_gate(ex, gu: torch.Tensor, *, gated: bool | None = None) -> torch.Tensor:
+    """Canonical expert activation gate (delegates to ``ex._apply_gate`` when present, else gated/ungated ``act_fn``)."""
+    if hasattr(ex, "_apply_gate"):
+        return ex._apply_gate(gu)
+    is_gated = getattr(ex, "_experts_gated", True) if gated is None else bool(gated)
+    if not is_gated:
+        return ex.act_fn(gu)
+    g, u = gu.chunk(2, dim=-1)
+    return ex.act_fn(g) * u
+
+
+_apply_expert_gate = apply_expert_gate
+
+
+class _OffloadedLoopExpertsFn(torch.autograd.Function):
+    """Differentiable chunk-streamed expert forward/backward (never retains expert weight chunks on GPU)."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, top_k_index, top_k_weights, ex, chunk_size: int,
+                accum_dtype: torch.dtype | None, post_expert_fn):
+        dev = hidden_states.device
+        E = int(ex.num_experts)
+        T, K = top_k_index.shape
+        if T == 0 or top_k_index.numel() == 0:
+            ctx.empty = True
+            return torch.zeros_like(hidden_states)
+        ctx.empty = False
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=E)[:E].tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        tok = order // K
+        wts = top_k_weights.reshape(-1)[order]
+        out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
+        out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+        with torch.no_grad():
+            for c0 in range(0, E, chunk_size):
+                c1 = min(E, c0 + chunk_size)
+                if offs_all[c0] == offs_all[c1]:
+                    continue
+                gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+                dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+                for e in range(c0, c1):
+                    s0, s1 = offs_all[e], offs_all[e + 1]
+                    if s0 == s1:
+                        continue
+                    t = tok[s0:s1]
+                    h = apply_expert_gate(ex, F.linear(hidden_states[t], gu_c[e - c0]))
+                    y = F.linear(h, dn_c[e - c0])
+                    if post_expert_fn is not None:
+                        y = post_expert_fn(y, e)
+                        out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
+                    else:
+                        y = y * wts[s0:s1, None]
+                        out.index_add_(0, t, y.to(out_dtype))
+                del gu_c, dn_c
+        ctx.ex = ex
+        ctx.chunk_size = chunk_size
+        ctx.accum_dtype = accum_dtype
+        ctx.post_expert_fn = post_expert_fn
+        ctx.offs_all = offs_all
+        ctx.save_for_backward(hidden_states, top_k_index, top_k_weights, order)
+        return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if ctx.empty:
+            gx = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+            return gx, None, None, None, None, None, None
+        hidden_states, top_k_index, top_k_weights, order = ctx.saved_tensors
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[2]
+        if not (need_x or need_w):
+            return None, None, None, None, None, None, None
+        ex = ctx.ex
+        chunk_size = ctx.chunk_size
+        accum_dtype = ctx.accum_dtype
+        post_expert_fn = ctx.post_expert_fn
+        offs_all = ctx.offs_all
+        dev = hidden_states.device
+        E = int(ex.num_experts)
+        T, K = top_k_index.shape
+        tok = order // K
+        wts = top_k_weights.reshape(-1)[order]
+        grad_out = grad_output.to(accum_dtype) if accum_dtype is not None else grad_output
+        grad_x = torch.zeros_like(hidden_states) if need_x else None
+        gw_sorted = torch.zeros_like(wts) if need_w else None
+        for c0 in reversed(range(0, E, chunk_size)):
+            c1 = min(E, c0 + chunk_size)
+            if offs_all[c0] == offs_all[c1]:
+                continue
+            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            for e in range(c1 - 1, c0 - 1, -1):
+                s0, s1 = offs_all[e], offs_all[e + 1]
+                if s0 == s1:
+                    continue
+                t = tok[s0:s1]
+                x_e = hidden_states[t].detach().requires_grad_(need_x)
+                w_e = wts[s0:s1].detach().requires_grad_(need_w)
+                gy_e = grad_out[t]
+                with torch.enable_grad():
+                    h = apply_expert_gate(ex, F.linear(x_e, gu_c[e - c0]))
+                    y = F.linear(h, dn_c[e - c0])
+                    if post_expert_fn is not None:
+                        y = post_expert_fn(y, e)
+                        y_out = y.float() * w_e.float()[:, None]
+                    else:
+                        y_out = (y * w_e[:, None]).to(grad_out.dtype)
+                    req = [inp for inp, flag in ((x_e, need_x), (w_e, need_w)) if flag]
+                    grads = torch.autograd.grad(y_out, req, gy_e)
+                gi = 0
+                if need_x:
+                    grad_x.index_add_(0, t, grads[gi].to(grad_x.dtype))
+                    gi += 1
+                if need_w:
+                    gw_sorted[s0:s1] = grads[gi].to(gw_sorted.dtype)
+                del x_e, w_e, gy_e, h, y, y_out, grads
+            del gu_c, dn_c
+        grad_w = gw_sorted.index_select(0, torch.argsort(order)).view(T, K) if need_w else None
+        return grad_x, None, grad_w, None, None, None, None
+
+
+def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and ex.gate_up_proj.dtype == hidden_states.dtype
+        and ex.down_proj.dtype == hidden_states.dtype
+        and not torch.is_grad_enabled()
+        and not getattr(ex, "_force_loop", False)
+        and hasattr(F, "grouped_mm")
+        and post_expert_fn is None
+        and not hasattr(ex, "post_expert_norm")
+        and hidden_states.shape[-1] % 8 == 0
+        and ex.gate_up_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[2] % 8 == 0
+    )
+
+
+def offloaded_experts_forward(
+    ex,
+    hidden_states,
+    top_k_index,
+    top_k_weights,
+    *,
+    variant: str = "auto",
+    accum_dtype: torch.dtype | None = None,
+    post_expert_fn=None,
+):
+    """Stream CPU-resident routed experts onto ``hidden_states.device`` in bounded chunks ``[c0:c1]``."""
+    T, K = top_k_index.shape
+    if T == 0 or top_k_index.numel() == 0:
+        return torch.zeros_like(hidden_states)
+    E = int(ex.num_experts)
+    chunk_size = _offload_chunk_size(ex, E)
+    dev = hidden_states.device
+    if post_expert_fn is None and hasattr(ex, "post_expert_norm"):
+        post_expert_fn = ex.post_expert_norm
+    if accum_dtype is None and (variant in ("f32", "post_norm_f32") or post_expert_fn is not None):
+        accum_dtype = torch.float32
+
+    if variant == "auto" and accum_dtype is None and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn):
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        tok = order // K
+        wts = top_k_weights.reshape(-1)[order]
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=dev)
+        for c0 in range(0, E, chunk_size):
+            c1 = min(E, c0 + chunk_size)
+            s0, s1 = offs_all[c0], offs_all[c1]
+            if s0 == s1:
+                continue
+            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+            tok_c = tok[s0:s1]
+            x_c = hidden_states.index_select(0, tok_c)
+            gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
+            h_c = apply_expert_gate(ex, gu_out)
+            y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c) * wts[s0:s1, None]
+            out.index_add_(0, tok_c, y_c.float())
+            del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
+        return out.to(hidden_states.dtype)
+
+    if torch.is_grad_enabled() and (hidden_states.requires_grad or top_k_weights.requires_grad):
+        return _OffloadedLoopExpertsFn.apply(
+            hidden_states, top_k_index, top_k_weights, ex, chunk_size, accum_dtype, post_expert_fn
+        )
+
+    flat = top_k_index.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=E)[:E].tolist()
+    offs_all = [0] * (E + 1)
+    acc = 0
+    for e, c in enumerate(counts):
+        acc += c
+        offs_all[e + 1] = acc
+    tok = order // K
+    wts = top_k_weights.reshape(-1)[order]
+    out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
+    out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+    for c0 in range(0, E, chunk_size):
+        c1 = min(E, c0 + chunk_size)
+        if offs_all[c0] == offs_all[c1]:
+            continue
+        gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+        dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+        for e in range(c0, c1):
+            s0, s1 = offs_all[e], offs_all[e + 1]
+            if s0 == s1:
+                continue
+            t = tok[s0:s1]
+            h = apply_expert_gate(ex, F.linear(hidden_states[t], gu_c[e - c0]))
+            y = F.linear(h, dn_c[e - c0])
+            if post_expert_fn is not None:
+                y = post_expert_fn(y, e)
+                out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
+            else:
+                y = y * wts[s0:s1, None]
+                out.index_add_(0, t, y.to(out_dtype))
+        del gu_c, dn_c
+    return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
+
+
+def dispatch_grouped_experts(
+    ex,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    *,
+    accum_dtype: torch.dtype | None = None,
+    post_expert_fn=None,
+) -> torch.Tensor:
+    """Unified routed-expert dispatch supporting CUDA ``F.grouped_mm``, FP32 accumulation, post-norm, and CPU offload."""
+    if (
+        ex.gate_up_proj.device != hidden_states.device
+        or ex.down_proj.device != hidden_states.device
+        or getattr(ex, "_offload_experts", False)
+    ):
+        variant = "post_norm_f32" if post_expert_fn is not None else ("f32" if accum_dtype == torch.float32 else "auto")
+        return offloaded_experts_forward(
+            ex, hidden_states, top_k_index, top_k_weights,
+            variant=variant, accum_dtype=accum_dtype, post_expert_fn=post_expert_fn,
+        )
+    T, K = top_k_index.shape
+    if T == 0 or top_k_index.numel() == 0:
+        return torch.zeros_like(hidden_states)
+    flat = top_k_index.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    tok = order // K
+    wts = top_k_weights.reshape(-1)[order]
+    if (
+        accum_dtype is None
+        and ex.gate_up_proj.is_cuda
+        and ex.down_proj.is_cuda
+        and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn)
+    ):
+        offs = torch.cumsum(torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts], 0).to(torch.int32)
+        x = hidden_states.index_select(0, tok)
+        gu = F.grouped_mm(x, ex.gate_up_proj.transpose(-2, -1), offs=offs)
+        h = apply_expert_gate(ex, gu)
+        y = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs) * wts[:, None]
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
+        out.index_add_(0, tok, y.float())
+        return out.to(hidden_states.dtype)
+    counts = torch.bincount(flat, minlength=ex.num_experts).tolist()
+    out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
+    out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=hidden_states.device)
+    a0 = 0
+    for e, c in enumerate(counts[: ex.num_experts]):
+        if not c:
+            continue
+        t = tok[a0 : a0 + c]
+        gu = F.linear(hidden_states[t], ex.gate_up_proj[e])
+        h = apply_expert_gate(ex, gu)
+        y = F.linear(h, ex.down_proj[e])
+        if post_expert_fn is not None:
+            y = post_expert_fn(y, e)
+            out.index_add_(0, t, y.float() * wts[a0 : a0 + c].float()[:, None])
+        else:
+            y = y * wts[a0 : a0 + c, None]
+            out.index_add_(0, t, y.to(out_dtype))
+        a0 += c
+    return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
+
+
+def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Standard fused-experts forward bound to routed expert modules."""
+    return dispatch_grouped_experts(self, hidden_states, top_k_index, top_k_weights)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Layer tensor I/O, declarative checkpoint transforms, and meta-device materialisation
+# ----------------------------------------------------------------------------------------------------------------------
+def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
+    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``."""
+    from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
+
+    plain_names, blk_items = [], []
+    for k in names:
+        bfp = ck.blockfp(k)
+        if bfp is not None and is_packed_blockfp_source(bfp):
+            blk_items.append((k, bfp))
+        else:
+            plain_names.append(k)
+    got_plain = (
+        dict(zip(plain_names, ck.get_many(plain_names, pool)))
+        if (plain_names and pool is not None)
+        else {k: ck.get(k) for k in plain_names}
+    )
+    if blk_items:
+        if pool is not None and len(blk_items) > 1:
+            got_blk = {k: pk for (k, _), pk in zip(blk_items, pool.map(lambda it: PackedBlockFP.from_block_source(it[1]), blk_items))}
+        else:
+            got_blk = {k: PackedBlockFP.from_block_source(bfp) for k, bfp in blk_items}
+    else:
+        got_blk = {}
+    return {k[len(prefix) :]: (got_blk[k] if k in got_blk else got_plain[k]) for k in names}
+
+
+def stack_per_expert_tensors(
+    raw: dict,
+    ex_mod: str,
+    layer_idx: int,
+    *,
+    proj_map: dict[str, str] | None = None,
+) -> None:
+    """Stack per-expert checkpoint tensors ``<ex_mod>.<e>.(gate_proj|up_proj|down_proj|w1|w2|w3).weight`` in place."""
+    from fitq.format.blockfp_gpu import PackedBlockFP, materialize_tensor
+
+    pmap = proj_map or {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate", "w3": "up", "w2": "down"}
+    projs_alt = "|".join(re.escape(k) for k in pmap)
+    rx = re.compile("^" + re.escape(ex_mod) + rf"\.(\d+)\.({projs_alt})\.weight$")
+    parts: dict[str, dict[int, Any]] = {}
+    for k in [k for k in raw if rx.match(k)]:
+        m = rx.match(k)
+        parts.setdefault(pmap[m.group(2)], {})[int(m.group(1))] = raw.pop(k)
+    if not parts:
+        return
+    if "down" not in parts or "gate" not in parts or "up" not in parts:
+        raise KeyError(f"layer {layer_idx}: experts of {ex_mod} missing gate/up/down projections (got {sorted(parts)})")
+    E = len(parts["down"])
+    if any(sorted(p) != list(range(E)) for p in parts.values()):
+        raise KeyError(f"layer {layer_idx}: experts of {ex_mod} are not 0..{E - 1} in every kind")
+    gates = [parts["gate"][e] for e in range(E)]
+    ups = [parts["up"][e] for e in range(E)]
+    downs = [parts["down"][e] for e in range(E)]
+    if all(isinstance(x, PackedBlockFP) for x in gates) and all(isinstance(x, PackedBlockFP) for x in ups):
+        raw[ex_mod + ".gate_up_proj"] = PackedBlockFP.concat_rows(
+            PackedBlockFP.stack_experts(gates),
+            PackedBlockFP.stack_experts(ups),
+        )
+    else:
+        raw[ex_mod + ".gate_up_proj"] = torch.stack([
+            torch.cat([
+                materialize_tensor(gates[e], "cpu", torch.float32) if isinstance(gates[e], PackedBlockFP) else gates[e],
+                materialize_tensor(ups[e], "cpu", torch.float32) if isinstance(ups[e], PackedBlockFP) else ups[e],
+            ], 0)
+            for e in range(E)
+        ])
+    if all(isinstance(x, PackedBlockFP) for x in downs):
+        raw[ex_mod + ".down_proj"] = PackedBlockFP.stack_experts(downs)
+    else:
+        raw[ex_mod + ".down_proj"] = torch.stack([
+            materialize_tensor(downs[e], "cpu", torch.float32) if isinstance(downs[e], PackedBlockFP) else downs[e]
+            for e in range(E)
+        ])
+
+
+def apply_checkpoint_transforms(raw: dict, st, layer_idx: int) -> dict:
+    """Apply declarative checkpoint_renames, checkpoint_transposes, gate_up_rows, per-expert stacking, and concat."""
+    from fitq.format.blockfp_gpu import PackedBlockFP, materialize_tensor
+
+    for a, b in (st.arch.get("checkpoint_renames") or {}).items():
+        raw = {k.replace(a, b): t for k, t in raw.items()}
+
+    # Declarative checkpoint transposes (supports both dense tensors and PackedBlockFP)
+    caps = getattr(st, "caps", None)
+    for tx_match, tx_when in (caps.checkpoint_transposes if caps is not None else ()):
+        if tx_match not in raw:
+            continue
+        t = raw[tx_match]
+        is_bfp = isinstance(t, PackedBlockFP)
+        if tx_when == "non_blockfp" and is_bfp:
+            continue
+        if is_bfp:
+            raw[tx_match] = t.with_transpose()
+        elif torch.is_tensor(t) and t.dim() >= 2:
+            raw[tx_match] = t.transpose(-2, -1).contiguous()
+
+    ex = st.arch.get("experts") or {}
+    ex_mod = ex.get("module")
+    if ex_mod:
+        gk = ex_mod + ".gate_up_proj"
+        if ex.get("gate_up_rows", "stacked") != "stacked" and gk in raw:
+            from fitq.format.blockfp import gate_up_order
+            order = gate_up_order(raw[gk].shape[1], ex["gate_up_rows"])
+            if isinstance(raw[gk], PackedBlockFP):
+                raw[gk] = raw[gk].with_row_order(order)
+            else:
+                raw[gk] = raw[gk][:, torch.from_numpy(order)].contiguous()
+        if ex.get("layout") == "per_expert_checkpoint":
+            stack_per_expert_tensors(raw, ex_mod, layer_idx)
+
+    for dst, srcs in (st.arch.get("checkpoint_concat") or {}).items():
+        got = [raw.pop(s) for s in srcs if s in raw]
+        if got and len(got) != len(srcs):
+            raise KeyError(f"layer {layer_idx}: {dst} is the concatenation of {srcs}; checkpoint has {len(got)} of them")
+        if got:
+            got_t = [materialize_tensor(x, "cpu", torch.float32) if isinstance(x, PackedBlockFP) else x for x in got]
+            raw[dst] = torch.cat(got_t, 0)
+    return raw
+
+
+def fill_module(
+    arch,
+    mod: nn.Module,
+    raw: dict,
+    where: str,
+    *,
+    expert_prefix: str = "",
+    extra_fp32: frozenset[str] = frozenset(),
+    optional_zeros: tuple[str, ...] = (),
+    plan_offload: bool = True,
+) -> tuple[nn.Module, set[str], int | None]:
+    """Materialise meta-device module ``mod`` from ``raw`` with FP32 preservation, shape checks, and optional expert offload."""
+    from fitq.format.blockfp_gpu import materialize_tensor
+
+    offload_names: set[str] = set()
+    chunk_size: int | None = None
+    if plan_offload:
+        offload_names, chunk_size = arch._plan_layer_offload(raw, where, prefix=expert_prefix)
+    mod = mod.to(arch.dtype)
+    params = dict(mod.named_parameters()) | dict(mod.named_buffers())
+    caps = getattr(getattr(arch, "st", None), "caps", None)
+    fp32_exact = (caps.fp32_params if caps is not None else frozenset()) | getattr(arch, "FP32_PARAMS", frozenset()) | extra_fp32
+    filled: set[str] = set()
+    for name, t in raw.items():
+        if name not in params:
+            raise KeyError(f"{where}: checkpoint tensor {name} is not a parameter of {type(mod).__name__}")
+        p = params[name]
+        if tuple(p.shape) != tuple(t.shape):
+            raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
+        dst_dt = torch.float32 if name in fp32_exact else arch._param_dtype(name, p, t)
+        target_dev = torch.device("cpu") if name in offload_names else arch.dev
+        set_module_tensor(mod, name, materialize_tensor(t, target_dev, dst_dt, compute_device=arch.dev))
+        filled.add(name)
+    for opt in optional_zeros:
+        if opt in params and opt not in filled:
+            p = params[opt]
+            dst_dt = torch.float32 if opt in fp32_exact else p.dtype
+            set_module_tensor(mod, opt, torch.zeros(p.shape, dtype=dst_dt, device=arch.dev))
+            filled.add(opt)
+    missing = [n for n, _ in mod.named_parameters() if n not in filled]
+    if missing:
+        raise KeyError(f"{where}: parameters without a checkpoint tensor: {missing}")
+    refuse_empty_buffers(mod, where, filled)
+    mod.eval().requires_grad_(False)
+    return mod, offload_names, chunk_size
