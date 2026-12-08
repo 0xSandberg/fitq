@@ -22,6 +22,10 @@ from pathlib import Path
 from fitq.budget import automap
 from fitq.budget import memory as mem
 from fitq.budget.solver import (
+    DEFAULT_PROBE_PAIR,
+    DEFAULT_SENSITIVITY_MODE,
+    PROBE_PAIRS,
+    SENSITIVITY_MODES,
     build_automap_kwargs,
     enforce_prefer_speed_moe,
     validate_targeting_opts,
@@ -104,6 +108,10 @@ def add_targeting_arguments(
                        help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
+    g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
+                       help="Sensitivity probe mode for --quality max: 2pt-a8 (default) or 1pt-legacy")
+    g_adv.add_argument("--probe-pair", choices=list(PROBE_PAIRS), default=DEFAULT_PROBE_PAIR,
+                       help=f"2-point low+high probe pair for 2pt-a8 sensitivity (default: {DEFAULT_PROBE_PAIR})")
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
@@ -156,6 +164,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "tp_safe": tp_safe,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
+        "sensitivity_mode": str(getattr(a, "sensitivity_mode", DEFAULT_SENSITIVITY_MODE) or DEFAULT_SENSITIVITY_MODE),
+        "probe_pair": str(getattr(a, "probe_pair", DEFAULT_PROBE_PAIR) or DEFAULT_PROBE_PAIR),
         "quality": eff_quality,
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
@@ -288,6 +298,8 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
         "model": str(model_path),
         "uniform_bits": opts["bits"],
         "quality": opts["quality"],
+        "sensitivity_mode": opts["sensitivity_mode"],
+        "probe_pair": opts["probe_pair"],
         "summary": gen["summary"],
         "width_map": gen["width_map"],
     }

@@ -381,11 +381,20 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     res_fast = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_fast", device="cpu", max_rows=4, max_tokens=8)
     doc_fast = res_fast["document"]
 
-    # 4 layers x 7 units = 28 trunk params (1x each, NEVER 2x!) + 2 lm_head calls (W_h6, W_h8) = 30 exact calls!
-    assert standin_calls[0] == 30, f"expected 30 standin calls (1x/param + 2 head), got {standin_calls[0]}"
+    # Default 2pt-a8: 4 layers x 7 params x 2 probe points (lo+hi, 1x each, NEVER 2x!) + 2 lm_head = 58 exact calls!
+    assert standin_calls[0] == 58, f"expected 58 standin calls (2pt 1x/param/pt + 2 head), got {standin_calls[0]}"
     # Prefetcher called read_layer and fed raw to build_layer for layers 1, 2, 3!
     assert raw_fast[0] >= 3 and len(read_fast) >= 3, (raw_fast, read_fast)
     assert build_fast == [0, 1, 2, 3]
+
+    # Legacy 1pt-legacy control: 4 layers x 7 params x 1 probe + 2 head = 30 exact calls!
+    standin_calls[0] = 0
+    ArchLeg, attn_leg, _, _, _ = _make_fake_arch(4)
+    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLeg())
+    auto_sensitivity.run_auto_sensitivity(
+        mdir, tdir, tmp_path / "out_leg", device="cpu", max_rows=4, max_tokens=8, sensitivity_mode="1pt-legacy",
+    )
+    assert standin_calls[0] == 30, f"expected 30 standin calls in 1pt-legacy, got {standin_calls[0]}"
 
     # 2) Compare against attention-skip DISABLED: must be 100% IDENTICAL, and attn calls strictly fewer with skip!
     ArchCls2, attn_noskip, _, _, _ = _make_fake_arch(4)
@@ -400,8 +409,8 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     res_noskip = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_noskip", device="cpu", max_rows=4, max_tokens=8)
     monkeypatch.setattr(auto_sensitivity._AttnMemo, "__init__", orig_memo_init)
     assert res_noskip["document"] == doc_fast, "attention-skip changed sensitivity.json!"
-    # 4 layers x (2 pure-MLP unit probes + 1 MLP sublayer anchor probe) = 12 attention forward passes skipped!
-    assert attn_noskip[0] - attn_fast[0] == 12, f"expected 12 skipped attn passes, got {attn_noskip[0]} - {attn_fast[0]}"
+    # 4 layers x 2 probe points x (2 pure-MLP unit probes + 1 MLP sublayer anchor probe) = 24 attention forward passes skipped!
+    assert attn_noskip[0] - attn_fast[0] == 24, f"expected 24 skipped attn passes, got {attn_noskip[0]} - {attn_fast[0]}"
 
     # 3) Planted control for _AttnMemo: swapped MLP->Attn order must NOT skip (eligible=True, but trace rejects!)
     ArchSwap, attn_swap, _, _, _ = _make_fake_arch(4, swap_order=True)

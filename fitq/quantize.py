@@ -714,9 +714,14 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
+        sens_mode = str(opts["sensitivity_mode"])
+        sens_pair = str(opts["probe_pair"])
         def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
             cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
-                   "--device", dev_s, *(extra or ()), "--route-rows", "auto"]
+                   "--device", dev_s, "--sensitivity-mode", sens_mode]
+            if sens_mode == "2pt-a8":
+                cmd += ["--probe-pair", sens_pair]
+            cmd += [*(extra or ()), "--route-rows", "auto"]
             if opts["model_settings"]:
                 cmd += ["--model-settings", opts["model_settings"]]
             return cmd + list(offload_argv)
@@ -902,6 +907,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     plan = {
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
         "moe": is_moe, "looped": is_looped, "total_params": total_params, "quality": quality,
+        "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": opts["probe_pair"],
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"], "vision": opts["vision"],
         "mtp": opts["mtp"], "embedding": opts["embedding"], "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),

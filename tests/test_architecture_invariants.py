@@ -82,7 +82,10 @@ def test_a8_module_has_clean_boundaries():
             f"fitq/convert/a8.py must not import {forbidden}; found {sorted(mods)}"
         )
     defs = _top_level_defs(a8_path)
-    for sym in ("quantize_activation_a8", "a8_matmul_hilo", "bind_a8_linear", "attach_a8_input_hook", "bind_a8_experts"):
+    for sym in (
+        "quantize_activation_a8", "a8_matmul_hilo", "bind_a8_linear", "attach_a8_input_hook",
+        "bind_a8_experts", "attach_layer_a8_hooks", "a8_layer_context",
+    ):
         assert sym in defs, f"fitq/convert/a8.py missing canonical symbol {sym}"
 
     # Single definition across entire fitq/ tree
@@ -93,6 +96,7 @@ def test_a8_module_has_clean_boundaries():
     ]
     assert def_files == ["fitq/convert/a8.py"], f"duplicate quantize_activation_a8 definitions: {def_files}"
     assert "fitq.convert.a8" in _imported_modules(FITQ_DIR / "eval.py")
+    assert "fitq.convert.a8" in _imported_modules(FITQ_DIR / "budget" / "auto_sensitivity.py")
 
 
 def test_single_source_of_truth_definitions_and_wiring():

@@ -2,16 +2,17 @@
 # Copyright 2026 Morrowmake
 """Stratified multi-domain per-unit sensitivity sweep for ``fitq quantize --quality max``.
 
-Runs in FP32 with TF32 on CUDA, streaming one layer at a time with 5-bit rotated RTN trunk probes,
-sublayer-isolated anchor map KL interpolation, direct L0/L1 end-to-end KL, batched 3D MoE stand-ins,
-adaptive MoE routing coverage, per-expert routed perturbation energy, multi-GPU sharding
-(``--shard I/N`` + ``--clean-cache``), and deterministic merging (``--merge``).
+Runs in FP32 with TF32 on CUDA, streaming one layer at a time with 2-point low+high Gaussian-clipped rotated
+stand-ins under FORMAT.md §9.2 A8 activations (``--sensitivity-mode 2pt-a8``, default; ``1pt-legacy`` kept for
+A/B validation), role-separated anchor streams (``experts_down``, ``experts_gate_up``, ``attn``, ``mlp``),
+direct boundary end-to-end KL (``{0, 1, L-1}``), batched 3D MoE stand-ins, adaptive MoE routing coverage,
+per-expert routed perturbation energy, multi-GPU sharding (``--shard I/N`` + ``--clean-cache``), and
+deterministic merging (``--merge``).
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import gc
 import hashlib
 import json
 import math
@@ -25,7 +26,40 @@ import torch
 import torch.nn.functional as F
 
 from fitq.budget import automap
+from fitq.budget.probe_math import (
+    DEFAULT_PROBE_PAIR,
+    DEFAULT_SENSITIVITY_MODE,
+    GAMMA_DEFAULT,
+    GAMMA_MAX,
+    GAMMA_MIN,
+    PROBE_PAIRS,
+    PROBE_SPECS,
+    ROLE_GROUPS_2PT,
+    SENSITIVITY_MODES,
+    TRUNK_PROBE_BITS,
+    _assemble_sensitivity_doc,
+    _assemble_sensitivity_doc_2pt,
+    _combine_domain_curves,
+    _curve_from_2pt,
+    _curve_from_probe,
+    _interp_map_kl_by_regime,
+    _layer_regimes,
+    _median_pos,
+    _probe_spec_for_unit,
+    _rht_signs_batched,
+    _role_group_of_unit,
+    _rotated_standin,
+    _rotated_standin_2d,
+    _rotated_standin_3d,
+    _rotated_standin_clipped,
+    _rotated_standin_detail,
+    _select_anchor_layers,
+    _sorted_width_keys,
+    _sublayer_of_role,
+    _sublayer_of_uid,
+)
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
+from fitq.convert.a8 import a8_layer_context, head_a8_rht, quantize_activation_a8_orig_basis
 from fitq.convert.runner import (
     LayerPrefetcher as _LayerPrefetcher,
     RoutingTap,
@@ -54,7 +88,6 @@ CLEAN_CACHE_FORMAT = "fitq-sens-clean-cache/1"
 DEFAULT_MAX_ROWS = 32
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_KL_CHUNK_TOKENS = 512
-TRUNK_PROBE_BITS = 5
 HEAD_T6_VS_PLAIN6_RATIO = 0.262  # fitq/budget/presets/codes_fitq10.json["codes"]["6"]["vs_plain6_role"]["head"]
 
 ADAPTIVE_ROUTE_BATCH_ROWS = 64
@@ -70,9 +103,6 @@ _MLP_ATTRS = ("mlp", "feed_forward", "block_sparse_moe", "ffn")
 _DTYPE_BY_STR: dict[str, torch.dtype] = {
     "torch.float32": torch.float32, "torch.float16": torch.float16,
     "torch.bfloat16": torch.bfloat16, "torch.float64": torch.float64,
-}
-_WIDTH_SORT_ORDER: dict[str, float] = {
-    "2": 2.0, "2.5": 2.5, "3": 3.0, "3.5": 3.5, "4": 4.0, "t5": 5.0, "t6": 6.0, "8": 8.0,
 }
 
 
@@ -233,14 +263,6 @@ class _AdaptiveRoutingStopper:
         }
 
 
-def _median_pos(vals: list[float]) -> float:
-    pos = sorted(v for v in vals if v > 0.0 and math.isfinite(v))
-    if not pos:
-        return 1.0
-    m = len(pos) // 2
-    return pos[m] if len(pos) % 2 == 1 else 0.5 * (pos[m - 1] + pos[m])
-
-
 def _load_calib_tokens_stratified_plan(
     text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
     *, route_rows: int | None = None,
@@ -313,101 +335,6 @@ def _load_calib_tokens_stratified_plan(
 
 
 # ---------------------------------------------------------------------------------------------------- stand-ins & KL
-def _rht_signs_batched(count: int, dim: int, seed_base: int, seed_stride: int, device: torch.device) -> torch.Tensor:
-    rows = [torch.randint(0, 2, (dim,), generator=torch.Generator().manual_seed(int(seed_base + i * seed_stride)),
-                          dtype=torch.int8) * 2 - 1 for i in range(count)]
-    return torch.stack(rows, dim=0).to(device=device, dtype=torch.float32)
-
-
-def _rotated_standin_2d(
-    W2: torch.Tensor, bits: int, seed: int, *, rot_out: bool = True, chunk_rows: int = 8192,
-) -> tuple[torch.Tensor, float, float]:
-    """Rotated-basis uniform stand-in quantization on 2D ``[N, K]`` with row chunking."""
-    N, K = int(W2.shape[0]), int(W2.shape[1])
-    orig_dtype, dev = W2.dtype, W2.device
-    qmax = float((1 << (bits - 1)) - 1)
-    from fitq.format.hadamard import RHT
-    Ui = RHT(K, seed, device=dev) if (K >= 16 and K % 16 == 0) else None
-    Uo = RHT(N, seed + 1, 128, device=dev) if (bool(rot_out) and N >= 16 and N % 16 == 0) else None
-    b_out = int(Uo.b) if Uo is not None else 1
-    step = max(b_out, (int(chunk_rows) // b_out) * b_out) if Uo is not None else max(1, int(chunk_rows))
-    err_acc = torch.zeros((), dtype=torch.float64, device=dev)
-    norm_acc = torch.zeros((), dtype=torch.float64, device=dev)
-    out = torch.empty_like(W2)
-    for r0 in range(0, N, step):
-        r1 = min(N, r0 + step)
-        Wf = W2[r0:r1].float()
-        Wr_in = Ui.fwd(Wf) if Ui is not None else Wf
-        Uo_c = None if Uo is None else (Uo if (r0 == 0 and r1 == N) else RHT.from_signs(Uo.signs[r0:r1] < 0, b_out, device=dev))
-        Wr = Uo_c.fwd(Wr_in.T).T if Uo_c is not None else Wr_in
-        scale = (Wr.abs().amax(dim=-1, keepdim=True) / qmax).half().float().clamp_min(1e-30)
-        Qr = (Wr / scale).round().clamp(-qmax, qmax) * scale
-        Q_in = Uo_c.inv(Qr.T).T if Uo_c is not None else Qr
-        Q = Ui.inv(Q_in) if Ui is not None else Q_in
-        norm_acc += Wf.pow(2).sum(dtype=torch.float64)
-        err_acc += (Q - Wf).pow(2).sum(dtype=torch.float64)
-        out[r0:r1] = Q.to(orig_dtype)
-        del Wf, Wr_in, Wr, scale, Qr, Q_in, Q
-    return out, float(err_acc.item()), float(norm_acc.item())
-
-
-def _rotated_standin_3d(
-    W3: torch.Tensor, bits: int, seed: int, *, rot_out: bool = True, expert_batch: int = 32,
-    compute_dev: torch.device | None = None,
-) -> tuple[torch.Tensor, float, float, list[float]]:
-    """Batched 3D MoE rotated-basis stand-in quantization with single-sync per-expert error reduction."""
-    E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
-    orig_dtype, out_dev = W3.dtype, W3.device
-    dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
-    qmax = float((1 << (bits - 1)) - 1)
-    use_rot_in, use_rot_out = (K >= 16 and K % 16 == 0), (bool(rot_out) and N >= 16 and N % 16 == 0)
-    from fitq.format.hadamard import hadamard_matrix, pow2_block
-    b_in, b_out = (pow2_block(K) if use_rot_in else 1), (pow2_block(N, 128) if use_rot_out else 1)
-    H_in = hadamard_matrix(b_in, dev, torch.float32) if use_rot_in else None
-    H_out = hadamard_matrix(b_out, dev, torch.float32) if use_rot_out else None
-    out = torch.empty_like(W3)
-    err_vec = torch.empty(E, dtype=torch.float64, device=dev)
-    norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
-    step = max(1, int(expert_batch))
-    for e0 in range(0, E, step):
-        e1 = min(E, e0 + step)
-        Be = e1 - e0
-        Wf = W3[e0:e1].to(dev, dtype=torch.float32)
-        si = _rht_signs_batched(Be, K, seed + e0 * 31, 31, dev) if use_rot_in else None
-        Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) if use_rot_in else Wf
-        so = _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
-        Wr = (((Wr_in.transpose(-2, -1) * so[:, None, :]).reshape(Be, K, N // b_out, b_out) @ H_out)
-              .reshape(Be, K, N).transpose(-2, -1)) if use_rot_out else Wr_in
-        scale = (Wr.abs().amax(dim=-1, keepdim=True) / qmax).half().float().clamp_min(1e-30)
-        Qr = (Wr / scale).round().clamp(-qmax, qmax) * scale
-        Q_in = (((Qr.transpose(-2, -1).reshape(Be, K, N // b_out, b_out) @ H_out).reshape(Be, K, N) * so[:, None, :])
-                .transpose(-2, -1)) if use_rot_out else Qr
-        Q = ((Q_in.reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) * si[:, None, :]) if use_rot_in else Q_in
-        norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
-        err_vec[e0:e1] = (Q - Wf).pow(2).sum(dim=(-2, -1), dtype=torch.float64)
-        out[e0:e1] = Q.to(out_dev, dtype=orig_dtype)
-        del Wf, Wr_in, Wr, scale, Qr, Q_in, Q, si, so
-    err_list, norm_list = err_vec.cpu().tolist(), norm_vec.cpu().tolist()
-    return out, float(sum(err_list)), float(sum(norm_list)), [round(er / max(nr, 1e-30), 10) for er, nr in zip(err_list, norm_list)]
-
-
-def _rotated_standin_detail(
-    W: torch.Tensor, bits: int, seed: int, *, rot_out: bool = True, chunk_rows: int = 8192,
-    expert_batch: int = 32, compute_dev: torch.device | None = None,
-) -> tuple[torch.Tensor, float, float, list[float] | None]:
-    if W.ndim == 3:
-        return _rotated_standin_3d(W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch, compute_dev=compute_dev)
-    if W.ndim == 2:
-        q2, err_sq, norm_sq = _rotated_standin_2d(W, bits=bits, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows)
-        return q2, err_sq, norm_sq, None
-    return W.clone(), 0.0, 0.0, None
-
-
-def _rotated_standin(W: torch.Tensor, bits: int, seed: int, *, rot_out: bool = True, chunk_rows: int = 8192) -> tuple[torch.Tensor, float]:
-    q, err_sq, norm_sq, _ = _rotated_standin_detail(W, bits=bits, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows)
-    return q, ((err_sq / norm_sq) if norm_sq > 0.0 else 0.0)
-
-
 def _unit_seed(uid: str, base_seed: int) -> int:
     return int(hashlib.sha256(f"{base_seed}:{uid}".encode("utf-8")).hexdigest()[:8], 16)
 
@@ -419,6 +346,7 @@ def _match_unit_params(layer_mod, layer_idx: int, layer_pfx: str, u: automap.All
 def _stream_kl_batched(
     arch, h_ref_norm_cpu: torch.Tensor, W_ref_dev: torch.Tensor, targets: list[torch.Tensor],
     dev: torch.device, dtype: torch.dtype, *, mode: str, chunk_tokens: int = DEFAULT_KL_CHUNK_TOKENS,
+    head_u=None,
 ) -> list[list[float]]:
     """Per-row KL for K perturbed hidden states (``mode='hidden'``) or head weights (``mode='head'``)."""
     K = len(targets)
@@ -432,10 +360,19 @@ def _stream_kl_batched(
         for t0 in range(0, S, step):
             t1 = min(S, t0 + step)
             hr = h_ref_norm_cpu[r : r + 1, t0:t1].to(dev, dtype)
+            if head_u is not None:
+                hr = quantize_activation_a8_orig_basis(hr, head_u)
             lp0 = F.log_softmax(arch.logits(hr, W_ref_dev).float(), dim=-1)
             p0 = lp0.exp()
             for k, tgt in enumerate(targets):
-                lq = arch.logits(tgt[r : r + 1, t0:t1].to(dev, dtype), W_ref_dev) if mode == "hidden" else arch.logits(hr, tgt)
+                if mode == "hidden":
+                    hq = tgt[r : r + 1, t0:t1].to(dev, dtype)
+                    if head_u is not None:
+                        hq = quantize_activation_a8_orig_basis(hq, head_u)
+                    lq = arch.logits(hq, W_ref_dev)
+                    del hq
+                else:
+                    lq = arch.logits(hr, tgt)
                 lpq = F.log_softmax(lq.float(), dim=-1)
                 accs[k] = accs[k] + (p0 * (lp0 - lpq)).sum(dtype=torch.float64)
                 del lq, lpq
@@ -445,101 +382,6 @@ def _stream_kl_batched(
                 raise AutoSensitivityError(f"non-finite KL encountered during auto sensitivity sweep: {kl_sum!r}")
             out[k].append(max(0.0, float(kl_sum) * inv_s))
     return out
-
-
-# ---------------------------------------------------------------------------------------------------- regimes & curves
-def _sublayer_of_role(role: str) -> str:
-    return "mlp" if str(role).lower() in ("experts", "shared", "mlp", "mlp_up", "mlp_down") else "attn"
-
-
-def _sublayer_of_uid(uid: str, role: str | None = None) -> str:
-    if role:
-        return _sublayer_of_role(role)
-    lo = str(uid).lower()
-    return "mlp" if any(tok in lo for tok in (".experts", ".mlp", ".shared", ".gate_proj", ".up_proj", ".down_proj", ".w1", ".w2", ".w3")) else "attn"
-
-
-def _select_anchor_layers(n_layers: int, loop_passes: dict[int, int] | None = None, regimes: list[str] | None = None) -> set[int]:
-    """Select anchor layers covering boundaries, loop transitions, regimes, and <= 8-layer max gap."""
-    anchors = set(range(n_layers)) if n_layers <= 6 else (set(range(0, n_layers, max(1, (n_layers - 1) // 5))) | {1, n_layers - 1})
-    if loop_passes:
-        loop_ls = sorted(int(l) for l, p in loop_passes.items() if int(p) > 1)
-        if loop_ls:
-            for b in (loop_ls[0] - 1, loop_ls[0], loop_ls[-1], loop_ls[-1] + 1):
-                if 0 <= b < n_layers:
-                    anchors.add(b)
-    if regimes:
-        by_reg: dict[str, list[int]] = {}
-        for li, reg in enumerate(regimes[:n_layers]):
-            by_reg.setdefault(reg, []).append(li)
-        for idxs in by_reg.values():
-            n_reg = len(idxs)
-            if n_reg >= 1:
-                anchors.update((idxs[0], idxs[-1]))
-            if n_reg >= 3 and idxs[0] == 0:
-                anchors.add(idxs[1])
-            if n_reg >= 4:
-                n_want = 3 if n_reg < 6 else (4 if n_reg < 14 else 5)
-                if sum(1 for li in idxs if li in anchors) < n_want:
-                    anchors.update(idxs[int(round(k * (n_reg - 1) / float(n_want - 1)))] for k in range(1, n_want - 1))
-            idx_pos = {li: pos for pos, li in enumerate(idxs)}
-            while True:
-                reg_anc = [li for li in idxs if li in anchors]
-                added = False
-                for a, b in zip(reg_anc, reg_anc[1:]):
-                    if b - a > 8 and idx_pos[b] - idx_pos[a] > 1:
-                        anchors.add(idxs[(idx_pos[a] + idx_pos[b]) // 2])
-                        added = True
-                if not added:
-                    break
-    return anchors
-
-
-def _layer_regimes(n_layers: int, arch, loop_passes: dict[int, int] | None = None) -> list[str]:
-    ltypes = getattr(arch, "layer_types", None)
-    lp = {int(l): int(p) for l, p in (loop_passes or {}).items() if int(p) > 1}
-    ls, le = (min(lp), max(lp) + 1) if lp else (-1, -1)
-    return [
-        f"{('pre' if l < ls else 'loop' if l < le else 'post') if lp else 'trunk'}:"
-        f"{str(ltypes[l]) if (isinstance(ltypes, (list, tuple)) and l < len(ltypes)) else 'full'}"
-        for l in range(n_layers)
-    ]
-
-
-def _interp_map_kl_by_regime(anchor_map_kl: dict[int, float], n_layers: int, regimes: list[str] | None = None) -> dict[int, float]:
-    """Log-linear interpolation of anchor map KL per ``(loop_regime, layer_type)`` regime."""
-    if not anchor_map_kl:
-        return {l: 1.0 for l in range(n_layers)}
-    all_xs = sorted(anchor_map_kl)
-    by_reg: dict[str, list[int]] = {}
-    if regimes and len(regimes) == n_layers:
-        for l in all_xs:
-            by_reg.setdefault(regimes[l], []).append(l)
-
-    def _interp_from(l: int, xs: list[int]) -> float:
-        if l in anchor_map_kl:
-            return anchor_map_kl[l]
-        if l <= xs[0]:
-            return anchor_map_kl[xs[0]]
-        if l >= xs[-1]:
-            return anchor_map_kl[xs[-1]]
-        lo, hi = max(x for x in xs if x < l), min(x for x in xs if x > l)
-        v0, v1, t = float(anchor_map_kl[lo]), float(anchor_map_kl[hi]), (l - lo) / float(hi - lo)
-        return math.exp(math.log(v0) + t * (math.log(v1) - math.log(v0))) if (v0 > 0.0 and v1 > 0.0) else (v0 + (v1 - v0) * t)
-
-    return {l: max(1e-12, _interp_from(l, (by_reg.get(regimes[l], []) if (regimes and l < len(regimes)) else []) or all_xs))
-            for l in range(n_layers)}
-
-
-def _curve_from_probe(kl_probe: float, mse_probe: float | None = None) -> dict[str, float]:
-    kl_p = max(0.0, float(kl_probe))
-    ref_mse = float(mse_probe) if (mse_probe is not None and mse_probe > 1e-12) else WIDTH_MSE["t5"]
-    curve = {w: round(kl_p * (WIDTH_MSE[w] / ref_mse), 10) for w in WIDTH_ORDER}
-    run = None
-    for w in WIDTH_ORDER:
-        run = curve[w] if run is None else min(run, curve[w])
-        curve[w] = run
-    return curve
 
 
 def _accumulate_routed_energy_chunk(
@@ -555,6 +397,9 @@ def _accumulate_routed_energy_chunk(
         return
     dev = x.device
     x_flat = x.reshape(-1, x.shape[-1])
+    u_gu = getattr(ex_mod, "_fitq_a8_u_gu", None)
+    u_dn_list = getattr(ex_mod, "_fitq_a8_u_dn", None)
+    x_eff = quantize_activation_a8_orig_basis(x_flat, u_gu) if u_gu is not None else x_flat
     idx_flat, wts_flat = top_k_index.reshape(-1, top_k_index.shape[-1]), top_k_weights.reshape(-1, top_k_weights.shape[-1])
     T, K = int(idx_flat.shape[0]), int(idx_flat.shape[1])
     if T <= 0 or K <= 0 or T != int(x_flat.shape[0]) or (T % b_cur != 0):
@@ -573,17 +418,22 @@ def _accumulate_routed_energy_chunk(
         if c == 0:
             continue
         t, g, d_vec = tok_idx[a0 : a0 + c], wts[a0 : a0 + c, None], dom_ord[a0 : a0 + c]
-        x_e = x_flat[t]
+        x_e = x_eff[t]
+        u_dn = u_dn_list[e_i] if (u_dn_list is not None and e_i < len(u_dn_list)) else None
         w_gu_e = W_gu_d[e_i] if gu_same else W_gu_d[e_i].to(dev)
         w_dn_e = W_dn_d[e_i] if dn_same else W_dn_d[e_i].to(dev)
         if kind == "gate_up":
             w0_gu = orig_w[e_i] if orig_same else orig_w[e_i].to(dev, W_gu_d.dtype)
             h0, hq = _apply_expert_gate(ex_mod, F.linear(x_e, w0_gu), inter_dim), _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
+            if u_dn is not None:
+                h0, hq = quantize_activation_a8_orig_basis(h0, u_dn), quantize_activation_a8_orig_basis(hq, u_dn)
             dy = ((post_norm(F.linear(hq, w_dn_e), e_i) - post_norm(F.linear(h0, w_dn_e), e_i)).float() * g
                   if post_norm is not None else F.linear(hq - h0, w_dn_e).float() * g)
         else:
             w0_dn = orig_w[e_i] if orig_same else orig_w[e_i].to(dev, W_dn_d.dtype)
             h0 = _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
+            if u_dn is not None:
+                h0 = quantize_activation_a8_orig_basis(h0, u_dn)
             dy = ((post_norm(F.linear(h0, w_dn_e), e_i) - post_norm(F.linear(h0, w0_dn), e_i)).float() * g
                   if post_norm is not None else F.linear(h0, w_dn_e - w0_dn).float() * g)
         e_acc[e_i].scatter_add_(0, d_vec, dy.pow(2).sum(dim=-1, dtype=torch.float64))
@@ -893,11 +743,12 @@ class _AttnMemo:
 def _clean_cache_sig(
     model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
     dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
+    sensitivity_mode: str = "1pt-legacy", seed: int = 0,
 ) -> dict[str, Any]:
     cfg_p = model_path / "config.json"
     ids_c = ids.detach().cpu().contiguous()
     rr_val: int | str = int(ids_c.shape[0]) if route_rows is None else (str(route_rows) if isinstance(route_rows, str) else int(route_rows))
-    return {
+    sig: dict[str, Any] = {
         "format": CLEAN_CACHE_FORMAT,
         "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else "",
         "ids_sha256": hashlib.sha256(ids_c.view(torch.uint8).numpy().tobytes()).hexdigest(),
@@ -906,6 +757,10 @@ def _clean_cache_sig(
         "schedule": [[int(l), int(p)] for l, p in sched],
         "dtype": str(dtype), "is_moe": bool(is_moe), "n_experts": int(n_experts),
     }
+    if sensitivity_mode != "1pt-legacy":
+        sig["sensitivity_mode"] = str(sensitivity_mode)
+        sig["a8_seed"] = int(seed)
+    return sig
 
 
 def _write_clean_bin(cache_dir: Path, filename: str, t_cpu: torch.Tensor) -> dict[str, Any]:
@@ -1001,147 +856,47 @@ def _assign_shard_work(
     return my_layers, anc_by_shard[shard_idx], my_direct
 
 
-def _sorted_width_keys(keys) -> list[str]:
-    return sorted(keys, key=lambda k: (_WIDTH_SORT_ORDER.get(str(k), 99.0), str(k)))
-
-
-def _combine_domain_curves(
-    domain_curves: dict[str, dict[str, dict[str, float]]], all_uids: list[str], *, max_weight: float = 0.7,
-) -> dict[str, dict[str, float]]:
-    """Combine median-normalized per-domain curves via ``max_weight*max + (1-max_weight)*mean``."""
-    if not (0.0 <= max_weight <= 1.0):
-        raise ValueError(f"max_weight must be in [0, 1], got {max_weight}")
-    doms = sorted(domain_curves.keys())
-    if not doms:
-        return {}
-    if len(doms) == 1:
-        return {uid: {w: domain_curves[doms[0]][uid][w] for w in _sorted_width_keys(domain_curves[doms[0]][uid])}
-                for uid in all_uids if uid in domain_curves[doms[0]]}
-    dom_scales = {d: _median_pos([float(c.get("4", c.get("t6", 0.0))) for uid, c in domain_curves[d].items() if uid != "head"]) for d in doms}
-    global_scale = _median_pos(list(dom_scales.values()))
-    combined: dict[str, dict[str, float]] = {}
-    for uid in all_uids:
-        present = [d for d in doms if uid in domain_curves[d]]
-        if not present:
-            continue
-        w_keys = _sorted_width_keys(domain_curves[present[0]][uid].keys())
-        curve: dict[str, float] = {}
-        for w in w_keys:
-            norm_vals = [float(domain_curves[d][uid][w]) / max(dom_scales[d], 1e-12) for d in present if w in domain_curves[d][uid]]
-            mean_v = sum(norm_vals) / float(max(1, len(norm_vals)))
-            max_v = max(norm_vals) if norm_vals else 0.0
-            curve[w] = round((max_weight * max_v + (1.0 - max_weight) * mean_v) * global_scale, 10)
-        run = None
-        for w in w_keys:
-            run = curve[w] if run is None else min(run, curve[w])
-            curve[w] = run
-        combined[uid] = curve
-    return combined
-
-
-def _assemble_sensitivity_doc(
-    *, model_path: str, rows: int, seq_len: int, seed: int, n_layers: int, domains: list[str],
-    units_meta: list[dict], unit_iso_sq_by_domain: dict[str, dict[str, list[float]]],
-    layer_iso_sq_by_domain: dict[str, dict[int, float]], layer_map_kl_by_domain: dict[str, dict[int, float]],
-    direct_unit_kl_by_domain: dict[str, dict[str, float]], layer_regimes: list[str] | None,
-    head_curve_by_domain: dict[str, dict[str, float]] | None, route_counts: dict[str, dict[str, list[int]]] | None,
-    expert_errors: dict[str, list[float]] | None,
-    sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
-    route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
-) -> dict:
-    """Assemble the final ``fitq-sensitivity/1`` document from anchor maps, iso^2, and direct L0/L1 KL."""
-    domain_curves: dict[str, dict[str, dict[str, float]]] = {}
-    layer_gains_by_domain: dict[str, dict[int, float]] = {}
-    all_uids = [u["uid"] for u in units_meta] + (["head"] if head_curve_by_domain else [])
-    has_sublayer_maps = bool(sublayer_map_kl_by_domain and any(
-        bool((sublayer_map_kl_by_domain.get(d) or {}).get(sb)) for d in domains for sb in ("attn", "mlp")))
-
-    for d in domains:
-        d_map_kl = layer_map_kl_by_domain.get(d, {})
-        interp_kl = _interp_map_kl_by_regime(d_map_kl, n_layers, regimes=layer_regimes)
-        d_sub_raw = (sublayer_map_kl_by_domain.get(d) or {}) if sublayer_map_kl_by_domain else {}
-        interp_sub_kl = {sb: _interp_map_kl_by_regime(d_sub_raw[sb], n_layers, regimes=layer_regimes)
-                         for sb in ("attn", "mlp") if d_sub_raw.get(sb)}
-        d_l_iso = layer_iso_sq_by_domain.get(d, {})
-        lg = {l: max((interp_kl[l] / float(d_l_iso.get(l, 0.0))) if float(d_l_iso.get(l, 0.0)) > 1e-18 else interp_kl[l], 1e-9)
-              for l in range(n_layers)}
-        layer_gains_by_domain[d] = lg
-
-        d_iso = unit_iso_sq_by_domain.get(d, {})
-        sub_iso_sum: dict[tuple[int, str], float] = {}
-        for um in units_meta:
-            key = (int(um["layer"]), _sublayer_of_uid(um["uid"], um.get("role")))
-            sub_iso_sum[key] = sub_iso_sum.get(key, 0.0) + max(0.0, float((d_iso.get(um["uid"]) or [0.0])[0]))
-
-        d_direct = {k: max(0.0, float(v)) for k, v in direct_unit_kl_by_domain.get(d, {}).items()}
-        if d_direct:
-            dir_groups: dict[tuple[int, str | None], list[str]] = {}
-            for um in units_meta:
-                uid = um["uid"]
-                if uid not in d_direct:
-                    continue
-                l, sb = int(um["layer"]), _sublayer_of_uid(uid, um.get("role"))
-                if (d_sub_raw.get(sb) or {}).get(l) is not None:
-                    dir_groups.setdefault((l, sb), []).append(uid)
-                elif d_map_kl.get(l) is not None:
-                    dir_groups.setdefault((l, None), []).append(uid)
-            for (l, sb), grp_uids in dir_groups.items():
-                ref_kl = float(d_sub_raw[sb][l]) if sb is not None else float(d_map_kl[l])
-                sum_dir = sum(d_direct[u] for u in grp_uids)
-                if ref_kl > 0.0 and sum_dir > ref_kl:
-                    sc = ref_kl / sum_dir
-                    for u in grp_uids:
-                        d_direct[u] *= sc
-
-        dc: dict[str, dict[str, float]] = {}
-        for um in units_meta:
-            uid, layer, sb = um["uid"], int(um["layer"]), _sublayer_of_uid(um["uid"], um.get("role"))
-            iso_sq, rel_mse = d_iso.get(uid, [0.0, WIDTH_MSE["t5"]])
-            if uid in d_direct:
-                kl_probe = float(d_direct[uid])
-            elif sb in interp_sub_kl and sub_iso_sum.get((layer, sb), 0.0) > 1e-18:
-                kl_probe = float(interp_sub_kl[sb][layer]) * (max(0.0, float(iso_sq)) / sub_iso_sum[(layer, sb)])
-            else:
-                kl_probe = lg.get(layer, 1.0) * float(iso_sq)
-            dc[uid] = _curve_from_probe(kl_probe, mse_probe=float(rel_mse))
-        if head_curve_by_domain and d in head_curve_by_domain:
-            dc["head"] = {w: head_curve_by_domain[d][w] for w in _sorted_width_keys(head_curve_by_domain[d])}
-        domain_curves[d] = dc
-
-    doc: dict[str, Any] = {
-        "format": SENSITIVITY_FORMAT, "model": str(model_path),
-        "method": "rotated_standin_kl_fp32_submapinterp" if has_sublayer_maps else "rotated_standin_kl_fp32_mapinterp",
-        "probe_bits": TRUNK_PROBE_BITS, "rows": int(rows), "seq_len": int(seq_len), "seed": int(seed),
-        "domains": list(domains),
-        "layer_gains": {str(l): round(sum(layer_gains_by_domain[d].get(l, 1.0) for d in domains) / float(max(1, len(domains))), 10)
-                        for l in range(n_layers)},
-        "units": _combine_domain_curves(domain_curves, all_uids),
-    }
-    if len(domains) > 1:
-        doc["domain_units"] = domain_curves
-    if route_counts:
-        doc["route_counts"] = route_counts
-        doc["route_rows"] = int(route_rows if route_rows is not None else rows)
-    if expert_errors:
-        doc["expert_errors"] = dict(sorted(expert_errors.items()))
-    if routed_energy:
-        clean_re = {
-            sec: {dom: {str(k): lm[k] for k in sorted(lm, key=lambda x: int(x))}
-                  for dom in sorted(sec_m) if isinstance((lm := sec_m.get(dom)), dict) and lm}
-            for sec in ("gate_up", "down", "counts") if isinstance((sec_m := routed_energy.get(sec)), dict)
-        }
-        clean_re = {sec: v for sec, v in clean_re.items() if v}
-        if clean_re:
-            doc["routed_energy"] = clean_re
-    return doc
-
-
 def _write_sensitivity_json(out_dir: Path | str, doc: dict, filename: str = "sensitivity.json") -> dict:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     dst = out_path / filename
     atomic_write_json(dst, doc, indent=2, sort_keys=True, trailing_newline=True)
     return {"path": str(dst), "document": doc}
+
+
+def _empty_probe_state(domains: list[str], group_names: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "unit_iso_sq_by_domain": {d: {} for d in domains},
+        "layer_iso_sq_by_domain": {d: {} for d in domains},
+        "layer_map_kl_by_domain": {d: {} for d in domains},
+        "sublayer_map_kl_by_domain": {d: {g: {} for g in group_names} for d in domains},
+        "direct_unit_kl_by_domain": {d: {} for d in domains},
+    }
+
+
+def _serialize_probe_state(ps: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "unit_iso_sq_by_domain": ps["unit_iso_sq_by_domain"],
+        "layer_iso_sq_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in ps["layer_iso_sq_by_domain"].items()},
+        "layer_map_kl_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in ps["layer_map_kl_by_domain"].items()},
+        "sublayer_map_kl_by_domain": {
+            d: {g: {str(k): v for k, v in sorted(m.items())} for g, m in sm.items()}
+            for d, sm in ps["sublayer_map_kl_by_domain"].items()
+        },
+        "direct_unit_kl_by_domain": ps["direct_unit_kl_by_domain"],
+    }
+
+
+def _merge_probe_state(dst: dict[str, Any], src: dict[str, Any], domains: list[str], group_names: tuple[str, ...]) -> None:
+    for d in domains:
+        dst["unit_iso_sq_by_domain"][d].update((src.get("unit_iso_sq_by_domain") or {}).get(d, {}))
+        dst["layer_iso_sq_by_domain"][d].update({int(lk): float(iv) for lk, iv in ((src.get("layer_iso_sq_by_domain") or {}).get(d) or {}).items()})
+        dst["layer_map_kl_by_domain"][d].update({int(lk): float(kv) for lk, kv in ((src.get("layer_map_kl_by_domain") or {}).get(d) or {}).items()})
+        for g in group_names:
+            dst["sublayer_map_kl_by_domain"][d][g].update(
+                {int(lk): float(kv) for lk, kv in (((src.get("sublayer_map_kl_by_domain") or {}).get(d) or {}).get(g) or {}).items()}
+            )
+        dst["direct_unit_kl_by_domain"][d].update((src.get("direct_unit_kl_by_domain") or {}).get(d, {}))
 
 
 def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
@@ -1168,29 +923,35 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     if sorted(int(s["shard"]) for s in shards) != list(range(num_shards)):
         raise AutoSensitivityError(f"--merge: expected shard indices 0..{num_shards - 1}, got {sorted(int(s['shard']) for s in shards)}")
     ref = shards[0]
+    sens_mode = str(ref.get("sensitivity_mode") or "1pt-legacy")
+    probe_pair = str(ref.get("probe_pair") or DEFAULT_PROBE_PAIR)
     for s in shards[1:]:
         for k in ("model", "rows", "seq_len", "seed", "n_layers", "domains"):
             if s.get(k) != ref.get(k):
                 raise AutoSensitivityError(f"--merge: shard mismatch on {k!r}: {s.get(k)!r} != {ref.get(k)!r}")
+        if str(s.get("sensitivity_mode") or "1pt-legacy") != sens_mode:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'sensitivity_mode': {s.get('sensitivity_mode')!r} != {sens_mode!r}")
+        if sens_mode == "2pt-a8" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'probe_pair': {s.get('probe_pair')!r} != {probe_pair!r}")
         if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
             raise AutoSensitivityError(f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}")
 
     domains = list(ref["domains"])
-    unit_iso_sq, direct_unit_kl = {d: {} for d in domains}, {d: {} for d in domains}
-    layer_iso_sq: dict[str, dict[int, float]] = {d: {} for d in domains}
-    layer_map_kl: dict[str, dict[int, float]] = {d: {} for d in domains}
-    sublayer_map_kl: dict[str, dict[str, dict[int, float]]] = {d: {"attn": {}, "mlp": {}} for d in domains}
     head_curve = route_counts = None
     expert_errors: dict[str, list[float]] = {}
     routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
+    probes_merged = (
+        {pt: _empty_probe_state(domains, ROLE_GROUPS_2PT) for pt in ("lo", "hi")}
+        if sens_mode == "2pt-a8"
+        else {"legacy": _empty_probe_state(domains, ("attn", "mlp"))}
+    )
     for s in sorted(shards, key=lambda d: int(d["shard"])):
-        for d in domains:
-            unit_iso_sq[d].update(s.get("unit_iso_sq_by_domain", {}).get(d, {}))
-            layer_iso_sq[d].update({int(lk): float(iv) for lk, iv in s.get("layer_iso_sq_by_domain", {}).get(d, {}).items()})
-            layer_map_kl[d].update({int(lk): float(kv) for lk, kv in s.get("layer_map_kl_by_domain", {}).get(d, {}).items()})
-            for sb in ("attn", "mlp"):
-                sublayer_map_kl[d][sb].update({int(lk): float(kv) for lk, kv in ((s.get("sublayer_map_kl_by_domain") or {}).get(d) or {}).get(sb, {}).items()})
-            direct_unit_kl[d].update(s.get("direct_unit_kl_by_domain", {}).get(d, {}))
+        if sens_mode == "2pt-a8":
+            s_probes = s.get("probes") or {}
+            for pt in ("lo", "hi"):
+                _merge_probe_state(probes_merged[pt], s_probes.get(pt) or {}, domains, ROLE_GROUPS_2PT)
+        else:
+            _merge_probe_state(probes_merged["legacy"], s, domains, ("attn", "mlp"))
         head_curve = s["head_curve_by_domain"] if s.get("head_curve_by_domain") else head_curve
         route_counts = s["route_counts"] if (s.get("route_counts") and route_counts is None) else route_counts
         expert_errors.update(s.get("expert_errors") or {})
@@ -1200,15 +961,25 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
                     routed_energy[sec][d].update({str(lk): vec for lk, vec in ((s["routed_energy"].get(sec) or {}).get(d) or {}).items()})
     if route_counts:
         _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
-    has_sub = any(bool(sublayer_map_kl[d][sb]) for d in domains for sb in ("attn", "mlp"))
     has_re = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
+    if sens_mode == "2pt-a8":
+        return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc_2pt(
+            model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
+            n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
+            probes=probes_merged, probe_pair=probe_pair, layer_regimes=ref.get("layer_regimes"),
+            head_curve_by_domain=head_curve, route_counts=route_counts,
+            expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
+            routed_energy=routed_energy if has_re else None,
+        ))
+    ps = probes_merged["legacy"]
+    has_sub = any(bool(ps["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
     return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc(
         model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
         n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
-        unit_iso_sq_by_domain=unit_iso_sq, layer_iso_sq_by_domain=layer_iso_sq, layer_map_kl_by_domain=layer_map_kl,
-        direct_unit_kl_by_domain=direct_unit_kl, layer_regimes=ref.get("layer_regimes"),
-        head_curve_by_domain=head_curve, route_counts=route_counts,
-        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=sublayer_map_kl if has_sub else None,
+        unit_iso_sq_by_domain=ps["unit_iso_sq_by_domain"], layer_iso_sq_by_domain=ps["layer_iso_sq_by_domain"],
+        layer_map_kl_by_domain=ps["layer_map_kl_by_domain"], direct_unit_kl_by_domain=ps["direct_unit_kl_by_domain"],
+        layer_regimes=ref.get("layer_regimes"), head_curve_by_domain=head_curve, route_counts=route_counts,
+        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps["sublayer_map_kl_by_domain"] if has_sub else None,
         route_rows=ref.get("route_rows"), routed_energy=routed_energy if has_re else None,
     ))
 
@@ -1240,8 +1011,18 @@ def run_auto_sensitivity(
     route_rows: int | str | None = "auto", seed: int = 0, shard: str | None = None,
     clean_cache_dir: Path | str | None = None, clean_only: bool = False,
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
+    sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
+    if sensitivity_mode not in SENSITIVITY_MODES:
+        raise AutoSensitivityError(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
+    if probe_pair not in PROBE_PAIRS:
+        raise AutoSensitivityError(f"--probe-pair must be one of {tuple(PROBE_PAIRS)}, got {probe_pair!r}")
+    is_2pt = sensitivity_mode == "2pt-a8"
+    use_a8 = is_2pt
+    probe_tags: tuple[str, ...] = ("lo", "hi") if is_2pt else ("legacy",)
+    group_names: tuple[str, ...] = ROLE_GROUPS_2PT if is_2pt else ("attn", "mlp")
+    sub_order: tuple[str, ...] = ("experts_down", "experts_gate_up", "mlp", "attn") if is_2pt else ("mlp", "attn")
     model_path, text_path, out_path = Path(model_dir), Path(text_dir), Path(out_dir)
     cache_path = Path(clean_cache_dir) if clean_cache_dir is not None else None
     shard_idx, num_shards = _parse_shard(shard)
@@ -1299,7 +1080,10 @@ def run_auto_sensitivity(
 
         if clean_only and cache_path is None:
             raise AutoSensitivityError("--clean-only requires --clean-cache DIR")
-        clean_sig = _clean_cache_sig(model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts, route_rows=sig_route_rows)
+        clean_sig = _clean_cache_sig(
+            model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts,
+            route_rows=sig_route_rows, sensitivity_mode=sensitivity_mode, seed=seed,
+        )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
         if cache_path is not None:
@@ -1407,8 +1191,9 @@ def run_auto_sensitivity(
                         nxt_l = sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None
                         with _ple_ctx([l], sub_ids):
                             layer_mod = prefetcher.build(l, nxt_l)
-                            y_c = _run_layer_batched(layer_mod, l, chunk_hist, app_idx, record_routes=True,
-                                                     tok_ids=sub_ids, tok_domains=sub_doms)
+                            with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                                y_c = _run_layer_batched(layer_mod, l, chunk_hist, app_idx, record_routes=True,
+                                                         tok_ids=sub_ids, tok_domains=sub_doms)
                             del layer_mod
                         if ex_last_use.get(app_idx + 1, -1) > app_idx:
                             chunk_hist[app_idx + 1] = y_c
@@ -1445,19 +1230,16 @@ def run_auto_sensitivity(
 
         regimes = _layer_regimes(n_layers, arch, loop_passes=loop_passes)
         anchor_layers = _select_anchor_layers(n_layers, loop_passes=loop_passes, regimes=regimes)
+        direct_layers = {l for l in ((0, 1, n_layers - 1) if is_2pt else (0, 1)) if 0 <= l < n_layers}
         by_layer: dict[int, list[automap.AllocUnit]] = {}
         for u in units:
             by_layer.setdefault(u.layer, []).append(u)
         my_layers, my_anchor_layers, my_direct_uids, head_shard = _assign_shard_work(
-            n_layers, units, anchor_layers, {0, 1}, shard_idx, num_shards, schedule=sched, return_head_shard=True,
+            n_layers, units, anchor_layers, direct_layers, shard_idx, num_shards, schedule=sched, return_head_shard=True,
         )
         my_layers_set = set(my_layers)
 
-        unit_iso_sq_by_domain: dict[str, dict[str, list[float]]] = {d: {} for d in domains}
-        layer_iso_sq_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
-        layer_map_kl_by_domain: dict[str, dict[int, float]] = {d: {} for d in domains}
-        sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] = {d: {"attn": {}, "mlp": {}} for d in domains}
-        direct_unit_kl_by_domain: dict[str, dict[str, float]] = {d: {} for d in domains}
+        probes = {pt: _empty_probe_state(domains, group_names) for pt in probe_tags}
 
         spill_dir, hist_dir = out_path / f".sens_spill_s{shard_idx}", out_path / f".sens_hist_s{shard_idx}"
         raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
@@ -1472,9 +1254,21 @@ def run_auto_sensitivity(
         q_cache_cap_bytes = max(2 << 30, (16 << 30) // max(1, num_shards))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
 
+        def _qcache_key(pid: int, pt: str) -> int:
+            return (pid << 1) | (1 if pt == "hi" else 0)
+
+        def _standin_param(W: torch.Tensor, u: automap.AllocUnit, u_seed: int, idx_p: int, pt: str):
+            if pt == "legacy":
+                return _rotated_standin_detail(W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev)
+            _sname, qmax, clip_sigma = _probe_spec_for_unit(u.role, pt, probe_pair)
+            return _rotated_standin_detail(
+                W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                qmax=qmax, clip_sigma=clip_sigma,
+            )
+
         def _apply_whole_layer_quant_inplace(
             layer_mod, l: int, layer_pfx: str, layer_units: list[automap.AllocUnit], *,
-            q_cache: _TensorSpillStore | None = None, skip_pids: set[int] | None = None,
+            pt: str = "legacy", q_cache: _TensorSpillStore | None = None, skip_pids: set[int] | None = None,
             matched_by_uid: dict[str, list[torch.nn.Parameter]] | None = None, store_in_qcache: bool = False,
         ) -> None:
             seen_pids: set[int] = set()
@@ -1486,14 +1280,15 @@ def run_auto_sensitivity(
                     if pid in seen_pids or (skip_pids is not None and pid in skip_pids):
                         continue
                     seen_pids.add(pid)
-                    if q_cache is not None and (cached_q := q_cache.get(pid, p.device)) is not None:
+                    qkey = _qcache_key(pid, pt)
+                    if q_cache is not None and (cached_q := q_cache.get(qkey, p.device)) is not None:
                         p.data.copy_(cached_q)
                         del cached_q
                         continue
-                    q_w, _e, _n, _pe = _rotated_standin_detail(p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev)
+                    q_w, _e, _n, _pe = _standin_param(p.data, u, u_seed, idx_p, pt)
                     p.data.copy_(q_w)
                     if store_in_qcache and q_cache is not None:
-                        q_cache.put(pid, q_w, first_wins=True)
+                        q_cache.put(qkey, q_w, first_wins=True)
                     del q_w
 
         def _probe_layer(
@@ -1501,23 +1296,18 @@ def run_auto_sensitivity(
             attn_memo: _AttnMemo | None, *, need_iso: bool, need_direct_here: list[automap.AllocUnit],
             need_anchor_here: bool, emit_stream: Callable,
         ) -> None:
-            """Unified per-layer unit/submap/whole-layer perturbation engine (non-looped and looped)."""
+            """Unified per-layer unit/submap/whole-layer perturbation engine (1-pt & 2-pt, non-looped & looped)."""
             layer_units, layer_pfx = by_layer.get(l, []), arch.layer_prefix(l)
             need_whole = bool(need_iso or need_anchor_here)
             units_to_probe = layer_units if need_iso else need_direct_here
-            attn_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "attn"]
-            mlp_sub_units = [u for u in layer_units if _sublayer_of_role(u.role) == "mlp"]
-            need_submap = bool(need_anchor_here and attn_sub_units and mlp_sub_units)
+            grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+            nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if grp_fn(u) == g])]
+            need_submap = bool(need_anchor_here and len(nonempty_grps) >= 2)
             matched_by_uid = {u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st)
-                              for u in (layer_units if (need_iso or need_submap) else units_to_probe)}
-            probe_order, keep_last_inplace = _order_probe_units(
-                units_to_probe, matched_by_uid, need_iso, need_whole, allow_keep_last=not need_submap
-            )
+                              for u in (layer_units if (need_iso or need_submap or need_whole) else units_to_probe)}
             q_cache = (_TensorSpillStore(spill_dir / f"qcache_l{l}", q_cache_cap_bytes, prefix="q",
                                          vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0))
-                       if (need_whole and (probe_order or need_submap)) else None)
-            already_q_pids: set[int] = set()
-            single_unit_y_q: torch.Tensor | None = None
+                       if (need_whole and (units_to_probe or need_submap)) else None)
             y0_norms = {a_i: y0.float().reshape(B, -1).norm(dim=-1).clamp_min(1e-12) for a_i, y0 in y0_by_app.items()} if need_iso else {}
 
             def _add_iso_sq(accum: torch.Tensor, y_q: torch.Tensor, app_idx: int, err_label: str) -> None:
@@ -1527,117 +1317,142 @@ def run_auto_sensitivity(
                 accum += iso_app.pow(2)
 
             try:
-                for idx_u, u in enumerate(probe_order):
-                    is_last_keep = keep_last_inplace and (idx_u == len(probe_order) - 1)
-                    params = matched_by_uid[u.uid]
-                    want_re = bool(need_iso and is_moe and n_experts > 0 and u.role == "experts")
-                    saved = None if is_last_keep else _save_params(params, dev)
-                    orig_re_w = (saved[0] if (want_re and saved is not None and len(saved) == 1)
-                                 else (_save_params(params, dev)[0] if (want_re and len(params) == 1) else None))
-                    tot_err_sq = tot_norm_sq = 0.0
-                    u_seed = _unit_seed(u.uid, seed)
-                    for idx_p, p in enumerate(params):
-                        q_w, err_sq, norm_sq, per_exp_err = _rotated_standin_detail(
-                            p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
-                        )
-                        p.data.copy_(q_w)
-                        if q_cache is not None and not is_last_keep:
-                            q_cache.put(id(p), q_w, first_wins=True)
-                        if is_last_keep:
-                            already_q_pids.add(id(p))
-                        del q_w
-                        tot_err_sq += err_sq
-                        tot_norm_sq += norm_sq
-                        if need_iso and u.role == "experts" and per_exp_err is not None and len(per_exp_err) == n_experts:
-                            expert_errors[u.uid] = per_exp_err
+                for pt_idx, pt in enumerate(probe_tags):
+                    is_last_pt = pt_idx == len(probe_tags) - 1
+                    ps = probes[pt]
+                    want_re_pt = pt in ("legacy", "hi")
+                    single_grp_by_uid = {us[0].uid: g for g, us in nonempty_grps if len(us) == 1} if (is_2pt and need_submap) else {}
+                    emitted_sub_grps: set[str] = set()
+                    probe_order, keep_last_inplace = _order_probe_units(
+                        units_to_probe, matched_by_uid, need_iso, need_whole, allow_keep_last=(not need_submap and is_last_pt),
+                    )
+                    already_q_pids: set[int] = set()
+                    single_unit_y_q: torch.Tensor | None = None
 
-                    ex_mod = (arch.experts(layer_mod) if hasattr(arch, "experts") else None) if (want_re and orig_re_w is not None and len(params) == 1 and params[0].ndim == 3) else None
-                    re_ctx = ({"ex_mod": ex_mod, "kind": "down" if u.uid.endswith(".down") else "gate_up", "orig_w": orig_re_w,
-                               "e_acc": torch.zeros((n_experts, n_doms), dtype=torch.float64, device=dev),
-                               "c_acc": torch.zeros((n_experts, n_doms), dtype=torch.int64, device=dev) if l not in re_counts_done_layers else None}
-                              if ex_mod is not None else None)
-                    pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(params)
-                    iso_sq_accum = torch.zeros(B, dtype=torch.float64)
-                    first_y_q: torch.Tensor | None = None
-                    for app_idx in (l_apps if need_iso else [l_apps[0]]):
-                        a_mode = ("replay" if (pure_mlp and attn_memo.has_app(app_idx))
-                                  else ("record" if (pure_mlp and attn_memo.can_record(app_idx)) else "off"))
-                        y_q = _run_layer_batched(layer_mod, l, hist_map, app_idx, record_routes=False,
-                                                 attn_memo=attn_memo if pure_mlp else None, attn_mode=a_mode, routed_energy_ctx=re_ctx)
-                        first_y_q = y_q if first_y_q is None else first_y_q
-                        if need_iso:
-                            _add_iso_sq(iso_sq_accum, y_q, app_idx, f"isolated error on {u.uid}")
-                        if y_q is not first_y_q:
-                            del y_q
-                    if re_ctx is not None:
-                        if not bool(torch.isfinite(re_ctx["e_acc"]).all()):
-                            raise AutoSensitivityError(f"non-finite routed output-perturbation energy on {u.uid}")
-                        for mat, sec, cast in ((re_ctx["e_acc"], str(re_ctx["kind"]), float), (re_ctx["c_acc"], "counts", int)):
-                            if mat is not None:
-                                m_list = mat.detach().cpu().tolist()
-                                for di, d in enumerate(domains):
-                                    routed_energy[sec][d][str(l)] = [cast(m_list[e_i][di]) for e_i in range(n_experts)]
-                                if sec == "counts":
-                                    re_counts_done_layers.add(l)
-                    del re_ctx, orig_re_w
-                    if need_iso:
-                        iso_sq_per_row = (iso_sq_accum / float(len(l_apps))).tolist()
-                        frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else WIDTH_MSE["t5"]
-                        for d, r_idxs in dom_rows.items():
-                            unit_iso_sq_by_domain[d][u.uid] = [sum(iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs)), frob_mse]
-                    if u.uid in my_direct_uids and first_y_q is not None:
-                        emit_stream("direct", u.uid, first_y_q, l=l, start_app=l_apps[0], unit=u)
-                    if is_last_keep and len(layer_units) == 1 and len(l_apps) == 1:
-                        single_unit_y_q = first_y_q
-                    else:
-                        del first_y_q
-                    if saved is not None:
-                        _restore_params(params, saved, dev)
-                        del saved
+                    for idx_u, u in enumerate(probe_order):
+                        is_last_keep = keep_last_inplace and (idx_u == len(probe_order) - 1)
+                        params = matched_by_uid[u.uid]
+                        want_re = bool(want_re_pt and need_iso and is_moe and n_experts > 0 and u.role == "experts")
+                        saved = None if is_last_keep else _save_params(params, dev)
+                        orig_re_w = (saved[0] if (want_re and saved is not None and len(saved) == 1)
+                                     else (_save_params(params, dev)[0] if (want_re and len(params) == 1) else None))
+                        tot_err_sq = tot_norm_sq = 0.0
+                        u_seed = _unit_seed(u.uid, seed)
+                        for idx_p, p in enumerate(params):
+                            q_w, err_sq, norm_sq, per_exp_err = _standin_param(p.data, u, u_seed, idx_p, pt)
+                            p.data.copy_(q_w)
+                            if q_cache is not None and not is_last_keep:
+                                q_cache.put(_qcache_key(id(p), pt), q_w, first_wins=True)
+                            if is_last_keep:
+                                already_q_pids.add(id(p))
+                            del q_w
+                            tot_err_sq += err_sq
+                            tot_norm_sq += norm_sq
+                            if want_re_pt and need_iso and u.role == "experts" and per_exp_err is not None and len(per_exp_err) == n_experts:
+                                expert_errors[u.uid] = per_exp_err
 
-                if need_whole:
-                    first_layer_y_q: torch.Tensor | None = None
-                    layer_iso_sq_accum = torch.zeros(B, dtype=torch.float64)
-                    if single_unit_y_q is not None:
-                        first_layer_y_q, single_unit_y_q = single_unit_y_q, None
-                        if need_iso:
-                            _add_iso_sq(layer_iso_sq_accum, first_layer_y_q, l_apps[0], f"whole-layer isolated error on layer {l}")
-                    else:
-                        if need_submap:
-                            mlp_params_all = [p for u_m in mlp_sub_units for p in matched_by_uid[u_m.uid]]
-                            saved_mlp = _save_params(mlp_params_all, dev)
-                            _apply_whole_layer_quant_inplace(layer_mod, l, layer_pfx, mlp_sub_units, q_cache=q_cache,
-                                                             skip_pids=already_q_pids, matched_by_uid=matched_by_uid, store_in_qcache=True)
-                            all_pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(mlp_params_all)
-                            emit_stream("submap", (l, "mlp"), _run_layer_batched(
-                                layer_mod, l, hist_map, l_apps[0], record_routes=False, attn_memo=attn_memo if all_pure_mlp else None,
-                                attn_mode="replay" if (all_pure_mlp and attn_memo.has_app(l_apps[0])) else "off",
-                            ), l=l, start_app=l_apps[0], sublayer="mlp")
-                            _restore_params(mlp_params_all, saved_mlp, dev)
-                            del saved_mlp
-                            _apply_whole_layer_quant_inplace(layer_mod, l, layer_pfx, attn_sub_units, q_cache=q_cache,
-                                                             skip_pids=already_q_pids, matched_by_uid=matched_by_uid, store_in_qcache=True)
-                            emit_stream("submap", (l, "attn"), _run_layer_batched(layer_mod, l, hist_map, l_apps[0], record_routes=False),
-                                        l=l, start_app=l_apps[0], sublayer="attn")
-                            _apply_whole_layer_quant_inplace(layer_mod, l, layer_pfx, mlp_sub_units, q_cache=q_cache,
-                                                             skip_pids=already_q_pids, matched_by_uid=matched_by_uid)
-                        else:
-                            _apply_whole_layer_quant_inplace(layer_mod, l, layer_pfx, layer_units, q_cache=q_cache,
-                                                             skip_pids=already_q_pids, matched_by_uid=matched_by_uid)
+                        ex_mod = (arch.experts(layer_mod) if hasattr(arch, "experts") else None) if (want_re and orig_re_w is not None and len(params) == 1 and params[0].ndim == 3) else None
+                        re_ctx = ({"ex_mod": ex_mod, "kind": "down" if u.uid.endswith(".down") else "gate_up", "orig_w": orig_re_w,
+                                   "e_acc": torch.zeros((n_experts, n_doms), dtype=torch.float64, device=dev),
+                                   "c_acc": torch.zeros((n_experts, n_doms), dtype=torch.int64, device=dev) if l not in re_counts_done_layers else None}
+                                  if ex_mod is not None else None)
+                        pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(params)
+                        iso_sq_accum = torch.zeros(B, dtype=torch.float64)
+                        first_y_q: torch.Tensor | None = None
                         for app_idx in (l_apps if need_iso else [l_apps[0]]):
-                            y_ql = _run_layer_batched(layer_mod, l, hist_map, app_idx, record_routes=False)
-                            first_layer_y_q = y_ql if first_layer_y_q is None else first_layer_y_q
+                            a_mode = ("replay" if (pure_mlp and attn_memo.has_app(app_idx))
+                                      else ("record" if (pure_mlp and attn_memo.can_record(app_idx)) else "off"))
+                            y_q = _run_layer_batched(layer_mod, l, hist_map, app_idx, record_routes=False,
+                                                     attn_memo=attn_memo if pure_mlp else None, attn_mode=a_mode, routed_energy_ctx=re_ctx)
+                            first_y_q = y_q if first_y_q is None else first_y_q
                             if need_iso:
-                                _add_iso_sq(layer_iso_sq_accum, y_ql, app_idx, f"whole-layer isolated error on layer {l}")
-                            if y_ql is not first_layer_y_q:
-                                del y_ql
-                    if need_iso:
-                        layer_iso_sq_per_row = (layer_iso_sq_accum / float(len(l_apps))).tolist()
-                        for d, r_idxs in dom_rows.items():
-                            layer_iso_sq_by_domain[d][l] = sum(layer_iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs))
-                    if need_anchor_here and first_layer_y_q is not None:
-                        emit_stream("map", l, first_layer_y_q, l=l, start_app=l_apps[0])
-                    del first_layer_y_q
+                                _add_iso_sq(iso_sq_accum, y_q, app_idx, f"isolated error on {u.uid}")
+                            if y_q is not first_y_q:
+                                del y_q
+                        if re_ctx is not None:
+                            if not bool(torch.isfinite(re_ctx["e_acc"]).all()):
+                                raise AutoSensitivityError(f"non-finite routed output-perturbation energy on {u.uid}")
+                            for mat, sec, cast in ((re_ctx["e_acc"], str(re_ctx["kind"]), float), (re_ctx["c_acc"], "counts", int)):
+                                if mat is not None:
+                                    m_list = mat.detach().cpu().tolist()
+                                    for di, d in enumerate(domains):
+                                        routed_energy[sec][d][str(l)] = [cast(m_list[e_i][di]) for e_i in range(n_experts)]
+                                    if sec == "counts":
+                                        re_counts_done_layers.add(l)
+                        del re_ctx, orig_re_w
+                        if need_iso:
+                            iso_sq_per_row = (iso_sq_accum / float(len(l_apps))).tolist()
+                            def_mse = WIDTH_MSE["2.5"] if pt == "lo" else WIDTH_MSE["t5"]
+                            frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else def_mse
+                            for d, r_idxs in dom_rows.items():
+                                ps["unit_iso_sq_by_domain"][d][u.uid] = [sum(iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs)), frob_mse]
+                        sg_name = single_grp_by_uid.get(u.uid)
+                        if u.uid in my_direct_uids and first_y_q is not None:
+                            emit_stream("direct", u.uid, first_y_q, pt=pt, l=l, start_app=l_apps[0], unit=u,
+                                        also_submap=(l, sg_name) if sg_name else None)
+                            if sg_name is not None:
+                                emitted_sub_grps.add(sg_name)
+                        elif sg_name is not None and first_y_q is not None:
+                            emit_stream("submap", (l, sg_name), first_y_q, pt=pt, l=l, start_app=l_apps[0], sublayer=sg_name)
+                            emitted_sub_grps.add(sg_name)
+                        if is_last_keep and len(layer_units) == 1 and len(l_apps) == 1:
+                            single_unit_y_q = first_y_q
+                        else:
+                            del first_y_q
+                        if saved is not None:
+                            _restore_params(params, saved, dev)
+                            del saved
+
+                    if need_whole:
+                        first_layer_y_q: torch.Tensor | None = None
+                        layer_iso_sq_accum = torch.zeros(B, dtype=torch.float64)
+                        if single_unit_y_q is not None:
+                            first_layer_y_q, single_unit_y_q = single_unit_y_q, None
+                            if need_iso:
+                                _add_iso_sq(layer_iso_sq_accum, first_layer_y_q, l_apps[0], f"whole-layer isolated error on layer {l}")
+                        else:
+                            if need_submap:
+                                for g_name, g_units in nonempty_grps:
+                                    if g_name in emitted_sub_grps:
+                                        continue
+                                    g_params = [p for ug in g_units for p in matched_by_uid[ug.uid]]
+                                    saved_g = _save_params(g_params, dev)
+                                    _apply_whole_layer_quant_inplace(
+                                        layer_mod, l, layer_pfx, g_units, pt=pt, q_cache=q_cache,
+                                        skip_pids=already_q_pids, matched_by_uid=matched_by_uid, store_in_qcache=True,
+                                    )
+                                    g_pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(g_params)
+                                    emit_stream("submap", (l, g_name), _run_layer_batched(
+                                        layer_mod, l, hist_map, l_apps[0], record_routes=False,
+                                        attn_memo=attn_memo if g_pure_mlp else None,
+                                        attn_mode="replay" if (g_pure_mlp and attn_memo.has_app(l_apps[0])) else "off",
+                                    ), pt=pt, l=l, start_app=l_apps[0], sublayer=g_name)
+                                    _restore_params(g_params, saved_g, dev)
+                                    del saved_g
+                            need_restore_whole = not is_last_pt
+                            all_params = [p for ua in layer_units for p in matched_by_uid[ua.uid]] if need_restore_whole else []
+                            saved_all = _save_params(all_params, dev) if need_restore_whole else None
+                            _apply_whole_layer_quant_inplace(
+                                layer_mod, l, layer_pfx, layer_units, pt=pt, q_cache=q_cache,
+                                skip_pids=already_q_pids, matched_by_uid=matched_by_uid,
+                            )
+                            for app_idx in (l_apps if need_iso else [l_apps[0]]):
+                                y_ql = _run_layer_batched(layer_mod, l, hist_map, app_idx, record_routes=False)
+                                first_layer_y_q = y_ql if first_layer_y_q is None else first_layer_y_q
+                                if need_iso:
+                                    _add_iso_sq(layer_iso_sq_accum, y_ql, app_idx, f"whole-layer isolated error on layer {l}")
+                                if y_ql is not first_layer_y_q:
+                                    del y_ql
+                            if saved_all is not None:
+                                _restore_params(all_params, saved_all, dev)
+                                del saved_all
+                        if need_iso:
+                            layer_iso_sq_per_row = (layer_iso_sq_accum / float(len(l_apps))).tolist()
+                            for d, r_idxs in dom_rows.items():
+                                ps["layer_iso_sq_by_domain"][d][l] = sum(layer_iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs))
+                        if need_anchor_here and first_layer_y_q is not None:
+                            emit_stream("map", l, first_layer_y_q, pt=pt, l=l, start_app=l_apps[0])
+                        del first_layer_y_q
             finally:
                 if q_cache is not None:
                     q_cache.clear()
@@ -1680,7 +1495,7 @@ def run_auto_sensitivity(
                                      for r0 in range(0, B, row_bs) for eb in (arch.embed(ids[r0:min(B, r0 + row_bs)]),)], dim=0)
             if write_clean_cache and cache_path is not None:
                 clean_entries_written["0"] = _write_clean_bin(cache_path, "h000.bin", h_embed_cpu)
-        final_eval_items: list[tuple[str, int | str, torch.Tensor]] = []
+        final_eval_items: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]] = []
 
         if not is_looped and not has_history:
             fused_streams: list[list[Any]] = []
@@ -1701,8 +1516,8 @@ def run_auto_sensitivity(
                         defer_extra_routes = True
             del h_embed_cpu
 
-            def _emit_fused(kind, key, tensor, **_kw):
-                fused_streams.append([kind, key, streams.alloc_slot(tensor)])
+            def _emit_fused(kind, key, tensor, *, pt="legacy", also_submap=None, **_kw):
+                fused_streams.append([pt, kind, key, streams.alloc_slot(tensor), also_submap])
 
             for pos_l, l in enumerate(layers_to_run):
                 nxt_l = layers_to_run[pos_l + 1] if pos_l + 1 < len(layers_to_run) else None
@@ -1718,22 +1533,23 @@ def run_auto_sensitivity(
                     want_pin = dev.type == "cuda" and (clean_reader is not None or need_iso or need_direct_here or need_anchor_here)
                     h_cur_run = (h_cur_cpu.to(dev, dtype) if (want_pin and int(h_cur_cpu.numel()) * int(h_cur_cpu.element_size())
                                  <= min(512 << 20, _vram_budget_bytes(dev, reserve_gib=4.0))) else h_cur_cpu)
-                    if clean_reader is None:
-                        h_out_cpu = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=need_clean_routes,
-                                                       attn_memo=attn_memo, attn_mode="record" if attn_memo is not None else "off")
-                        if write_clean_cache and cache_path is not None:
-                            clean_entries_written[str(l + 1)] = _write_clean_bin(cache_path, f"h{l + 1:03d}.bin", h_out_cpu)
-                        if h_extra_cpu is not None and extra_route_ids is not None:
-                            h_extra_cpu = _run_layer_batched(layer_mod, l, {l: h_extra_cpu}, l, record_routes=True,
-                                                             tok_ids=extra_route_ids, tok_domains=extra_route_domains)
-                    for st_item in fused_streams:
-                        cur_h = streams.get_full(st_item[2], drop_cache=True)
-                        streams.put(st_item[2], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
-                        del cur_h
-                    if need_iso or need_direct_here or need_anchor_here:
-                        _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
-                                     need_iso=need_iso, need_direct_here=need_direct_here,
-                                     need_anchor_here=need_anchor_here, emit_stream=_emit_fused)
+                    with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                        if clean_reader is None:
+                            h_out_cpu = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=need_clean_routes,
+                                                           attn_memo=attn_memo, attn_mode="record" if attn_memo is not None else "off")
+                            if write_clean_cache and cache_path is not None:
+                                clean_entries_written[str(l + 1)] = _write_clean_bin(cache_path, f"h{l + 1:03d}.bin", h_out_cpu)
+                            if h_extra_cpu is not None and extra_route_ids is not None:
+                                h_extra_cpu = _run_layer_batched(layer_mod, l, {l: h_extra_cpu}, l, record_routes=True,
+                                                                 tok_ids=extra_route_ids, tok_domains=extra_route_domains)
+                        for st_item in fused_streams:
+                            cur_h = streams.get_full(st_item[3], drop_cache=True)
+                            streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
+                            del cur_h
+                        if need_iso or need_direct_here or need_anchor_here:
+                            _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
+                                         need_iso=need_iso, need_direct_here=need_direct_here,
+                                         need_anchor_here=need_anchor_here, emit_stream=_emit_fused)
                     del h_cur_run, layer_mod
                     h_cur_cpu = None if clean_reader is not None else h_out_cpu
                     del h_out_cpu
@@ -1746,9 +1562,9 @@ def run_auto_sensitivity(
             del h_cur_cpu
             if early_ret is not None:
                 return early_ret
-            for kind, key, slot in fused_streams:
+            for pt, kind, key, slot, also_submap in fused_streams:
                 end_h = streams.get_full(slot, drop_cache=True)
-                final_eval_items.append((kind, key, _final_norm_from_hist({len(sched): end_h})))
+                final_eval_items.append((pt, kind, key, _final_norm_from_hist({len(sched): end_h}), also_submap))
                 del end_h
                 streams.pop(slot)
             fused_streams.clear()
@@ -1764,7 +1580,8 @@ def run_auto_sensitivity(
                     nxt_l = sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None
                     with _ple_ctx([l]):
                         layer_mod = prefetcher.build(l, nxt_l)
-                        y_clean = _run_layer_batched(layer_mod, l, hist_store, app_idx, record_routes=need_clean_routes)
+                        with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                            y_clean = _run_layer_batched(layer_mod, l, hist_store, app_idx, record_routes=need_clean_routes)
                         hist_store.put(app_idx + 1, y_clean)
                         if write_clean_cache and cache_path is not None:
                             clean_entries_written[str(app_idx + 1)] = _write_clean_bin(cache_path, f"h{app_idx + 1:03d}.bin", y_clean)
@@ -1781,9 +1598,9 @@ def run_auto_sensitivity(
             layers_to_visit = sorted(my_layers_set | my_anchor_layers | {u.layer for u in units if u.uid in my_direct_uids})
             looped_streams: list[dict[str, Any]] = []
 
-            def _emit_looped(kind, key, tensor, *, l, start_app, unit=None, sublayer=None):
-                entry = {"kind": kind, "key": key, "layer": l, "unit": unit, "start_app": start_app,
-                         "overrides": {start_app + 1: streams.alloc_slot(tensor)}}
+            def _emit_looped(kind, key, tensor, *, pt="legacy", l, start_app, unit=None, sublayer=None, also_submap=None):
+                entry = {"pt": pt, "kind": kind, "key": key, "layer": l, "unit": unit, "start_app": start_app,
+                         "also_submap": also_submap, "overrides": {start_app + 1: streams.alloc_slot(tensor)}}
                 if sublayer is not None:
                     entry["sublayer"] = sublayer
                 looped_streams.append(entry)
@@ -1797,9 +1614,10 @@ def run_auto_sensitivity(
                     need_direct_here = [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
                     y0_by_app = {a_i: hist_store.get_full(a_i + 1) for a_i in l_apps} if need_iso else {}
                     attn_memo = _AttnMemo(layer_mod, dev=dev) if (need_iso or need_direct_here) else None
-                    _probe_layer(layer_mod, l, l_apps, hist_store, y0_by_app, attn_memo,
-                                 need_iso=need_iso, need_direct_here=need_direct_here,
-                                 need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_looped)
+                    with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                        _probe_layer(layer_mod, l, l_apps, hist_store, y0_by_app, attn_memo,
+                                     need_iso=need_iso, need_direct_here=need_direct_here,
+                                     need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_looped)
                     del layer_mod, y0_by_app
                 _free_mem(dev)
 
@@ -1811,41 +1629,50 @@ def run_auto_sensitivity(
 
                 min_start = min(int(s["start_app"]) for s in looped_streams)
                 active_apps = [a2 for a2 in range(min_start + 1, len(sched)) if any(int(s["start_app"]) < a2 for s in looped_streams)]
+                grp_fn_l = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
                 for pos_a, app2 in enumerate(active_apps):
                     l2 = sched[app2][0]
                     nxt_l2 = sched[active_apps[pos_a + 1]][0] if pos_a + 1 < len(active_apps) else None
                     active = [s for s in looped_streams if int(s["start_app"]) < app2]
                     with _ple_ctx([l2]):
                         lm2, lpfx2 = prefetcher.build(l2, nxt_l2), arch.layer_prefix(l2)
-                        for s in active:
-                            if int(s["layer"]) != l2:
-                                _adv(s, lm2, l2, app2)
-                        same_l = [s for s in active if int(s["layer"]) == l2]
-                        for target_units, grp, restore in (
-                            [([s["unit"]], [s], True) for s in same_l if s["kind"] == "direct"]
-                            + [([u for u in by_layer.get(l2, []) if _sublayer_of_role(u.role) == sb],
-                                [s for s in same_l if s["kind"] == "submap" and s.get("sublayer") == sb], True)
-                               for sb in ("mlp", "attn")]
-                            + [(by_layer.get(l2, []), [s for s in same_l if s["kind"] == "map"], False)]
-                        ):
-                            if not grp:
-                                continue
-                            t_params = [p for u in target_units for p in _match_unit_params(lm2, l2, lpfx2, u, st=st)] if restore else []
-                            saved_t = _save_params(t_params, dev) if restore else None
-                            _apply_whole_layer_quant_inplace(lm2, l2, lpfx2, target_units)
-                            for s in grp:
-                                _adv(s, lm2, l2, app2)
-                            if saved_t is not None:
-                                _restore_params(t_params, saved_t, dev)
-                                del saved_t
-                    del lm2
+                        with a8_layer_context(lm2, arch, l2, seed, device=dev, enabled=use_a8):
+                            for s in active:
+                                if int(s["layer"]) != l2:
+                                    _adv(s, lm2, l2, app2)
+                            same_l = [s for s in active if int(s["layer"]) == l2]
+                            for pt in probe_tags:
+                                same_pt = [s for s in same_l if s["pt"] == pt]
+                                if not same_pt:
+                                    continue
+                                for target_units, grp in (
+                                    [([s["unit"]], [s]) for s in same_pt if s["kind"] == "direct"]
+                                    + [([u for u in by_layer.get(l2, []) if grp_fn_l(u) == sb],
+                                        [s for s in same_pt if s["kind"] == "submap" and s.get("sublayer") == sb])
+                                       for sb in sub_order]
+                                    + [(by_layer.get(l2, []), [s for s in same_pt if s["kind"] == "map"])]
+                                ):
+                                    if not grp:
+                                        continue
+                                    t_params = [p for u in target_units for p in _match_unit_params(lm2, l2, lpfx2, u, st=st)]
+                                    saved_t = _save_params(t_params, dev)
+                                    _apply_whole_layer_quant_inplace(lm2, l2, lpfx2, target_units, pt=pt)
+                                    for s in grp:
+                                        _adv(s, lm2, l2, app2)
+                                    _restore_params(t_params, saved_t, dev)
+                                    del saved_t
+                        del lm2
                     for s in active:
                         ov = s["overrides"]
                         for jk in [jk for jk in ov if last_use.get(int(jk), -1) <= app2]:
                             streams.pop(ov.pop(jk))
                     _free_mem(dev)
                 for s in looped_streams:
-                    final_eval_items.append((s["kind"], s["key"], _final_norm_from_hist(_OverlayHist(hist_store, s["overrides"], _stream_slice))))
+                    final_eval_items.append((
+                        s["pt"], s["kind"], s["key"],
+                        _final_norm_from_hist(_OverlayHist(hist_store, s["overrides"], _stream_slice)),
+                        s.get("also_submap"),
+                    ))
                     for slot in s["overrides"].values():
                         streams.pop(slot)
                     s["overrides"].clear()
@@ -1857,16 +1684,23 @@ def run_auto_sensitivity(
 
         need_head_curve = lm_head_unit is not None and shard_idx == head_shard
         W_head_dev = arch.head_weight().detach().to(dev, dtype) if (final_eval_items or need_head_curve) else None
+        head_u = head_a8_rht(int(W_head_dev.shape[1]), seed, dev) if (use_a8 and W_head_dev is not None) else None
         if final_eval_items and W_head_dev is not None:
-            for (kind, key, _hn), kl_rows in zip(final_eval_items, _stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, [it[2] for it in final_eval_items], dev, dtype, mode="hidden")):
+            kl_batches = _stream_kl_batched(
+                arch, h_final_norm_cpu, W_head_dev, [it[3] for it in final_eval_items], dev, dtype, mode="hidden", head_u=head_u,
+            )
+            for (pt, kind, key, _hn, also_submap), kl_rows in zip(final_eval_items, kl_batches):
+                ps = probes[pt]
                 for d, r_idxs in dom_rows.items():
                     d_kl = sum(kl_rows[r] for r in r_idxs) / float(len(r_idxs))
                     if kind == "map":
-                        layer_map_kl_by_domain[d][int(key)] = max(d_kl, 1e-12)
+                        ps["layer_map_kl_by_domain"][d][int(key)] = max(d_kl, 1e-12)
                     elif kind == "submap":
-                        sublayer_map_kl_by_domain[d][str(key[1])][int(key[0])] = max(d_kl, 1e-12)
+                        ps["sublayer_map_kl_by_domain"][d][str(key[1])][int(key[0])] = max(d_kl, 1e-12)
                     else:
-                        direct_unit_kl_by_domain[d][str(key)] = max(d_kl, 0.0)
+                        ps["direct_unit_kl_by_domain"][d][str(key)] = max(d_kl, 0.0)
+                        if also_submap is not None:
+                            ps["sublayer_map_kl_by_domain"][d][str(also_submap[1])][int(also_submap[0])] = max(d_kl, 1e-12)
             final_eval_items.clear()
 
         head_curve_by_domain: dict[str, dict[str, float]] | None = None
@@ -1874,15 +1708,15 @@ def run_auto_sensitivity(
             head_curve_by_domain, h_seed = {}, _unit_seed("head", seed)
             head_bytes = int(W_head_dev.numel()) * int(W_head_dev.element_size())
             if dev.type != "cuda" or _vram_budget_bytes(dev, reserve_gib=3.0) >= 3 * head_bytes:
-                W_qs = [_rotated_standin(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
+                W_qs = [_rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
                         for b_h, off_h in ((6, 0), (8, 101))]
-                kl6_rows, kl8_rows = _stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head")
+                kl6_rows, kl8_rows = _stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u)
                 del W_qs
             else:
                 res_h = []
                 for b_h, off_h in ((6, 0), (8, 101)):
-                    W_q, _ = _rotated_standin(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)
-                    res_h.append(_stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head")[0])
+                    W_q = _rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
+                    res_h.append(_stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u)[0])
                     del W_q
                     _free_mem(dev)
                 kl6_rows, kl8_rows = res_h
@@ -1912,32 +1746,41 @@ def run_auto_sensitivity(
         _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
     units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in units]
     out_path.mkdir(parents=True, exist_ok=True)
-    has_sub_maps = any(bool(sublayer_map_kl_by_domain[d][sb]) for d in domains for sb in ("attn", "mlp"))
     has_routed_energy = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
 
     if num_shards > 1:
-        shard_doc = {
+        shard_doc: dict[str, Any] = {
             "format": SHARD_FORMAT, "model": str(model_path), "shard": int(shard_idx), "num_shards": int(num_shards),
-            "rows": int(B), "route_rows": int(eff_route_rows), "seq_len": int(S), "seed": int(seed),
-            "n_layers": int(n_layers), "domains": domains, "layer_regimes": regimes, "units_meta": units_meta,
-            "unit_iso_sq_by_domain": unit_iso_sq_by_domain,
-            "layer_iso_sq_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in layer_iso_sq_by_domain.items()},
-            "layer_map_kl_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in layer_map_kl_by_domain.items()},
-            "sublayer_map_kl_by_domain": {d: {sb: {str(k): v for k, v in sorted(m.items())} for sb, m in sm.items()}
-                                          for d, sm in sublayer_map_kl_by_domain.items()},
-            "direct_unit_kl_by_domain": direct_unit_kl_by_domain, "head_curve_by_domain": head_curve_by_domain,
+            "sensitivity_mode": sensitivity_mode, "rows": int(B), "route_rows": int(eff_route_rows), "seq_len": int(S),
+            "seed": int(seed), "n_layers": int(n_layers), "domains": domains, "layer_regimes": regimes,
+            "units_meta": units_meta, "head_curve_by_domain": head_curve_by_domain,
             "route_counts": route_counts or None, "expert_errors": expert_errors or None,
             "routed_energy": routed_energy if has_routed_energy else None,
         }
+        if is_2pt:
+            shard_doc["probe_pair"] = probe_pair
+            shard_doc["probes"] = {pt: _serialize_probe_state(probes[pt]) for pt in probe_tags}
+        else:
+            shard_doc.update(_serialize_probe_state(probes["legacy"]))
         return _write_sensitivity_json(out_path, shard_doc, f"shard_{shard_idx}_of_{num_shards}.json")
 
+    if is_2pt:
+        return _write_sensitivity_json(out_path, _assemble_sensitivity_doc_2pt(
+            model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
+            units_meta=units_meta, probes=probes, probe_pair=probe_pair, layer_regimes=regimes,
+            head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
+            expert_errors=expert_errors or None, route_rows=eff_route_rows,
+            routed_energy=routed_energy if has_routed_energy else None,
+        ))
+    ps_leg = probes["legacy"]
+    has_sub_maps = any(bool(ps_leg["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
     return _write_sensitivity_json(out_path, _assemble_sensitivity_doc(
         model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
-        units_meta=units_meta, unit_iso_sq_by_domain=unit_iso_sq_by_domain,
-        layer_iso_sq_by_domain=layer_iso_sq_by_domain, layer_map_kl_by_domain=layer_map_kl_by_domain,
-        direct_unit_kl_by_domain=direct_unit_kl_by_domain, layer_regimes=regimes,
+        units_meta=units_meta, unit_iso_sq_by_domain=ps_leg["unit_iso_sq_by_domain"],
+        layer_iso_sq_by_domain=ps_leg["layer_iso_sq_by_domain"], layer_map_kl_by_domain=ps_leg["layer_map_kl_by_domain"],
+        direct_unit_kl_by_domain=ps_leg["direct_unit_kl_by_domain"], layer_regimes=regimes,
         head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
-        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=sublayer_map_kl_by_domain if has_sub_maps else None,
+        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps_leg["sublayer_map_kl_by_domain"] if has_sub_maps else None,
         route_rows=eff_route_rows, routed_energy=routed_energy if has_routed_energy else None,
     ))
 
@@ -1955,6 +1798,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--route-rows", default="auto", metavar="auto|N",
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
+    p.add_argument("--sensitivity-mode", default=DEFAULT_SENSITIVITY_MODE, choices=list(SENSITIVITY_MODES),
+                   help=f"Sensitivity probe mode: 2pt-a8 (default) or 1pt-legacy (A/B validation)")
+    p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(PROBE_PAIRS),
+                   help=f"2-point low+high probe pair for 2pt-a8 mode (default: {DEFAULT_PROBE_PAIR})")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")
@@ -1980,6 +1827,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rows=a.max_rows, max_tokens=a.max_tokens, route_rows=a.route_rows, seed=a.seed,
             shard=a.shard, clean_cache_dir=a.clean_cache, clean_only=bool(a.clean_only),
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+            sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)
