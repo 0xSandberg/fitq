@@ -234,23 +234,38 @@ class ThreadLocalSlot:
             self._tls.val = prev
 
 
+def _is_prime_64(n: int) -> bool:
+    if n < 2:
+        return False
+    if n in (2, 3):
+        return True
+    if n % 2 == 0 or n % 3 == 0:
+        return False
+    d, s = n - 1, 0
+    while (d & 1) == 0:
+        d >>= 1
+        s += 1
+    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if a >= n:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
 def next_prime(start: int, seen: set[int]) -> int:
-    """Smallest odd prime >= ``start`` not already in ``seen``."""
-    n = max(3, int(start))
-    if n % 2 == 0:
-        n += 1
-    while True:
-        if n not in seen:
-            ok = True
-            d = 3
-            while d * d <= n:
-                if n % d == 0:
-                    ok = False
-                    break
-                d += 2
-            if ok:
-                return n
-        n += 2
+    """Smallest prime > ``start`` not already in ``seen``."""
+    cand = int(start) + 1
+    while not _is_prime_64(cand) or cand in seen:
+        cand += 1
+    return cand
 
 
 class HostTableCache:
@@ -765,19 +780,23 @@ def fill_module(
     extra_fp32: frozenset[str] = frozenset(),
     optional_zeros: tuple[str, ...] = (),
     plan_offload: bool = True,
+    pre_filled: set[str] | None = None,
+    offload_override: tuple[set[str], int | None] | None = None,
 ) -> tuple[nn.Module, set[str], int | None]:
     """Materialise meta-device module ``mod`` from ``raw`` with FP32 preservation, shape checks, and optional expert offload."""
     from fitq.format.blockfp_gpu import materialize_tensor
 
     offload_names: set[str] = set()
     chunk_size: int | None = None
-    if plan_offload:
+    if offload_override is not None:
+        offload_names, chunk_size = offload_override
+    elif plan_offload:
         offload_names, chunk_size = arch._plan_layer_offload(raw, where, prefix=expert_prefix)
     mod = mod.to(arch.dtype)
     params = dict(mod.named_parameters()) | dict(mod.named_buffers())
     caps = getattr(getattr(arch, "st", None), "caps", None)
     fp32_exact = (caps.fp32_params if caps is not None else frozenset()) | getattr(arch, "FP32_PARAMS", frozenset()) | extra_fp32
-    filled: set[str] = set()
+    filled: set[str] = set(pre_filled) if pre_filled else set()
     for name, t in raw.items():
         if name not in params:
             raise KeyError(f"{where}: checkpoint tensor {name} is not a parameter of {type(mod).__name__}")
@@ -800,3 +819,45 @@ def fill_module(
     refuse_empty_buffers(mod, where, filled)
     mod.eval().requires_grad_(False)
     return mod, offload_names, chunk_size
+
+
+def materialize_mxfp4_experts(
+    mx_exp: dict,
+    mod: nn.Module,
+    offload_names: set[str],
+    dev,
+    dtype: torch.dtype,
+    dequant_fn: Callable[[list[np.ndarray], list[np.ndarray]], torch.Tensor],
+    where: str,
+    *,
+    gu_name: str = "ffn.experts.gate_up_proj",
+    dn_name: str = "ffn.experts.down_proj",
+    inter_dim: int,
+    hidden_dim: int,
+    chunk_size: int = 16,
+) -> set[str]:
+    """Chunk-dequantize per-expert MXFP4 ``w1/w3/w2`` into fused ``gate_up_proj`` and ``down_proj``."""
+    params = dict(mod.named_parameters()) | dict(mod.named_buffers())
+    for pname in (gu_name, dn_name):
+        if pname not in params:
+            raise KeyError(f"{where}: checkpoint tensor {pname} is not a parameter of {type(mod).__name__}")
+    E, I, D = len(mx_exp["w2"]), int(inter_dim), int(hidden_dim)
+    if tuple(params[gu_name].shape) != (E, 2 * I, D):
+        raise ValueError(f"{where}: {gu_name} shape {(E, 2 * I, D)} != module {tuple(params[gu_name].shape)}")
+    if tuple(params[dn_name].shape) != (E, D, I):
+        raise ValueError(f"{where}: {dn_name} shape {(E, D, I)} != module {tuple(params[dn_name].shape)}")
+    gu_dev = torch.device("cpu") if gu_name in offload_names else dev
+    dn_dev = torch.device("cpu") if dn_name in offload_names else dev
+    gu_dst = torch.empty((E, 2 * I, D), device=gu_dev, dtype=dtype)
+    dn_dst = torch.empty((E, D, I), device=dn_dev, dtype=dtype)
+    for e0 in range(0, E, chunk_size):
+        e1 = min(E, e0 + chunk_size)
+        w1_b = dequant_fn([mx_exp["w1"][e][0] for e in range(e0, e1)], [mx_exp["w1"][e][1] for e in range(e0, e1)])
+        w3_b = dequant_fn([mx_exp["w3"][e][0] for e in range(e0, e1)], [mx_exp["w3"][e][1] for e in range(e0, e1)])
+        w2_b = dequant_fn([mx_exp["w2"][e][0] for e in range(e0, e1)], [mx_exp["w2"][e][1] for e in range(e0, e1)])
+        gu_dst[e0:e1, :I] = w1_b if w1_b.device == gu_dst.device else w1_b.to(gu_dev)
+        gu_dst[e0:e1, I:] = w3_b if w3_b.device == gu_dst.device else w3_b.to(gu_dev)
+        dn_dst[e0:e1] = w2_b if w2_b.device == dn_dst.device else w2_b.to(dn_dev)
+    set_module_tensor(mod, gu_name, gu_dst)
+    set_module_tensor(mod, dn_name, dn_dst)
+    return {gu_name, dn_name}
