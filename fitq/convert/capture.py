@@ -125,8 +125,14 @@ class HessianHooks:
         self._seen = []          # the last call's held inputs
 
     def result(self) -> dict:
-        return {"H": {k: (v / self.n[k]).float().cpu() for k, v in self.H.items()},
-                "leader": dict(self.leader), "n": dict(self.n), "n_tok": self.total_tokens()}
+        from fitq.convert.syrk import is_gram_psd
+
+        out_H = {}
+        for k, v in self.H.items():
+            h64 = v / self.n[k]
+            h32 = h64.float()
+            out_H[k] = (h32 if is_gram_psd(h32, 1e-3) else h64).cpu()
+        return {"H": out_H, "leader": dict(self.leader), "n": dict(self.n), "n_tok": self.total_tokens()}
 
 
 def merge_results(parts: list) -> dict:
@@ -154,7 +160,14 @@ def merge_results(parts: list) -> dict:
     for n in lins:
         leader[n] = next(m for m in lins if (m == n or (leader.get(m) == m and together(m, n))))
     leads = list(dict.fromkeys(leader.values()))
-    return {"H": {k: (S[k] / C[k]).float() for k in leads}, "leader": leader, "n": {k: C[k] for k in leads},
+    from fitq.convert.syrk import is_gram_psd
+
+    out_H = {}
+    for k in leads:
+        h64 = S[k] / C[k]
+        h32 = h64.float()
+        out_H[k] = h32 if is_gram_psd(h32, 1e-3) else h64
+    return {"H": out_H, "leader": leader, "n": {k: C[k] for k in leads},
             "n_tok": n_tok}
 
 
@@ -549,7 +562,7 @@ def drop_spill(cap: Path, name: str) -> None:
 def _gram(X: torch.Tensor) -> torch.Tensor:
     from fitq.convert.syrk import syrk_gram
 
-    return syrk_gram(X)
+    return syrk_gram(X, psd_tol=None)
 
 
 def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None) -> torch.Tensor:

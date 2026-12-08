@@ -53,6 +53,7 @@ ALLOCATION_SOURCE_SENS = "sensitivity_measured"
 ALLOCATION_SOURCE = ALLOCATION_SOURCE_FAST
 VALID_VISION = ("omit", "int8", "exact")
 VALID_MTP = ("keep", "omit")
+VALID_EMBEDDING = ("int8row", "exact")
 VALID_ALLOC = ("fast", "sensitivity")
 
 # Mapping between automap widthmap spellings and fitq.budget.solve / damage.ORDER spellings
@@ -475,6 +476,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
     max_linear_dim = 0
 
     embed_shape: list[int] | None = None
+    embed_bytes_int8 = 0.0
+    embed_bytes_exact = 0.0
     lm_head_shape: list[int] | None = None
     lm_head_key: str | None = None
     pinned_non16_exact: list[str] = []
@@ -541,6 +544,9 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             if role == "embed":
                 embed_shape = list(shape)
                 emb_b = float(mem.tensor_storage_bytes(shape, rules.EMBEDDING_DEFAULT))
+                emb_b_exact = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                embed_bytes_int8 += emb_b
+                embed_bytes_exact += emb_b_exact
                 fixed_text_non_head_bytes += emb_b
                 replicated_text_vram_bytes += emb_b
             elif role == "lm_head":
@@ -780,6 +786,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         "fixed_text_vram_bytes": fixed_text_vram_bytes,
         "fixed_text_non_head_bytes": fixed_text_non_head_bytes,
         "replicated_text_vram_bytes": replicated_text_vram_bytes,
+        "embed_shape": embed_shape,
+        "embed_bytes_by_mode": {
+            "int8row": embed_bytes_int8,
+            "exact": embed_bytes_exact,
+        },
         "lm_head_shape": lm_head_shape,
         "lm_head_16_aligned": lm_head_16_aligned,
         "lm_head_default_kind": lm_head_default_kind,
@@ -1864,6 +1875,7 @@ def generate(
     include_vision_vram: bool = False,
     vision: str = "int8",
     mtp: str = "keep",
+    embedding: str = rules.EMBEDDING_DEFAULT,
     prefer_speed: bool = False,
     tp_safe: int | None = None,
     alloc: str = "fast",
@@ -1892,6 +1904,8 @@ def generate(
         raise AutoMapError(f"--vision {vision!r}: expected one of {VALID_VISION}")
     if mtp not in VALID_MTP:
         raise AutoMapError(f"--mtp {mtp!r}: expected one of {VALID_MTP}")
+    if embedding not in VALID_EMBEDDING:
+        raise AutoMapError(f"--embedding {embedding!r}: expected one of {VALID_EMBEDDING}")
     if alloc not in VALID_ALLOC:
         raise AutoMapError(f"--alloc {alloc!r}: expected one of {VALID_ALLOC}")
     if cards < 1:
@@ -1975,10 +1989,14 @@ def generate(
     solve_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if head_in_dp else [])
     all_priced_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if (head_in_solver and lm_head_unit is not None) else [])
 
-    fixed_text_non_head: float = info["fixed_text_non_head_bytes"]
+    emb_bytes_map = info.get("embed_bytes_by_mode") or {}
+    emb_default_bytes = float(emb_bytes_map.get(rules.EMBEDDING_DEFAULT, 0.0))
+    emb_selected_bytes = float(emb_bytes_map.get(embedding, emb_default_bytes))
+    emb_delta_bytes = emb_selected_bytes - emb_default_bytes
+    fixed_text_non_head: float = info["fixed_text_non_head_bytes"] + emb_delta_bytes
     lm_head_plain8_bytes: float = info["lm_head_bytes_plain8"]
     fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_plain8_bytes)
-    replicated_text_bytes: float = info["replicated_text_vram_bytes"]
+    replicated_text_bytes: float = info["replicated_text_vram_bytes"] + emb_delta_bytes
     host_table_bytes: float = info["host_table_bytes"]
     vis_disk_bytes: float = info["vision_bytes_by_mode"][vision]
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
@@ -2558,6 +2576,8 @@ def generate(
         "mtp_mode": mtp,
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4),
         "has_mtp": info["has_mtp"],
+        "embedding_mode": embedding,
+        "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),
         "active_read_gb_1u": round(read_1u / float(mem.GB), 6),
         "active_read_gb_8u": round(read_8u / float(mem.GB), 6),

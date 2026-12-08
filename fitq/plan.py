@@ -93,6 +93,8 @@ def add_targeting_arguments(
                        help="Vision-tower weights on VLMs: omit | int8 (default, int8row) | exact")
     g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="keep",
                        help="Built-in MTP drafting block: keep (default, packed4) | omit")
+    g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING), default="int8row",
+                       help="Token embedding storage: int8row (default, per-row int8) | exact (as shipped)")
     g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
                        help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
@@ -145,6 +147,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "prefer_speed": bool(a.prefer_speed),
         "vision": a.vision,
         "mtp": a.mtp,
+        "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
         "tp_safe": tp_safe,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
@@ -312,6 +315,7 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
             include_vision_vram=opts["include_vision_vram"],
             vision=opts["vision"],
             mtp=opts["mtp"],
+            embedding=opts.get("embedding", "int8row"),
             prefer_speed=opts["prefer_speed"],
             tp_safe=opts["tp_safe"],
             alloc=opts["alloc"],

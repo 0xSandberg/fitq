@@ -299,6 +299,7 @@ def plan_signature(plan: dict) -> str:
         "prefer_speed": plan.get("prefer_speed"),
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
+        **({"embedding": plan.get("embedding")} if plan.get("embedding", "int8row") != "int8row" else {}),
         "tp_safe": plan.get("tp_safe"),
         "gpus": plan.get("gpus") or [],
         "sizing": plan.get("sizing"),
@@ -941,6 +942,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 include_vision_vram=opts["include_vision_vram"],
                 vision=opts["vision"],
                 mtp=opts["mtp"],
+                embedding=opts["embedding"],
                 prefer_speed=opts["prefer_speed"],
                 tp_safe=opts["tp_safe"],
                 alloc=opts["alloc"],
@@ -1178,6 +1180,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "include_vision_vram": opts["include_vision_vram"],
             "vision": opts["vision"],
             "mtp": opts["mtp"],
+            "embedding": opts["embedding"],
             "prefer_speed": opts["prefer_speed"],
             "tp_safe": opts["tp_safe"],
             "model_settings": opts["model_settings"],
@@ -1319,6 +1322,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--quality-rows", "0",
         "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
+    if opts["embedding"] != "int8row":
+        conv_argv += ["--embedding", opts["embedding"]]
     if getattr(a, "low_disk", False):
         conv_argv.append("--low-disk")
     if offload_argv:
@@ -1488,6 +1493,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "prefer_speed": opts["prefer_speed"],
         "vision": opts["vision"],
         "mtp": opts["mtp"],
+        "embedding": opts["embedding"],
         "tp_safe": opts["tp_safe"],
         "gpus": gpus,
         "coverage": eff_coverage,
@@ -1662,6 +1668,7 @@ def _run_plan_map_stage(stage: dict) -> int:
             include_vision_vram=cfg["include_vision_vram"],
             vision=cfg["vision"],
             mtp=cfg["mtp"],
+            embedding=cfg.get("embedding", "int8row"),
             prefer_speed=cfg["prefer_speed"],
             tp_safe=cfg["tp_safe"],
             alloc="sensitivity",

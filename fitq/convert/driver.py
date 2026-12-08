@@ -186,7 +186,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
     from fitq.format.codes import CodeChoice, default_code, resolve_effort
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
-    from fitq.convert.layer import LayerCtx, round_dense, round_experts
+    from fitq.convert.layer import LayerCtx, round_dense, round_experts, shared_down_hout_from_dense
     from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
     from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
@@ -1338,6 +1338,11 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 store.before()
                 got = dense_part(layer, l, hres, hl["dense"], ctx)
                 store.save("dense", got)
+        shared_dn_hout = (
+            shared_down_hout_from_dense(hl["dense"], int(ex.gate_up_proj.shape[2]), st, l)
+            if (ex is not None and not a.dense_only and hl["dense"] is not None)
+            else None
+        )
         hl["dense"] = None
         records, stats, orig = got["records"], got["stats"], got["orig"]
         ctx.signs_done.update(r.key for r in records if isinstance(r, SignVector))   # loaded part: no second record
@@ -1347,11 +1352,14 @@ def main(argv=None, *, hout_legacy: str | None = None):
             had = k_gu in ctx.signs_done
             try:
                 r2, s2, o2 = round_experts(ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
-                                           tap_chunk=a.tap_chunk, chunks=store)
+                                           tap_chunk=a.tap_chunk, chunks=store,
+                                           shared_down_hout=shared_dn_hout)
             except Pending:
                 if not had:
                     ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
                 return None
+            finally:
+                del shared_dn_hout
             records += r2
             stats.update(s2)
         return _commit_layer(
@@ -1638,20 +1646,30 @@ def main(argv=None, *, hout_legacy: str | None = None):
                     calls = load_calls(cap / f"{name}.calls.pt")   # a list, or the index of --capture-spill's shards
                 except FileNotFoundError:
                     pass   # the layer finished meanwhile
+            shared_dn_hout = None
             if calls is not None:
                 try:
                     if l >= 0:
                         blk = blk if blk is not None else (_w_get_layer(l) if a.worker else arch.build_layer(l))
-                        hl = hl or (hsrc.layer(l) if hsrc is not None else {"experts": None})
+                        hl = hl or (hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None})
                         exb, hx = arch.experts(blk), hl["experts"]
+                        shared_dn_hout = shared_down_hout_from_dense(
+                            hl.get("dense"), int(exb.gate_up_proj.shape[2]), st, l
+                        )
+                        hl["dense"] = None
                         args = (l, arch.layer_prefix(l), f"L{l}", "",
                                 dataclasses.replace(ctx, signs_done=set()))
                     else:
                         _w_clear_layer()
                         blk = arch.build_mtp()
-                        hx = (hsrc.mtp() if hsrc is not None else {"experts": None})["experts"]
+                        hm_w = hsrc.mtp() if hsrc is not None else {"dense": None, "experts": None}
+                        hx = hm_w["experts"]
                         exb = arch.experts(arch.mtp_layer(blk))
                         ml, kp = arch.mtp_records   # the drafting block's record layer and its decoder layer's module prefix
+                        shared_dn_hout = shared_down_hout_from_dense(
+                            hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), st, ml, kp=kp
+                        )
+                        del hm_w
                         args = (ml, st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(ctx, mtp_choice, a))
                 except InputError:
                     if (work / "layers" / f"{name}.pt").exists():
@@ -1661,8 +1679,9 @@ def main(argv=None, *, hout_legacy: str | None = None):
             if calls is not None:
                 log(f"{who}: {name}, {len(open_)} open expert chunks")
                 with clock.phase("rounding"):
-                    round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store)
-                del exb, calls
+                    round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store,
+                                  shared_down_hout=shared_dn_hout)
+                del exb, calls, shared_dn_hout
                 did = True
         if blk is not None:
             if not (a.worker and l >= 0 and blk is _w_cache["layer"]):
@@ -2685,9 +2704,14 @@ def main(argv=None, *, hout_legacy: str | None = None):
             ctx_m.signs_done.update(r.key for r in records if isinstance(r, SignVector))
             mo2 = None
             if exm is not None:
+                shared_dn_mtp = shared_down_hout_from_dense(
+                    hm.get("dense"), int(exm.gate_up_proj.shape[2]), st, ml, kp=kp
+                )
                 r2, s2, mo2 = round_experts(exm, ml, st.drafting["prefix"] + kp, "MTP", kp,
                                             recd.calls, hm["experts"],
-                                            ctx_m, log, tap_chunk=a.tap_chunk, chunks=store_m)
+                                            ctx_m, log, tap_chunk=a.tap_chunk, chunks=store_m,
+                                            shared_down_hout=shared_dn_mtp)
+                del shared_dn_mtp
                 records += r2
                 stats.update(s2)
         for r in records:
