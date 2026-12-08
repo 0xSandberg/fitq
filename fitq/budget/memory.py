@@ -916,13 +916,106 @@ def estimate_conversion_resources(
     }
 
 
-def estimate_hout_segment_from_vram(n_layers: int, free_vram_bytes: int, layer_bytes: int) -> int:
-    """Single source of truth for ``hout --segment auto`` sizing from free VRAM and max single-layer bytes."""
+def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") -> tuple[int, int, int]:
+    """Return ``(layer_bytes, hout_acc_bytes, max_gram_dim)`` for the heaviest layer in ``arch``."""
+    import torch
+
+    item = torch.empty((), dtype=arch.dtype).element_size()
+    st_obj = getattr(arch, "st", None)
+    skip = tuple(getattr(arch, "no_grad_linears", ()))
+    is_moe = bool(getattr(arch, "moe", False))
+    layer_bytes = hout_acc_bytes = max_gram_dim = 0
+    if hasattr(arch, "ck") and hasattr(arch, "layer_names"):
+        try:
+            for l in range(int(arch.n_layers)):
+                lb = acc_b = max_g = 0
+                lp = arch.layer_prefix(l) if hasattr(arch, "layer_prefix") else ""
+                for k in arch.layer_names(l):
+                    if st_obj is not None and hasattr(st_obj, "host_side") and st_obj.host_side(k):
+                        continue
+                    info = arch.ck.info(k)
+                    sh, offs = info.get("shape"), info.get("data_offsets")
+                    lb += (int(math.prod(int(x) for x in sh)) * item if sh else
+                           max(0, int(offs[1]) - int(offs[0])) if isinstance(offs, (list, tuple)) and len(offs) == 2 else 0)
+                    if not (sh and len(sh) == 2 and k.endswith(".weight")):
+                        continue
+                    rel = k[len(lp):] if (lp and k.startswith(lp)) else k
+                    mod = rel[: -len(".weight")]
+                    if any(mod == s or mod.endswith("." + s) for s in skip):
+                        continue
+                    is_routed = False
+                    if st_obj is not None and hasattr(st_obj, "classify"):
+                        try:
+                            _, kind = st_obj.classify(k)
+                            is_routed = (kind == "expert")
+                        except Exception:
+                            is_routed = is_moe and ".experts." in rel
+                    elif is_moe and ".experts." in rel:
+                        is_routed = True
+                    if is_routed:
+                        continue
+                    out_dim = int(sh[0])
+                    if out_dim > 0:
+                        acc_b += out_dim * out_dim * 4
+                        max_g = max(max_g, out_dim)
+                if experts != "off" and is_moe:
+                    tc = getattr(arch, "tc", None)
+                    n_e = int(getattr(tc, "num_experts", 0) or getattr(tc, "n_routed_experts", 0) or 0) if tc is not None else 0
+                    i_e = int(getattr(tc, "moe_intermediate_size", 0) or getattr(tc, "intermediate_size", 0) or 0) if tc is not None else 0
+                    d_e = int(getattr(arch, "D", 0) or 0)
+                    if n_e > 0 and i_e > 0 and d_e > 0:
+                        acc_b += n_e * (2 * i_e + d_e) * int(blk) * 4
+                layer_bytes = max(layer_bytes, lb)
+                hout_acc_bytes = max(hout_acc_bytes, acc_b)
+                max_gram_dim = max(max_gram_dim, max_g)
+        except Exception:
+            layer_bytes = hout_acc_bytes = max_gram_dim = 0
+    tc = getattr(arch, "tc", None)
+    d_h = max(1, int(getattr(arch, "D", 0) or (getattr(tc, "hidden_size", 0) if tc is not None else 0) or 1))
+    d_ff = int(getattr(tc, "intermediate_size", 0) or 0) if tc is not None else 0
+    d_sh = int(getattr(tc, "shared_expert_intermediate_size", 0) or 0) if tc is not None else 0
+    if layer_bytes <= 0:
+        layer_bytes = (4 * d_h * d_h + 3 * d_h * d_ff) * item if (not is_moe and d_ff > 0) else max(1, d_h * d_h * 12 * item)
+    if hout_acc_bytes <= 0:
+        if not is_moe and d_ff > 0:
+            hout_acc_bytes = (2 * d_ff * d_ff + 4 * d_h * d_h) * 4
+            max_gram_dim = max(max_gram_dim, d_ff, d_h)
+        else:
+            hout_acc_bytes = (4 * d_h * d_h + 2 * d_sh * d_sh) * 4
+            max_gram_dim = max(max_gram_dim, d_h, d_sh)
+    return layer_bytes, hout_acc_bytes, max_gram_dim
+
+
+def estimate_hout_segment_from_vram(
+    n_layers: int,
+    free_vram_bytes: int,
+    layer_bytes: int,
+    *,
+    hout_acc_bytes: int = 0,
+    max_gram_dim: int = 0,
+) -> int:
+    """Single source of truth for ``hout --segment auto`` sizing from free VRAM, weights, H_out accumulators, and Gram PSD scratch."""
     n_l = max(1, int(n_layers))
-    if free_vram_bytes <= 0:
+    free_b = int(free_vram_bytes)
+    if free_b <= 0:
         return 1
-    per_layer_est = max(1, int(max(1, int(layer_bytes)) * 2.5))
-    usable = int(int(free_vram_bytes) * 0.70)
+    lb = max(1, int(layer_bytes))
+    acc_b = max(0, int(hout_acc_bytes))
+    g_dim = max(0, int(max_gram_dim))
+    if acc_b == 0 and g_dim == 0:
+        per_layer_est = max(1, int(lb * 2.5))
+        usable = int(free_b * 0.70)
+        return max(1, min(n_l, usable // per_layer_est))
+    # Per-layer resident VRAM during segment backward:
+    # - model-dtype weights (~1.25x staging/autograd margin) + FP32 dense H_out accumulators (~1.10x allocator margin)
+    # - floored at 2.5x layer_bytes so weight-heavy MoE models retain conservative weight/activation headroom
+    per_layer_est = max(1, int(lb * 2.5), int(lb * 1.25) + int(acc_b * 1.10))
+    # One-time peak transient scratch for the largest linear's syrk_gram -> is_gram_psd -> FP64 fallback (~3x FP64 Gram)
+    peak_scratch = 3 * g_dim * g_dim * 8
+    # Reserve >= 15% free VRAM headroom for CUDA context, autograd window, and allocator fragmentation
+    usable = int(free_b * 0.85) - peak_scratch
+    if usable <= 0:
+        return 1
     return max(1, min(n_l, usable // per_layer_est))
 
 
@@ -933,6 +1026,9 @@ def estimate_hout_segment(
     total_params: int = 0,
     is_looped: bool = False,
     has_history: bool = False,
+    is_moe: bool = False,
+    hout_acc_bytes: int = 0,
+    max_gram_dim: int = 0,
     gpus: list[str] | None = None,
     stage_device: str = "auto",
     free_vram_bytes_override: int | None = None,
@@ -961,12 +1057,21 @@ def estimate_hout_segment(
                 free_vram = min(smi[gid][0] for gid in sel)
     if free_vram is None or free_vram <= 0:
         return 1
+    d_i = max(1, int(hidden_size))
     if total_params > 0:
         layer_bytes = max(1, (int(total_params) * 2) // n_l)
     else:
-        d_i = max(1, int(hidden_size))
         layer_bytes = max(1, d_i * d_i * 12 * 2)
-    return estimate_hout_segment_from_vram(n_l, int(free_vram), layer_bytes)
+    acc_b = max(0, int(hout_acc_bytes))
+    g_dim = max(0, int(max_gram_dim))
+    if acc_b == 0 and g_dim > 0:
+        if not is_moe:
+            acc_b = (2 * g_dim * g_dim + 4 * d_i * d_i) * 4
+        else:
+            acc_b = (4 * d_i * d_i) * 4
+    return estimate_hout_segment_from_vram(
+        n_l, int(free_vram), layer_bytes, hout_acc_bytes=acc_b, max_gram_dim=g_dim,
+    )
 
 
 def hout_scratch_per_row_bytes(

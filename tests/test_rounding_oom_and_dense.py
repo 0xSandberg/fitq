@@ -289,5 +289,113 @@ def test_pack_dense_batches_splits_giant_dense_and_keeps_small_grouped():
     assert batch_names[3] == ["mlp.down_proj"]
 
 
+def test_hout_segment_auto_wide_dense_dff_vram_safe_and_moe_no_regression(monkeypatch):
+    """Wide dense d_ff (Nanbeige4.3-33B: d_ff=22016, D=6144, L=52) accounts for FP32 H_out accumulators
+    and FP64 syrk_gram PSD scratch on 64 GiB and 24 GiB GPUs without regressing MoE (Qwen4-35B-A3B)."""
+    from types import SimpleNamespace
+    from fitq.budget.memory import estimate_hout_segment, estimate_hout_segment_terms
+    from fitq.convert import hout as fq_hout
+
+    GIB = 1 << 30
+
+    class _FakeCk:
+        def __init__(self, shapes: dict[str, list[int]]):
+            self._shapes = shapes
+
+        def info(self, key: str) -> dict:
+            return {"shape": self._shapes[key]}
+
+    # 1. Nanbeige4.3-33B dense checkpoint geometry (52 layers, D=6144, d_ff=22016)
+    dense_shapes = {}
+    for l in range(52):
+        p = f"model.layers.{l}."
+        dense_shapes[f"{p}self_attn.q_proj.weight"] = [6144, 6144]
+        dense_shapes[f"{p}self_attn.k_proj.weight"] = [1024, 6144]
+        dense_shapes[f"{p}self_attn.v_proj.weight"] = [1024, 6144]
+        dense_shapes[f"{p}self_attn.o_proj.weight"] = [6144, 6144]
+        dense_shapes[f"{p}mlp.gate_proj.weight"] = [22016, 6144]
+        dense_shapes[f"{p}mlp.up_proj.weight"] = [22016, 6144]
+        dense_shapes[f"{p}mlp.down_proj.weight"] = [6144, 22016]
+        dense_shapes[f"{p}input_layernorm.weight"] = [6144]
+        dense_shapes[f"{p}post_attention_layernorm.weight"] = [6144]
+    arch_dense = SimpleNamespace(
+        n_layers=52, D=6144, dtype=torch.bfloat16, dev="cuda:0", moe=False,
+        tc=SimpleNamespace(hidden_size=6144, intermediate_size=22016),
+        ck=_FakeCk(dense_shapes),
+        layer_prefix=lambda l: f"model.layers.{l}.",
+        layer_names=lambda l: [k for k in dense_shapes if k.startswith(f"model.layers.{l}.")],
+        st=None, offload_experts="auto", no_grad_linears=(),
+    )
+    lb_d, acc_d, max_g_d = estimate_hout_segment_terms(arch_dense)
+    assert max_g_d == 22016
+    assert acc_d > 4.0 * GIB  # 2 * 22016^2 * 4 + attn/down > 4.04 GiB/layer
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # 64 GiB CMP 170HX (~63.39 GiB free): must pick safe segment <= 8 (NOT 15!) leaving >= 15% headroom
+    free_64 = int(63.39 * GIB)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (free_64, 64 * GIB))
+    seg_dense_64 = fq_hout.segment_plan(SimpleNamespace(segment="auto", experts="off"), arch_dense, None, 128, log=lambda *_: None)
+    assert 1 <= seg_dense_64 <= 8
+    worst_peak_64 = seg_dense_64 * (lb_d + acc_d) + 3 * (22016 ** 2) * 8
+    assert worst_peak_64 <= free_64 * 0.85, f"seg={seg_dense_64} peak {worst_peak_64 / GIB:.2f} GiB breaches 15% headroom"
+
+    # 24 GiB RTX 3090 (~22.5 GiB free): must safely pick segment == 1
+    free_24 = int(22.5 * GIB)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (free_24, 24 * GIB))
+    seg_dense_24 = fq_hout.segment_plan(SimpleNamespace(segment="auto", experts="off"), arch_dense, None, 128, log=lambda *_: None)
+    assert seg_dense_24 == 1
+
+    # Fallback without ck headers still detects wide d_ff from tc.intermediate_size
+    arch_dense_nock = SimpleNamespace(
+        n_layers=52, D=6144, dtype=torch.bfloat16, dev="cuda:0", moe=False,
+        tc=SimpleNamespace(hidden_size=6144, intermediate_size=22016),
+        st=None, offload_experts="auto", no_grad_linears=(),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (free_64, 64 * GIB))
+    seg_nock_64 = fq_hout.segment_plan(SimpleNamespace(segment="auto", experts="off"), arch_dense_nock, None, 128, log=lambda *_: None)
+    assert 1 <= seg_nock_64 <= 8
+
+    # CUDA-free parent estimator matches safe sizing on 64 GiB and 24 GiB
+    est_64 = estimate_hout_segment(
+        n_layers=52, hidden_size=6144, total_params=33_000_000_000, is_moe=False,
+        max_gram_dim=22016, free_vram_bytes_override=free_64,
+    )
+    est_24 = estimate_hout_segment(
+        n_layers=52, hidden_size=6144, total_params=33_000_000_000, is_moe=False,
+        max_gram_dim=22016, free_vram_bytes_override=free_24,
+    )
+    assert 1 <= est_64 <= 8
+    assert est_24 == 1
+
+    # 2. MoE model (Qwen4-35B-A3B geometry: 40 layers, D=2048, E=256, I_moe=512, I_shared=512) must NOT regress
+    moe_shapes = {}
+    for l in range(40):
+        p = f"model.layers.{l}."
+        moe_shapes[f"{p}self_attn.q_proj.weight"] = [4096, 2048]
+        moe_shapes[f"{p}self_attn.k_proj.weight"] = [1024, 2048]
+        moe_shapes[f"{p}self_attn.v_proj.weight"] = [1024, 2048]
+        moe_shapes[f"{p}self_attn.o_proj.weight"] = [2048, 4096]
+        moe_shapes[f"{p}mlp.shared_expert.gate_proj.weight"] = [512, 2048]
+        moe_shapes[f"{p}mlp.shared_expert.up_proj.weight"] = [512, 2048]
+        moe_shapes[f"{p}mlp.shared_expert.down_proj.weight"] = [2048, 512]
+        moe_shapes[f"{p}mlp.gate.weight"] = [256, 2048]
+        moe_shapes[f"{p}mlp.experts.gate_up_proj"] = [256, 1024, 2048]
+        moe_shapes[f"{p}mlp.experts.down_proj"] = [256, 2048, 512]
+    arch_moe = SimpleNamespace(
+        n_layers=40, D=2048, dtype=torch.bfloat16, dev="cuda:0", moe=True,
+        tc=SimpleNamespace(hidden_size=2048, moe_intermediate_size=512, shared_expert_intermediate_size=512, num_experts=256),
+        ck=_FakeCk(moe_shapes),
+        layer_prefix=lambda l: f"model.layers.{l}.",
+        layer_names=lambda l: [k for k in moe_shapes if k.startswith(f"model.layers.{l}.")],
+        st=None, offload_experts="auto", no_grad_linears=(),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (free_64, 64 * GIB))
+    seg_moe_64 = fq_hout.segment_plan(SimpleNamespace(segment="auto", experts="off"), arch_moe, None, 128, log=lambda *_: None)
+    assert seg_moe_64 >= 10
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (free_24, 24 * GIB))
+    seg_moe_24 = fq_hout.segment_plan(SimpleNamespace(segment="auto", experts="off"), arch_moe, None, 128, log=lambda *_: None)
+    assert seg_moe_24 >= 3
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

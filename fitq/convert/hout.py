@@ -33,7 +33,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fitq.budget.memory import estimate_hout_segment_from_vram
+from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms
 from fitq.convert.runner import (
     LayerPrefetcher,
     available_host_ram_bytes,
@@ -1836,28 +1836,18 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
             log(f"hout: --segment auto -> 1 ({reason})")
             return 1
     free_bytes, _ = torch.cuda.mem_get_info(torch.device(arch.dev))
-    item = torch.empty((), dtype=arch.dtype).element_size()
-    st_obj = getattr(arch, "st", None)
-    layer_bytes = 0
-    if hasattr(arch, "ck") and hasattr(arch, "layer_names"):
-        try:
-            for l in range(int(arch.n_layers)):
-                lb = 0
-                for k in arch.layer_names(l):
-                    if st_obj is not None and hasattr(st_obj, "host_side") and st_obj.host_side(k):
-                        continue
-                    info = arch.ck.info(k)
-                    sh, offs = info.get("shape"), info.get("data_offsets")
-                    lb += (int(math.prod(int(x) for x in sh)) * item if sh else
-                           max(0, int(offs[1]) - int(offs[0])) if isinstance(offs, (list, tuple)) and len(offs) == 2 else 0)
-                layer_bytes = max(layer_bytes, lb)
-        except Exception:
-            layer_bytes = 0
-    if layer_bytes <= 0:
-        layer_bytes = max(1, int(arch.D) * int(arch.D) * 12 * item)
-    seg = estimate_hout_segment_from_vram(int(arch.n_layers), int(free_bytes), layer_bytes)
+    layer_bytes, hout_acc_bytes, max_gram_dim = estimate_hout_segment_terms(
+        arch, blk=BLK, experts=str(getattr(a, "experts", "off")),
+    )
+    seg = estimate_hout_segment_from_vram(
+        int(arch.n_layers), int(free_bytes), layer_bytes,
+        hout_acc_bytes=hout_acc_bytes, max_gram_dim=max_gram_dim,
+    )
+    per_layer_est = max(1, int(layer_bytes * 2.5), int(layer_bytes * 1.25) + int(hout_acc_bytes * 1.10))
+    peak_scratch = 3 * max_gram_dim * max_gram_dim * 8
     log(f"hout: --segment auto -> {seg} layers (free VRAM {free_bytes / 2 ** 30:.1f} GiB, "
-        f"est {max(1, int(layer_bytes * 2.5)) / 2 ** 30:.2f} GiB/layer)")
+        f"est {per_layer_est / 2 ** 30:.2f} GiB/layer [weights {layer_bytes / 2 ** 30:.2f} + "
+        f"H_out {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
     return seg
 
 
