@@ -1650,3 +1650,188 @@ def ingest_calibration_text(
         manifest["row_sub_langs"] = row_sub_langs
     atomic_write_json(man_path, manifest, indent=2, sort_keys=True, trailing_newline=True)
     return {"dir": str(out_path), "prebuilt": False, "resumed": False, "manifest": manifest}
+
+
+def _common_prefix_len(a: Any, b: Any) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _tool_call_anchor(msg: dict[str, Any]) -> str:
+    """Extract a short literal anchor string from OpenAI/HF ``tool_calls`` or ``function_call`` for fallback span alignment."""
+    tc = msg.get("tool_calls")
+    if isinstance(tc, list):
+        for item in tc:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+                return fn["name"].strip()
+            if isinstance(item.get("name"), str) and item["name"].strip():
+                return item["name"].strip()
+    fc = msg.get("function_call")
+    if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"].strip():
+        return fc["name"].strip()
+    return ""
+
+
+def find_assistant_token_spans(
+    msgs: list[dict[str, Any]],
+    tok: Any,
+    full_str: str,
+    full_ids: list[int],
+    *,
+    enable_thinking: bool | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> list[tuple[int, int]]:
+    """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
+    norm_msgs = _merge_leading_system_messages(msgs)
+    want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
+    char_spans: list[tuple[int, int]] = []
+    n_full = len(full_str)
+    cursor = 0
+
+    for i, msg in enumerate(norm_msgs):
+        role = str(msg.get("role", "")).strip().lower()
+        if role != "assistant":
+            non_asst = str(msg.get("content", "")).strip()
+            if non_asst:
+                pos_na = full_str.find(non_asst, cursor)
+                if pos_na >= 0:
+                    cursor = pos_na + len(non_asst)
+            continue
+        content = str(msg.get("content", ""))
+        content_s = content.strip()
+        rc = str(msg.get("reasoning_content", ""))
+        rc_s = rc.strip()
+        tc_anchor = _tool_call_anchor(msg)
+        has_tc = bool(msg.get("tool_calls") or msg.get("function_call"))
+        if not content_s and not rc_s and not has_tc:
+            continue
+
+        anchor = rc if rc_s else (content if content_s else tc_anchor)
+        anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
+        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools) if i > 0 else ""
+        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools)
+
+        c_start: int | None = None
+        c_end: int | None = None
+        if after_str and full_str.startswith(after_str) and after_str.startswith(before_str):
+            c_end = len(after_str)
+            gen_str = (
+                _apply_chat_template_safe(
+                    tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools
+                )
+                if i > 0
+                else None
+            )
+            if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
+                c_start = len(gen_str)
+            else:
+                if has_tc and not content_s and not rc_s:
+                    tc_open = after_str.find("<tool_call>", len(before_str))
+                    if tc_open >= len(before_str):
+                        c_start = tc_open
+                    elif gen_str is not None:
+                        lcp = _common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    idx = after_str.find(anchor, len(before_str)) if anchor else -1
+                    if idx < 0 and anchor_s and anchor_s != anchor:
+                        idx = after_str.find(anchor_s, len(before_str))
+                    if idx < 0 and content_s and content_s != anchor_s:
+                        idx = after_str.find(content_s, len(before_str))
+                    if idx >= len(before_str):
+                        c_start = idx
+                    elif gen_str is not None:
+                        lcp = _common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    c_start = len(before_str)
+        else:
+            next_bound = n_full
+            for j in range(i + 1, len(norm_msgs)):
+                nxt_txt = str(norm_msgs[j].get("content", "")).strip()
+                if nxt_txt:
+                    nb = full_str.find(nxt_txt, cursor)
+                    if nb >= 0:
+                        next_bound = nb
+                        break
+
+            def _find_in_window(needle: str, start_at: int) -> int:
+                return full_str.find(needle, start_at, next_bound) if needle else -1
+
+            rc_idx = _find_in_window(rc, cursor) if rc_s else -1
+            if rc_idx < 0 and rc_s and rc_s != rc:
+                rc_idx = _find_in_window(rc_s, cursor)
+            c_idx, c_len = -1, 0
+            if content_s:
+                search_from = (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor
+                c_idx, c_len = _find_in_window(content, search_from), len(content)
+                if c_idx < 0 and content_s != content:
+                    c_idx, c_len = _find_in_window(content_s, search_from), len(content_s)
+            tc_idx, tc_end = -1, -1
+            if has_tc:
+                search_from = max(cursor, (c_idx + c_len) if c_idx >= 0 else (rc_idx + len(rc_s) if rc_idx >= 0 else cursor))
+                tc_open = _find_in_window("<tool_call>", search_from)
+                tc_anchor_idx = _find_in_window(tc_anchor, search_from) if tc_anchor else -1
+                tc_idx = tc_open if (tc_open >= 0 and (tc_anchor_idx < 0 or tc_open <= tc_anchor_idx)) else tc_anchor_idx
+                if tc_idx >= 0:
+                    tc_close = full_str.rfind("</tool_call>", tc_idx, next_bound)
+                    if tc_close >= tc_idx:
+                        tc_end = min(next_bound, tc_close + len("</tool_call>"))
+                    elif tc_anchor_idx >= 0:
+                        tc_end = min(next_bound, tc_anchor_idx + len(tc_anchor))
+                    else:
+                        tc_end = next_bound
+            starts = [p for p in (rc_idx, c_idx, tc_idx) if p >= 0]
+            if starts:
+                c_start = min(starts)
+                end_candidates = []
+                if rc_idx >= 0:
+                    end_candidates.append(rc_idx + len(rc_s))
+                if c_idx >= 0:
+                    end_candidates.append(c_idx + c_len)
+                if tc_end >= 0:
+                    end_candidates.append(tc_end)
+                c_end = min(n_full, max(end_candidates))
+
+        if c_start is not None and c_end is not None and c_end > c_start:
+            char_spans.append((c_start, c_end))
+            cursor = max(cursor, c_end)
+
+    tok_spans: list[tuple[int, int]] = []
+    n_ids = len(full_ids)
+    for c_start, c_end in char_spans:
+        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
+        t_start = _common_prefix_len(full_ids, p_start)
+        if c_end >= n_full:
+            t_end = n_ids
+        else:
+            p_end = _encode_tokens(tok, full_str[:c_end])
+            t_end = _common_prefix_len(full_ids, p_end)
+            if t_end <= t_start:
+                t_end = min(n_ids, len(p_end))
+        if t_end > t_start:
+            tok_spans.append((t_start, t_end))
+    return tok_spans
+
+
+def resolve_pad_token_id(tok: Any) -> int:
+    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
+        raw = getattr(tok, attr, None)
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if raw is not None:
+            try:
+                val = int(raw)
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return 0

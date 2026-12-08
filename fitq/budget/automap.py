@@ -39,6 +39,7 @@ from fitq.budget.rules import (
     WIDTH_ORDER,
 )
 from fitq.budget.solver import (
+    _TO_SOLVE_W,
     enforce_prefer_speed_moe,
     from_solve_w as _from_solve_w,
     polish_assignment as _polish_assignment,
@@ -853,13 +854,7 @@ def _unit_aliases(
     head_unit: AllocUnit | None = None,
     st=None,
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Build sensitivity-table alias maps: ``(direct_aliases, group_aliases)``.
-
-    ``direct_aliases`` maps exact unit UIDs / tensor keys 1-to-1 to an ``AllocUnit.uid``.
-    ``group_aliases`` maps budget group keys (e.g. ``L0.mlp_in`` -> ``[L0.mlp.gate_proj, L0.mlp.up_proj]``,
-    ``L0.attn_qkv`` -> ``[q_proj, k_proj, v_proj]``, ``L0.attn_o`` -> ``[o_proj]``, ``L0.mlp_out`` -> ``[down_proj]``)
-    1-to-many to ALL matching projections so ``fitq.budget.cli measure`` group tables match every projection cleanly!
-    """
+    """Build sensitivity-table alias maps: ``(direct_aliases, group_aliases)``."""
     direct: dict[str, str] = {}
     groups: dict[str, list[str]] = {}
 
@@ -868,8 +863,8 @@ def _unit_aliases(
         if uid not in lst:
             lst.append(uid)
 
-    def _group_of_loc(loc: str, st_obj) -> str:
-        b = st_obj.budget
+    def _group_of_loc(loc: str) -> str:
+        b = st.budget
         if loc in b["groups"]:
             return b["groups"][loc]
         for p in b["group_patterns"]:
@@ -878,83 +873,102 @@ def _unit_aliases(
                 return re.sub(r"\{(\d+)\}", lambda g: m.group(int(g.group(1))), p["group"])
         raise KeyError(loc)
 
-    group_of_fn = _group_of_loc if st is not None else None
+    _MIXER_TAGS = (
+        ("attn_hyper_connection", "mix_attn"),
+        ("mlp_hyper_connection", "mix_mlp"),
+        ("input_mix_weight_down", "mix_down"),
+        ("input_mix_weight_up", "mix_up"),
+    )
 
-    all_units = list(units) + ([head_unit] if head_unit is not None else [])
-    for u in all_units:
+    for u in list(units) + ([head_unit] if head_unit is not None else []):
         direct[u.uid] = u.uid
         resolved_from_st = False
         for k in u.keys:
-            direct[k] = u.uid
-            direct[f"{k}.weight"] = u.uid
-            # Settings-defined canonical budget unit id (e.g. L0.attn_in, L0.la_in, L0.sh_in, L0.mix_attn, L0.ple)
-            if group_of_fn is not None and u.layer >= 0 and u.role != "experts":
+            direct[k] = direct[f"{k}.weight"] = u.uid
+            if st is not None and u.layer >= 0 and u.role != "experts":
                 lpfx = st.layer_prefix(u.layer)
-                loc = k[len(lpfx):] if k.startswith(lpfx) else k
                 try:
-                    g = group_of_fn(loc, st)
-                    _add_grp(f"L{u.layer}.{g}", u.uid)
+                    _add_grp(f"L{u.layer}.{_group_of_loc(k[len(lpfx):] if k.startswith(lpfx) else k)}", u.uid)
                     resolved_from_st = True
                 except Exception:
                     pass
-
         if u.role == "lm_head":
-            direct["head"] = u.uid
-            direct["lm_head"] = u.uid
-            direct["lm_head.weight"] = u.uid
+            direct["head"] = direct["lm_head"] = direct["lm_head.weight"] = u.uid
         elif u.role == "attn":
-            if any("o_proj" in k or "wo_ud" in k or k.endswith(".wo") or ".wo." in k for k in u.keys):
-                _add_grp(f"L{u.layer}.attn_out", u.uid)
-                _add_grp(f"L{u.layer}.attn_o", u.uid)
-            else:
-                _add_grp(f"L{u.layer}.attn_in", u.uid)
-                _add_grp(f"L{u.layer}.attn_qkv", u.uid)
-        elif u.role == "linear_attn":
-            if not resolved_from_st:
-                if any("out_proj" in k or "o_proj" in k for k in u.keys):
-                    _add_grp(f"L{u.layer}.la_out", u.uid)
-                else:
-                    _add_grp(f"L{u.layer}.la_in", u.uid)
-        elif u.role == "mlp":
-            if any("down_proj" in k or ".w2" in k or "fc2" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.mlp_out", u.uid)
-            else:
-                _add_grp(f"L{u.layer}.mlp_in", u.uid)
-        elif u.role == "shared":
-            if any("down_proj" in k or ".w2" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.sh_out", u.uid)
-            else:
-                _add_grp(f"L{u.layer}.sh_in", u.uid)
+            is_o = any("o_proj" in k or "wo_ud" in k or k.endswith(".wo") or ".wo." in k for k in u.keys)
+            for suf in (("attn_out", "attn_o") if is_o else ("attn_in", "attn_qkv")):
+                _add_grp(f"L{u.layer}.{suf}", u.uid)
+        elif u.role == "linear_attn" and not resolved_from_st:
+            _add_grp(f"L{u.layer}.{'la_out' if any('out_proj' in k or 'o_proj' in k for k in u.keys) else 'la_in'}", u.uid)
+        elif u.role in ("mlp", "shared"):
+            pfx = "mlp" if u.role == "mlp" else "sh"
+            is_out = any("down_proj" in k or ".w2" in k or (u.role == "mlp" and "fc2" in k) for k in u.keys)
+            _add_grp(f"L{u.layer}.{pfx}_{'out' if is_out else 'in'}", u.uid)
         elif u.role == "mixer":
-            if any("attn_hyper_connection" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.mix_attn", u.uid)
-            if any("mlp_hyper_connection" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.mix_mlp", u.uid)
-            if any("input_mix_weight_down" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.mix_down", u.uid)
-            if any("input_mix_weight_up" in k for k in u.keys):
-                _add_grp(f"L{u.layer}.mix_up", u.uid)
+            for needle, suf in _MIXER_TAGS:
+                if any(needle in k for k in u.keys):
+                    _add_grp(f"L{u.layer}.{suf}", u.uid)
         elif u.role == "ple_proj":
             _add_grp(f"L{u.layer}.ple", u.uid)
         elif u.role == "experts":
-            suf = "ex_down" if u.uid.endswith(".down") else "ex_gate_up"
-            _add_grp(f"L{u.layer}.{suf}", u.uid)
+            _add_grp(f"L{u.layer}.{'ex_down' if u.uid.endswith('.down') else 'ex_gate_up'}", u.uid)
     return direct, groups
 
 
 def _extract_kl_val(val) -> float | None:
     """Extract numeric KL value from either a bare float or a ``measure.py`` ``{"kl": ...}`` dict."""
     if isinstance(val, dict):
-        v = val.get("kl")
-        if v is None:
-            v = val.get("kl_item_mean")
-        if v is None:
+        val = val.get("kl") if val.get("kl") is not None else val.get("kl_item_mean")
+        if val is None:
             return None
-        val = v
     try:
         return float(val)
     except (TypeError, ValueError):
         return None
+
+
+def _iter_sens_docs(sensitivity_dir: Path | str | None, *, strict: bool = False) -> list[tuple[Path, dict]]:
+    """Read valid JSON dict documents from ``sensitivity_dir`` (raising AutoMapError when ``strict=True``)."""
+    if sensitivity_dir is None:
+        return []
+    docs: list[tuple[Path, dict]] = []
+    for fp in _collect_sensitivity_files(Path(sensitivity_dir)):
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            if strict:
+                raise AutoMapError(f"--sensitivity {fp}: invalid JSON ({e})") from None
+            continue
+        if isinstance(doc, dict):
+            docs.append((fp, doc))
+    return docs
+
+
+def _accum_domain_layer_vecs(
+    dst: dict[str, dict[int, list[float]]],
+    src: dict,
+    *,
+    clamp_nonneg: bool = False,
+) -> None:
+    """Accumulate ``{domain: {layer_int: [float, ...]}}`` vectors from a sensitivity JSON section."""
+    for dom, by_layer in src.items():
+        if not isinstance(by_layer, dict):
+            continue
+        for lkey, vec in by_layer.items():
+            if not isinstance(vec, list) or not vec:
+                continue
+            try:
+                li = int(lkey)
+                vals = [max(0.0, float(x)) if clamp_nonneg else float(x) for x in vec]
+            except (TypeError, ValueError):
+                continue
+            if clamp_nonneg and not all(math.isfinite(x) for x in vals):
+                continue
+            cur = dst.setdefault(str(dom), {}).get(li)
+            if cur is None:
+                dst[str(dom)][li] = vals
+            elif len(cur) == len(vals):
+                dst[str(dom)][li] = [a + b for a, b in zip(cur, vals)]
 
 
 def _load_sensitivity_costs(
@@ -964,14 +978,7 @@ def _load_sensitivity_costs(
     head_unit: AllocUnit | None = None,
     st=None,
 ) -> dict[str, dict[str, float]]:
-    """Load per-unit sensitivity KL damage curves from ``sensitivity_dir`` (JSON file or directory of JSON tables).
-
-    Accepts standard ``fitq budget measure`` (including recursive ``<domain>/result.json`` subdirs and
-    group-level keys like ``L0.mlp_in``/``L0.attn_qkv``/``L0.attn_o``/``L0.mlp_out``) and
-    ``fitq.budget.auto_sensitivity`` output layouts.
-    Averages KL curves across all JSON files in ``sensitivity_dir`` and extrapolates missing widths via
-    the canonical ``OPTION2_LADDER`` MSE ratios.
-    """
+    """Load per-unit sensitivity KL damage curves from ``sensitivity_dir`` (JSON file or directory of JSON tables)."""
     p = Path(sensitivity_dir)
     if not p.exists():
         raise AutoMapError(f"--sensitivity {sensitivity_dir}: file or directory not found")
@@ -983,76 +990,53 @@ def _load_sensitivity_costs(
     all_units = list(units) + ([head_unit] if head_unit is not None else [])
     numel_by_uid = {u.uid: max(1, int(u.numel)) for u in all_units}
 
+    def _iter_valid_widths(fp: Path, raw_id: Any, wdict: dict):
+        for wk, val in wdict.items():
+            cw = _SENS_WIDTH_ALIAS.get(str(wk).strip().lower())
+            if cw is None:
+                continue
+            fv = _extract_kl_val(val)
+            if fv is None:
+                continue
+            if not math.isfinite(fv) or fv < 0.0:
+                raise AutoMapError(f"--sensitivity {fp}: non-finite or negative damage for {raw_id}[{wk}]={val!r}")
+            yield cw, fv
+
     accum: dict[str, dict[str, list[float]]] = {}
     n_tables = 0
-    for fp in files:
-        try:
-            doc = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
-            raise AutoMapError(f"--sensitivity {fp}: invalid JSON ({e})") from None
-        if not isinstance(doc, dict):
-            continue
+    for fp, doc in _iter_sens_docs(p, strict=True):
         raw_map = doc.get("units") or doc.get("damage") or doc.get("rows") or doc
         if not isinstance(raw_map, dict):
             continue
         matched_here = 0
         direct_matched_uids: set[str] = set()
-
-        # Pass 1: Exact per-projection / tensor-key matches (highest precedence)
         for raw_id, wdict in raw_map.items():
-            if not isinstance(wdict, dict):
-                continue
-            uid = direct_aliases.get(str(raw_id))
+            uid = direct_aliases.get(str(raw_id)) if isinstance(wdict, dict) else None
             if uid is None:
                 continue
-            for wk, val in wdict.items():
-                cw = _SENS_WIDTH_ALIAS.get(str(wk).strip().lower())
-                if cw is None:
-                    continue
-                fv = _extract_kl_val(val)
-                if fv is None:
-                    continue
-                if not math.isfinite(fv) or fv < 0.0:
-                    raise AutoMapError(f"--sensitivity {fp}: non-finite or negative damage for {raw_id}[{wk}]={val!r}")
+            for cw, fv in _iter_valid_widths(fp, raw_id, wdict):
                 accum.setdefault(uid, {}).setdefault(cw, []).append(fv)
                 direct_matched_uids.add(uid)
                 matched_here += 1
-
-        # Pass 2: Budget group-key aliases (L0.mlp_in -> gate_proj+up_proj, L0.attn_qkv -> q+k+v, etc.)
-        # Splits multi-unit group KL proportionally by parameter count so sum(D_i) == D_group & density is preserved!
         for raw_id, wdict in raw_map.items():
-            if not isinstance(wdict, dict):
-                continue
-            targets = group_aliases.get(str(raw_id))
+            targets = group_aliases.get(str(raw_id)) if isinstance(wdict, dict) else None
             if not targets:
                 continue
             unmatched_targets = [uid for uid in targets if uid not in direct_matched_uids]
             if not unmatched_targets:
                 continue
             tot_numel = float(sum(numel_by_uid.get(uid, 1) for uid in targets))
-            for wk, val in wdict.items():
-                cw = _SENS_WIDTH_ALIAS.get(str(wk).strip().lower())
-                if cw is None:
-                    continue
-                fv = _extract_kl_val(val)
-                if fv is None:
-                    continue
-                if not math.isfinite(fv) or fv < 0.0:
-                    raise AutoMapError(f"--sensitivity {fp}: non-finite or negative damage for {raw_id}[{wk}]={val!r}")
+            for cw, fv in _iter_valid_widths(fp, raw_id, wdict):
                 for uid in unmatched_targets:
                     share = float(numel_by_uid.get(uid, 1)) / tot_numel if len(targets) > 1 else 1.0
                     accum.setdefault(uid, {}).setdefault(cw, []).append(fv * share)
                     matched_here += 1
-
         if matched_here > 0:
             n_tables += 1
 
     if n_tables == 0 or not accum:
-        raise AutoMapError(
-            f"--sensitivity {sensitivity_dir}: no matching unit sensitivity rows found for this model"
-        )
+        raise AutoMapError(f"--sensitivity {sensitivity_dir}: no matching unit sensitivity rows found for this model")
 
-    # Interpolate any missing widths using canonical OPTION2_LADDER MSE ratio anchored on nearest measured width
     out: dict[str, dict[str, float]] = {}
     for u in all_units:
         meas = accum.get(u.uid)
@@ -1066,7 +1050,6 @@ def _load_sensitivity_costs(
             else:
                 nearest_w = min(avg_m, key=lambda mw: abs(WIDTH_BITS[mw] - WIDTH_BITS[w]))
                 curve[w] = avg_m[nearest_w] * (WIDTH_MSE[w] / max(WIDTH_MSE[nearest_w], 1e-12))
-        # Enforce monotonicity (wider width never predicts higher damage than narrower width)
         run = None
         for w in WIDTH_ORDER:
             run = curve[w] if run is None else min(run, curve[w])
@@ -1076,64 +1059,23 @@ def _load_sensitivity_costs(
 
 
 def _load_route_counts(sensitivity_dir: Path | str | None) -> dict[str, dict[int, list[float]]] | None:
-    """Load optional per-domain, per-layer MoE expert routing counts from ``sensitivity_dir``.
-
-    Accepts ``{"route_counts": {domain: {layer_str: [c_0, ..., c_{E-1}]}}}`` (written by
-    ``fitq.budget.auto_sensitivity`` or ``fitq.budget.measure --route-counts``).
-    Returns ``{domain: {layer_int: [float, ...]}}`` or ``None`` if absent.
-    """
-    if sensitivity_dir is None:
-        return None
-    files = _collect_sensitivity_files(Path(sensitivity_dir))
-    if not files:
-        return None
-
+    """Load optional per-domain, per-layer MoE expert routing counts from ``sensitivity_dir``."""
     merged: dict[str, dict[int, list[float]]] = {}
-    for fp in files:
-        try:
-            doc = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(doc, dict):
-            continue
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
         rc = doc.get("route_counts")
-        if not isinstance(rc, dict) or not rc:
-            continue
-        for dom, by_layer in rc.items():
-            if not isinstance(by_layer, dict):
-                continue
-            for lkey, counts in by_layer.items():
-                if not isinstance(counts, list) or not counts:
-                    continue
-                try:
-                    li = int(lkey)
-                    vals = [float(x) for x in counts]
-                except (TypeError, ValueError):
-                    continue
-                cur = merged.setdefault(str(dom), {}).get(li)
-                if cur is None:
-                    merged[str(dom)][li] = vals
-                elif len(cur) == len(vals):
-                    merged[str(dom)][li] = [a + b for a, b in zip(cur, vals)]
+        if isinstance(rc, dict) and rc:
+            _accum_domain_layer_vecs(merged, rc, clamp_nonneg=False)
     return merged if merged else None
 
 
 def _load_expert_errors(sensitivity_dir: Path | str | None, units: list[AllocUnit], st=None) -> dict[str, list[float]]:
     """Load optional per-expert normalized errors ``expert_errors[uid] = [err_0, ..., err_{E-1}]`` from ``sensitivity_dir``."""
-    if sensitivity_dir is None:
-        return {}
-    files = _collect_sensitivity_files(Path(sensitivity_dir))
-    if not files:
+    docs = _iter_sens_docs(sensitivity_dir)
+    if not docs:
         return {}
     direct_aliases, group_aliases = _unit_aliases(units, head_unit=None, st=st)
     out: dict[str, list[float]] = {}
-    for fp in files:
-        try:
-            doc = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(doc, dict):
-            continue
+    for _fp, doc in docs:
         ee = doc.get("expert_errors")
         if not isinstance(ee, dict):
             continue
@@ -1205,67 +1147,18 @@ def _load_expert_role_mses() -> dict[str, dict[str, float]]:
 def _load_routed_energy(
     sensitivity_dir: Path | str | None,
 ) -> dict[str, dict[str, dict[int, list[float]]]] | None:
-    """Load optional per-domain, per-layer MoE routed output-perturbation energy from ``sensitivity_dir``.
-
-    Accepts canonical ``auto_sensitivity.py`` keys (``gate_up`` / ``down`` / optional ``counts``) as well as
-    ``gate_up_out`` / ``down_out`` aliases. Returns ``None`` when absent (backward compatible with older tables).
-    """
-    if sensitivity_dir is None:
-        return None
-    files = _collect_sensitivity_files(Path(sensitivity_dir))
-    if not files:
-        return None
-
-    merged: dict[str, dict[str, dict[int, list[float]]]] = {
-        "gate_up": {},
-        "down": {},
-        "counts": {},
-    }
-    key_map = (
-        ("gate_up", ("gate_up", "gate_up_out")),
-        ("down", ("down", "down_out")),
-        ("counts", ("counts",)),
-    )
-    for fp in files:
-        try:
-            doc = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(doc, dict):
-            continue
+    """Load optional per-domain, per-layer MoE routed output-perturbation energy from ``sensitivity_dir``."""
+    merged: dict[str, dict[str, dict[int, list[float]]]] = {"gate_up": {}, "down": {}, "counts": {}}
+    key_map = (("gate_up", ("gate_up", "gate_up_out")), ("down", ("down", "down_out")), ("counts", ("counts",)))
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
         re_doc = doc.get("routed_energy")
         if not isinstance(re_doc, dict) or not re_doc:
             continue
         for dst_sec, src_keys in key_map:
-            sec_obj = None
-            for sk in src_keys:
-                cand = re_doc.get(sk)
-                if isinstance(cand, dict) and cand:
-                    sec_obj = cand
-                    break
-            if sec_obj is None:
-                continue
-            for dom, by_layer in sec_obj.items():
-                if not isinstance(by_layer, dict):
-                    continue
-                for lkey, vec in by_layer.items():
-                    if not isinstance(vec, list) or not vec:
-                        continue
-                    try:
-                        li = int(lkey)
-                        vals = [max(0.0, float(x)) for x in vec]
-                    except (TypeError, ValueError):
-                        continue
-                    if not all(math.isfinite(x) for x in vals):
-                        continue
-                    cur = merged[dst_sec].setdefault(str(dom), {}).get(li)
-                    if cur is None:
-                        merged[dst_sec][str(dom)][li] = vals
-                    elif len(cur) == len(vals):
-                        merged[dst_sec][str(dom)][li] = [a + b for a, b in zip(cur, vals)]
-
-    has_any = bool(merged["gate_up"] or merged["down"])
-    return merged if has_any else None
+            sec_obj = next((re_doc[sk] for sk in src_keys if isinstance(re_doc.get(sk), dict) and re_doc[sk]), None)
+            if sec_obj is not None:
+                _accum_domain_layer_vecs(merged[dst_sec], sec_obj, clamp_nonneg=True)
+    return merged if (merged["gate_up"] or merged["down"]) else None
 
 
 def _combine_domain_vectors(
@@ -1537,41 +1430,6 @@ def _evaluate_per_expert_option(
     }
 
 
-def _allocate_per_expert_widths(
-    layer: int,
-    layer_width: str,
-    n_experts: int,
-    route_counts: dict[str, dict[int, list[float]]],
-    *,
-    expert_err_vec: list[float] | None = None,
-    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
-    kind: str = "gate_up",
-    prefer_speed: bool = False,
-    allow_lowbit: bool = True,
-    combine: str = "max",
-    max_weight: float = 0.7,
-    beta: float = 0.5,
-) -> list[str] | None:
-    """Allocate per-expert widths around a layer's width using smooth Dirichlet usage, true routed energy
-    when available (else optional ``err_e``), role MSEs, ``perexpert.solve_capped``, and ``allow_lowbit`` floor."""
-    dummy_u = AllocUnit(f"L{layer}.experts.{kind}", layer, "experts", (), max(1, n_experts), 0, 1.0, is_expert=True)
-    res = _evaluate_per_expert_option(
-        dummy_u,
-        layer_width,
-        n_experts,
-        topk=1,
-        route_counts=route_counts,
-        expert_err_vec=expert_err_vec,
-        routed_energy=routed_energy,
-        prefer_speed=prefer_speed,
-        allow_lowbit=allow_lowbit,
-        combine=combine,
-        max_weight=max_weight,
-        beta=beta,
-    )
-    return res["widths"] if res is not None else None
-
-
 def _active_read_bytes(
     u: AllocUnit,
     width: str,
@@ -1798,14 +1656,23 @@ def generate(
     warnings: list[str] = []
     pe_cache: dict[tuple[str, str], dict | None] = {}
 
+    usage_by_layer: dict[int, tuple[list[float], list[float]]] = {}
+    p_true_by_layer: dict[int, list[float]] = {}
+    if route_counts is not None and n_experts > 1:
+        for u in solve_units:
+            if u.is_expert and u.layer not in usage_by_layer:
+                usage_res = _compute_per_expert_usage_and_shares(
+                    u.layer, n_experts, route_counts, combine=per_expert_combine, max_weight=per_expert_max_weight
+                )
+                if usage_res is not None:
+                    usage_by_layer[u.layer] = usage_res
+                    p_true_by_layer[u.layer] = usage_res[1]
+
     if norm_uniform_bits is not None:
         u_w = _BITS_TO_WIDTH_STR[float(norm_uniform_bits)]
         target_bpw = float(norm_uniform_bits)
         target_gb_val = None
-        allowed = {
-            u.uid: (("8",) if u.role in rules.PLAIN8_PINNED_ROLES else (u_w,))
-            for u in solve_units
-        }
+        allowed = {u.uid: (("8",) if u.role in rules.PLAIN8_PINNED_ROLES else (u_w,)) for u in solve_units}
         pos = {u.uid: 0 for u in solve_units}
         cur_bytes = sum(u.storage_bytes(allowed[u.uid][0]) for u in solve_units)
 
@@ -1816,50 +1683,23 @@ def generate(
     else:
         solver_name = "dp_knapsack"
         budget_res = resolve_targeting_budget(
-            info=info,
-            solve_units=solve_units,
-            bpw=bpw,
-            target_gb=target_gb,
-            vram_gib=vram_gib,
-            cards=cards,
-            context_tokens=context_tokens,
-            users=users,
-            kv_dtype=kv_dtype,
-            reserve_gib=reserve_gib,
-            drafter=drafter,
-            include_vision_vram=include_vision_vram,
-            is_moe=is_moe,
-            n_layers=n_layers,
-            prefer_speed=prefer_speed,
-            alloc=alloc,
-            allow_lowbit=allow_lowbit,
-            mapped_params=mapped_params,
-            kept_total_params=kept_total_params,
-            trunk_scale_total=trunk_scale_total,
-            fixed_disk_bytes=fixed_disk_bytes,
-            fixed_text_bytes=fixed_text_bytes,
-            replicated_text_bytes=replicated_text_bytes,
-            vis_disk_bytes=vis_disk_bytes,
-            vis_vram_bytes=vis_vram_bytes,
-            min_solve_storage=min_solve_storage,
-            max_solve_storage=max_solve_storage,
-            lm_head_plain8_bytes=lm_head_plain8_bytes,
-            head_in_dp=head_in_dp,
-            allowed_fn=_allowed_for_unit,
-            error_cls=AutoMapError,
+            info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb, vram_gib=vram_gib,
+            cards=cards, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+            reserve_gib=reserve_gib, drafter=drafter, include_vision_vram=include_vision_vram,
+            is_moe=is_moe, n_layers=n_layers, prefer_speed=prefer_speed, alloc=alloc,
+            allow_lowbit=allow_lowbit, mapped_params=mapped_params, kept_total_params=kept_total_params,
+            trunk_scale_total=trunk_scale_total, fixed_disk_bytes=fixed_disk_bytes,
+            fixed_text_bytes=fixed_text_bytes, replicated_text_bytes=replicated_text_bytes,
+            vis_disk_bytes=vis_disk_bytes, vis_vram_bytes=vis_vram_bytes,
+            min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
+            lm_head_plain8_bytes=lm_head_plain8_bytes, head_in_dp=head_in_dp,
+            allowed_fn=_allowed_for_unit, error_cls=AutoMapError,
         )
-        target_bpw = budget_res["target_bpw"]
-        target_solve_bytes = budget_res["target_solve_bytes"]
-        strict_cap = budget_res["strict_cap"]
-        target_gb_val = budget_res["target_gb_val"]
-        vram_budget_info = budget_res["vram_budget_info"]
-        allowed = budget_res["allowed"]
-        cap_level = budget_res["cap_level"]
-        floor_relax = budget_res["floor_relax"]
-        end_floor_relax = budget_res["end_floor_relax"]
+        target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
+        strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
+        allowed, cap_level = budget_res["allowed"], budget_res["cap_level"]
+        floor_relax, end_floor_relax = budget_res["floor_relax"], budget_res["end_floor_relax"]
 
-        # M1: Sublayer-normalized heuristic proxy (numel ** 0.35) gives small MLA/GQA bottlenecks proper extra bits
-        #     without starving middle MLPs at tight budgets!
         def proxy_q(u: AllocUnit, w: str) -> float:
             return u.importance * (float(u.numel) ** 0.35) * WIDTH_MSE[w]
 
@@ -1874,8 +1714,7 @@ def generate(
                 if u.uid in sens_curves:
                     matched_units_count += 1
                     for w in u_al:
-                        pq = proxy_q(u, w)
-                        kv = sens_curves[u.uid][w]
+                        pq, kv = proxy_q(u, w), sens_curves[u.uid][w]
                         if pq > 0.0 and kv > 0.0:
                             ratios.append(kv / pq)
                 elif len(u_al) > 1:
@@ -1892,39 +1731,11 @@ def generate(
 
         def base_q(u: AllocUnit, w: str) -> float:
             if sens_curves is not None:
-                if u.uid in sens_curves:
-                    return sens_curves[u.uid][w]
-                return sens_calib_scale * proxy_q(u, w)
+                return sens_curves[u.uid][w] if u.uid in sens_curves else sens_calib_scale * proxy_q(u, w)
             return proxy_q(u, w)
 
-        usage_by_layer: dict[int, tuple[list[float], list[float]]] = {}
-        p_true_by_layer: dict[int, list[float]] = {}
-        if route_counts is not None and n_experts > 1:
-            for u in solve_units:
-                if u.is_expert and u.layer not in usage_by_layer:
-                    usage_res = _compute_per_expert_usage_and_shares(
-                        u.layer,
-                        n_experts,
-                        route_counts,
-                        combine=per_expert_combine,
-                        max_weight=per_expert_max_weight,
-                    )
-                    if usage_res is not None:
-                        usage_by_layer[u.layer] = usage_res
-                        p_true_by_layer[u.layer] = usage_res[1]
-
-        # H4: Precompute per-expert options BEFORE running DP so skewed MoE layers are priced with their true
-        #     w_equiv damage and true routing-weighted read_1u / read_8u inside the knapsack!
-        #     If tight budget already forced < 3-bit options into the DP, allow < 3-bit inside per-expert too
-        #     so 3.0-bit units never hit a silent uniform cliff while 2.5-bit units split.
         eff_pe_allow_lowbit = bool(
-            allow_lowbit
-            or any(
-                _width_bits(w) < 3.0 - 1e-9
-                for u in solve_units
-                if u.is_expert
-                for w in allowed[u.uid]
-            )
+            allow_lowbit or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
         )
         if use_per_expert and route_counts is not None and n_experts > 1:
             for u in solve_units:
@@ -1936,42 +1747,27 @@ def generate(
                 kind_u = "down" if u.uid.endswith(".down") else "gate_up"
                 re_w = (
                     _compute_per_expert_routed_energy_weight(
-                        u.layer,
-                        kind_u,
-                        n_experts,
-                        route_counts,
-                        routed_energy,
-                        combine=per_expert_combine,
-                        max_weight=per_expert_max_weight,
+                        u.layer, kind_u, n_experts, route_counts, routed_energy,
+                        combine=per_expert_combine, max_weight=per_expert_max_weight,
                     )
                     if routed_energy is not None
                     else None
                 )
                 base_al = list(allowed[u.uid])
-                lo_b = _width_bits(base_al[0])
-                hi_b = _width_bits(base_al[-1])
-                for w in base_al:
-                    if w == "8":
-                        continue
-                    pe_cache[(u.uid, w)] = _evaluate_per_expert_option(
-                        u,
-                        w,
-                        n_experts,
-                        topk,
-                        route_counts,
-                        expert_err_vec=err_vec,
-                        routed_energy_weight=re_w,
-                        unit_damage_curve=u_curve,
-                        prefer_speed=prefer_speed,
-                        allow_lowbit=eff_pe_allow_lowbit,
-                        combine=per_expert_combine,
-                        max_weight=per_expert_max_weight,
-                        beta=per_expert_beta,
-                        usage_res=u_res,
+                lo_b, hi_b = _width_bits(base_al[0]), _width_bits(base_al[-1])
+
+                def _eval_pe(w_arg: str):
+                    return _evaluate_per_expert_option(
+                        u, w_arg, n_experts, topk, route_counts,
+                        expert_err_vec=err_vec, routed_energy_weight=re_w, unit_damage_curve=u_curve,
+                        prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
+                        combine=per_expert_combine, max_weight=per_expert_max_weight,
+                        beta=per_expert_beta, usage_res=u_res,
                     )
-                # Unlock exact fractional per-expert mean steps strictly inside the unit's allowed interval so
-                # budgets near a floor (e.g. 3.20 bpw with allow_lowbit=False) split cleanly instead of snapping
-                # 80%+ of units to uniform 3.0.
+
+                for w in base_al:
+                    if w != "8":
+                        pe_cache[(u.uid, w)] = _eval_pe(w)
                 if u.numel % n_experts == 0:
                     extra_frac: list[str] = []
                     for fm in _PE_FRAC_MEAN_WIDTHS:
@@ -1980,22 +1776,7 @@ def generate(
                             continue
                         if abs(2.0 * fb * n_experts - round(2.0 * fb * n_experts)) > 1e-9:
                             continue
-                        pe_f = _evaluate_per_expert_option(
-                            u,
-                            fm,
-                            n_experts,
-                            topk,
-                            route_counts,
-                            expert_err_vec=err_vec,
-                            routed_energy_weight=re_w,
-                            unit_damage_curve=u_curve,
-                            prefer_speed=prefer_speed,
-                            allow_lowbit=eff_pe_allow_lowbit,
-                            combine=per_expert_combine,
-                            max_weight=per_expert_max_weight,
-                            beta=per_expert_beta,
-                            usage_res=u_res,
-                        )
+                        pe_f = _eval_pe(fm)
                         if pe_f is not None and pe_f.get("damage") is not None and len(set(pe_f["widths"])) > 1:
                             pe_cache[(u.uid, fm)] = pe_f
                             extra_frac.append(fm)
@@ -2004,36 +1785,24 @@ def generate(
 
         def raw_q(u: AllocUnit, w: str) -> float:
             pe_opt = pe_cache.get((u.uid, w))
-            if pe_opt is not None and pe_opt.get("damage") is not None:
-                return float(pe_opt["damage"])
-            return base_q(u, w)
+            return float(pe_opt["damage"]) if (pe_opt is not None and pe_opt.get("damage") is not None) else base_q(u, w)
 
-        def unit_read_1u(u: AllocUnit, w: str) -> float:
+        def _unit_read(u: AllocUnit, w: str, n_u: int) -> float:
             pe_opt = pe_cache.get((u.uid, w))
             if pe_opt is not None:
-                return float(pe_opt["read_1u"])
-            return _active_read_bytes(u, w, 1, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
+                return float(pe_opt["read_1u" if n_u == 1 else "read_8u"])
+            return _active_read_bytes(u, w, n_u, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
 
-        def unit_read_8u(u: AllocUnit, w: str) -> float:
-            pe_opt = pe_cache.get((u.uid, w))
-            if pe_opt is not None:
-                return float(pe_opt["read_8u"])
-            return _active_read_bytes(u, w, 8, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
-
-        # H5: Normalize s_q, s_r1, s_r8 independently AT THE OPERATING POINT target_bpw!
-        op_w = {
-            u.uid: min(allowed[u.uid], key=lambda w: abs(_width_bits(w) - target_bpw))
-            for u in solve_units
-        }
+        op_w = {u.uid: min(allowed[u.uid], key=lambda w: abs(_width_bits(w) - target_bpw)) for u in solve_units}
         s_q = sum(raw_q(u, op_w[u.uid]) for u in solve_units) or 1.0
-        s_r1 = sum(unit_read_1u(u, op_w[u.uid]) for u in solve_units) or 1.0
-        s_r8 = sum(unit_read_8u(u, op_w[u.uid]) for u in solve_units) or 1.0
+        s_r1 = sum(_unit_read(u, op_w[u.uid], 1) for u in solve_units) or 1.0
+        s_r8 = sum(_unit_read(u, op_w[u.uid], 8) for u in solve_units) or 1.0
 
         def cost(u: AllocUnit, w: str) -> float:
             qn = raw_q(u, w) / s_q
             if speed_weight <= 0.0:
                 return qn
-            rn = 0.5 * (unit_read_1u(u, w) / s_r1) + 0.5 * (unit_read_8u(u, w) / s_r8)
+            rn = 0.5 * (_unit_read(u, w, 1) / s_r1) + 0.5 * (_unit_read(u, w, 8) / s_r8)
             return (1.0 - speed_weight) * qn + speed_weight * rn
 
         pos, cur_bytes = _solve_exact_dp_with_polish(
@@ -2043,29 +1812,11 @@ def generate(
     groups: dict[str, str] = {}
     code_params: Counter[str] = Counter()
     role_widths: dict[str, Counter[str]] = {}
-    mapped_payload = 0.0
-    actual_solve_bytes = 0.0
-    read_1u = 0.0
-    read_8u = 0.0
-    total_damage = 0.0
+    mapped_payload = actual_solve_bytes = read_1u = read_8u = total_damage = 0.0
     lowbit_params = 0
     head_default_kind = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = head_default_kind
     per_expert_applied = False
-    if norm_uniform_bits is not None:
-        p_true_by_layer = {}
-        if route_counts is not None and n_experts > 1:
-            for u in solve_units:
-                if u.is_expert and u.layer not in p_true_by_layer:
-                    usage_res = _compute_per_expert_usage_and_shares(
-                        u.layer,
-                        n_experts,
-                        route_counts,
-                        combine=per_expert_combine,
-                        max_weight=per_expert_max_weight,
-                    )
-                    if usage_res is not None:
-                        p_true_by_layer[u.layer] = usage_res[1]
 
     for u in solve_units:
         w = allowed[u.uid][pos[u.uid]]
@@ -2184,63 +1935,36 @@ def generate(
     needs_lowbit = bool(lowbit_params > LOWBIT_GATE_WEIGHTS)
     loop_passes = info.get("loop_passes") or {}
 
-    width_map = {
-        "format": WIDTHMAP_FORMAT,
-        "allocation_source": alloc_source,
-        "groups": dict(sorted(groups.items())),
-    }
+    width_map = {"format": WIDTHMAP_FORMAT, "allocation_source": alloc_source, "groups": dict(sorted(groups.items()))}
     summary = {
-        "allocation_source": alloc_source,
-        "solver": solver_name,
-        "alloc": alloc,
-        "prefer_speed": bool(prefer_speed),
-        "speed_weight": speed_weight,
-        "per_expert": per_expert_applied,
-        "is_moe": is_moe,
-        "n_layers": info["n_layers"],
+        "allocation_source": alloc_source, "solver": solver_name, "alloc": alloc,
+        "prefer_speed": bool(prefer_speed), "speed_weight": speed_weight, "per_expert": per_expert_applied,
+        "is_moe": is_moe, "n_layers": info["n_layers"],
         "loop_passes": {str(k): v for k, v in sorted(loop_passes.items())},
-        "group_count": len(groups),
-        "unit_count": len(trunk_units),
-        "mapped_params": mapped_params,
-        "total_params": total_params,
-        "lowbit_params": lowbit_params,
-        "needs_lowbit": needs_lowbit,
-        "head_width": head_width,
-        "tied_embeddings": info["tied_embeddings"],
-        "has_table": info["has_table"],
-        "table_mode": info["table_mode"],
-        "end_floor_relax": end_floor_relax,
-        "floor_relax": floor_relax,
-        "target_bpw": round(target_bpw, 4),
-        "target_gb": target_gb_val,
-        "target_vram_gib": vram_gib,
-        "predicted_bpw": round(predicted_trunk_bpw, 4),
-        "predicted_total_bpw": round(predicted_total_bpw, 4),
+        "group_count": len(groups), "unit_count": len(trunk_units),
+        "mapped_params": mapped_params, "total_params": total_params,
+        "lowbit_params": lowbit_params, "needs_lowbit": needs_lowbit, "head_width": head_width,
+        "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"], "table_mode": info["table_mode"],
+        "end_floor_relax": end_floor_relax, "floor_relax": floor_relax,
+        "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val, "target_vram_gib": vram_gib,
+        "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
         "predicted_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "disk_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
-        "vision_mode": vision,
-        "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
+        "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
         "vision_vram_gib": round(vis_vram_bytes / float(mem.GIB), 4) if include_vision_vram else 0.0,
-        "has_vision": info["has_vision"],
-        "mtp_mode": mtp,
-        "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4),
-        "has_mtp": info["has_mtp"],
-        "embedding_mode": embedding,
-        "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
+        "has_vision": info["has_vision"], "mtp_mode": mtp,
+        "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
+        "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),
         "active_read_gb_1u": round(read_1u / float(mem.GB), 6),
         "active_read_gb_8u": round(read_8u / float(mem.GB), 6),
         "predicted_damage_proxy": round(total_damage, 6),
-        "code_shares": code_shares,
-        "role_widths": role_summary,
-        "tp_safe": eff_tp_safe,
-        "native_tp": native_tp,
-        "serving_vram": serving_vram,
-        "conversion_resources": conv_est,
-        "sensitivity_matched_units": matched_units_count,
-        "sensitivity_unmatched_units": len(unmatched_units),
+        "code_shares": code_shares, "role_widths": role_summary,
+        "tp_safe": eff_tp_safe, "native_tp": native_tp,
+        "serving_vram": serving_vram, "conversion_resources": conv_est,
+        "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         "warnings": warnings,
     }
     return {"width_map": width_map, "summary": summary}

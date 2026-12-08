@@ -74,19 +74,19 @@ from fitq.text.ingest import (
     IngestError,
     StructuredDoc,
     _allocate_counts,
-    _apply_chat_template_safe,
     _encode_tokens,
     _fingerprint_sources,
     _has_reasoning_trace,
     _load_plan_structured_documents,
     _load_tokenizer,
-    _merge_leading_system_messages,
     _message_char_len,
     _render_chat_messages,
     _stratified_doc_order,
     default_eval_source,
+    find_assistant_token_spans as _find_assistant_token_spans,
     parse_domain_weights,
     parse_text_specs,
+    resolve_pad_token_id as _resolve_pad_token_id,
 )
 from fitq.text.schema import (
     DEFAULT_HC_THRESHOLD,
@@ -164,227 +164,27 @@ def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
     free_cuda_mem(dev, min_free_gib=min_free_gib)
 
 
-def _common_prefix_len_str(a: str, b: str) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
-def _common_prefix_len_ids(a: list[int], b: list[int]) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
-def _tool_call_anchor(msg: dict[str, Any]) -> str:
-    """Extract a short literal anchor string from OpenAI/HF ``tool_calls`` or ``function_call`` for fallback span alignment."""
-    tc = msg.get("tool_calls")
-    if isinstance(tc, list):
-        for item in tc:
-            if not isinstance(item, dict):
-                continue
-            fn = item.get("function")
-            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
-                return fn["name"].strip()
-            if isinstance(item.get("name"), str) and item["name"].strip():
-                return item["name"].strip()
-    fc = msg.get("function_call")
-    if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"].strip():
-        return fc["name"].strip()
-    return ""
-
-
-def _find_assistant_token_spans(
-    msgs: list[dict[str, Any]],
-    tok: Any,
-    full_str: str,
-    full_ids: list[int],
+def _attach_tag_summaries(
+    info: dict,
     *,
-    enable_thinking: bool | None = None,
-    tools: list[dict[str, Any]] | None = None,
-) -> list[tuple[int, int]]:
-    """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``.
-
-    Aligns against ``apply_chat_template(..., add_generation_prompt=True, enable_thinking=...)``
-    when available, with turn-ordered cursor advancement and content/reasoning/tool-call fallback
-    for thinking templates (including templates that strip reasoning from historical turns) or
-    custom/stub tokenizers.
-    """
-    norm_msgs = _merge_leading_system_messages(msgs)
-    want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
-    char_spans: list[tuple[int, int]] = []
-    n_full = len(full_str)
-    cursor = 0
-
-    for i, msg in enumerate(norm_msgs):
-        role = str(msg.get("role", "")).strip().lower()
-        if role != "assistant":
-            # Advance cursor past non-assistant turns so short assistant replies (e.g. "YES")
-            # can never accidentally match identical text inside a preceding user/system prompt.
-            non_asst = str(msg.get("content", "")).strip()
-            if non_asst:
-                pos_na = full_str.find(non_asst, cursor)
-                if pos_na >= 0:
-                    cursor = pos_na + len(non_asst)
-            continue
-        content = str(msg.get("content", ""))
-        content_s = content.strip()
-        rc = str(msg.get("reasoning_content", ""))
-        rc_s = rc.strip()
-        tc_anchor = _tool_call_anchor(msg)
-        has_tc = bool(msg.get("tool_calls") or msg.get("function_call"))
-        if not content_s and not rc_s and not has_tc:
-            continue
-
-        # Candidate anchors in display order: reasoning (if retained by template), content, tool_call name.
-        anchor = rc if rc_s else (content if content_s else tc_anchor)
-        anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
-
-        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools) if i > 0 else ""
-        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools)
-
-        c_start: int | None = None
-        c_end: int | None = None
-
-        if after_str and full_str.startswith(after_str) and after_str.startswith(before_str):
-            c_end = len(after_str)
-            gen_str = (
-                _apply_chat_template_safe(
-                    tok,
-                    norm_msgs[:i],
-                    add_generation_prompt=True,
-                    enable_thinking=want_thinking,
-                    tools=tools,
-                )
-                if i > 0
-                else None
-            )
-            if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
-                c_start = len(gen_str)
-            else:
-                if has_tc and not content_s and not rc_s:
-                    tc_open = after_str.find("<tool_call>", len(before_str))
-                    if tc_open >= len(before_str):
-                        c_start = tc_open
-                    elif gen_str is not None:
-                        lcp = _common_prefix_len_str(gen_str, after_str)
-                        if len(before_str) < lcp < c_end:
-                            c_start = lcp
-                if c_start is None:
-                    idx = after_str.find(anchor, len(before_str)) if anchor else -1
-                    if idx < 0 and anchor_s and anchor_s != anchor:
-                        idx = after_str.find(anchor_s, len(before_str))
-                    if idx < 0 and content_s and content_s != anchor_s:
-                        idx = after_str.find(content_s, len(before_str))
-                    if idx >= len(before_str):
-                        c_start = idx
-                    elif gen_str is not None:
-                        lcp = _common_prefix_len_str(gen_str, after_str)
-                        if len(before_str) < lcp < c_end:
-                            c_start = lcp
-                if c_start is None:
-                    c_start = len(before_str)
-        else:
-            # Fallback when template alters earlier turns in multi-turn conversations (e.g. stripping
-            # <think>/reasoning_content from historical assistant turns).
-            # Bound search before the next non-assistant turn's content when visible to avoid skipping a turn.
-            next_bound = n_full
-            for j in range(i + 1, len(norm_msgs)):
-                nxt_txt = str(norm_msgs[j].get("content", "")).strip()
-                if nxt_txt:
-                    nb = full_str.find(nxt_txt, cursor)
-                    if nb >= 0:
-                        next_bound = nb
-                        break
-
-            def _find_in_window(needle: str, start_at: int) -> int:
-                if not needle:
-                    return -1
-                return full_str.find(needle, start_at, next_bound)
-
-            rc_idx = _find_in_window(rc, cursor) if rc_s else -1
-            if rc_idx < 0 and rc_s and rc_s != rc:
-                rc_idx = _find_in_window(rc_s, cursor)
-
-            c_idx = -1
-            c_len = 0
-            if content_s:
-                search_from = (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor
-                c_idx = _find_in_window(content, search_from)
-                c_len = len(content)
-                if c_idx < 0 and content_s != content:
-                    c_idx = _find_in_window(content_s, search_from)
-                    c_len = len(content_s)
-
-            tc_idx = -1
-            tc_end = -1
-            if has_tc:
-                search_from = max(cursor, (c_idx + c_len) if c_idx >= 0 else (rc_idx + len(rc_s) if rc_idx >= 0 else cursor))
-                tc_open = _find_in_window("<tool_call>", search_from)
-                tc_anchor_idx = _find_in_window(tc_anchor, search_from) if tc_anchor else -1
-                if tc_open >= 0 and (tc_anchor_idx < 0 or tc_open <= tc_anchor_idx):
-                    tc_idx = tc_open
-                else:
-                    tc_idx = tc_anchor_idx
-                if tc_idx >= 0:
-                    tc_close = full_str.rfind("</tool_call>", tc_idx, next_bound)
-                    if tc_close >= tc_idx:
-                        tc_end = min(next_bound, tc_close + len("</tool_call>"))
-                    elif tc_anchor_idx >= 0:
-                        tc_end = min(next_bound, tc_anchor_idx + len(tc_anchor))
-                    else:
-                        tc_end = next_bound
-
-            starts = [p for p in (rc_idx, c_idx, tc_idx) if p >= 0]
-            if starts:
-                c_start = min(starts)
-                end_candidates = []
-                if rc_idx >= 0:
-                    end_candidates.append(rc_idx + len(rc_s))
-                if c_idx >= 0:
-                    end_candidates.append(c_idx + c_len)
-                if tc_end >= 0:
-                    end_candidates.append(tc_end)
-                c_end = min(n_full, max(end_candidates))
-
-        if c_start is not None and c_end is not None and c_end > c_start:
-            char_spans.append((c_start, c_end))
-            cursor = max(cursor, c_end)
-
-    tok_spans: list[tuple[int, int]] = []
-    n_ids = len(full_ids)
-    for c_start, c_end in char_spans:
-        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
-        t_start = _common_prefix_len_ids(full_ids, p_start)
-        if c_end >= n_full:
-            t_end = n_ids
-        else:
-            p_end = _encode_tokens(tok, full_str[:c_end])
-            t_end = _common_prefix_len_ids(full_ids, p_end)
-            if t_end <= t_start:
-                t_end = min(n_ids, len(p_end))
-        if t_end > t_start:
-            tok_spans.append((t_start, t_end))
-    return tok_spans
-
-
-def _resolve_pad_token_id(tok: Any) -> int:
-    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
-        raw = getattr(tok, attr, None)
-        if isinstance(raw, (list, tuple)):
-            raw = raw[0] if raw else None
-        if raw is not None:
-            try:
-                val = int(raw)
-                if val >= 0:
-                    return val
-            except (TypeError, ValueError):
-                pass
-    return 0
+    row_categories: list[str] | None = None,
+    row_sub_domains: list[str | None] | None = None,
+    row_sub_langs: list[str | None] | None = None,
+    n_rows: int | None = None,
+) -> None:
+    if row_categories is not None:
+        cats = [str(c) for c in (row_categories[:n_rows] if n_rows is not None else row_categories)]
+        info["row_categories"] = cats
+        info["domains"] = dict(sorted(Counter(cats).items()))
+    if row_sub_domains is not None:
+        sds = list(row_sub_domains[:n_rows] if n_rows is not None else row_sub_domains)
+        if any(sd is not None for sd in sds):
+            info["row_sub_domains"] = sds
+            info["sub_domains"] = dict(sorted(Counter(sd for sd in sds if sd is not None).items()))
+    if row_sub_langs is not None:
+        sls = list(row_sub_langs[:n_rows] if n_rows is not None else row_sub_langs)
+        if any(sl is not None for sl in sls):
+            info["row_sub_langs"] = sls
 
 
 def _load_eval_tokens(
@@ -418,102 +218,65 @@ def _load_eval_tokens(
     if score_mode not in SCORE_TOKEN_MODES:
         raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
 
-    # Fast path: single bare .pt token tensor or pre-packed calibration/eval directory
     if len(text_specs) == 1:
         p = Path(text_specs[0])
-        if p.is_file() and p.suffix == ".pt":
+        is_pt = p.is_file() and p.suffix == ".pt"
+        is_dir = p.is_dir() and (p / "tokens.pt").is_file()
+        if is_pt or is_dir:
             if score_mode == "assistant":
-                raise EvalError(
-                    f"--score-tokens assistant cannot be used with a bare token tensor ({p}) that has no chat turn metadata"
-                )
-            ids = torch.load(p, weights_only=True)
-            if not isinstance(ids, torch.Tensor) or ids.dim() != 2:
+                kind_s = "a bare token tensor" if is_pt else "pre-packed directory"
+                raise EvalError(f"--score-tokens assistant cannot be used with {kind_s} ({p}) that has no chat turn metadata")
+            tok_file = p if is_pt else (p / "tokens.pt")
+            ids = torch.load(tok_file, weights_only=True)
+            if is_pt and (not isinstance(ids, torch.Tensor) or ids.dim() != 2):
                 raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
             ids = ids.to(torch.int64).contiguous()
-            sha = hashlib.sha256(p.read_bytes()).hexdigest()
-            ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
-            if domain_weights is not None:
-                raise EvalError(f"--domain-weights cannot be used with a bare token tensor ({p}) that has no domain tags")
-            trimmed, info = _trim_tokens(
-                ids,
-                max_rows=max_rows,
-                seq_len=seq_len,
-                source=str(p),
-                sha256=sha,
-                ids_sha256=ids_sha,
-                score_tokens_mode=score_mode,
-            )
-            full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
-            return trimmed, full_mask, full_mask.clone(), info
-        if p.is_dir() and (p / "tokens.pt").is_file():
-            if score_mode == "assistant":
-                raise EvalError(
-                    f"--score-tokens assistant cannot be used with pre-packed directory ({p}) that has no chat turn metadata"
-                )
-            tok_file = p / "tokens.pt"
-            ids = torch.load(tok_file, weights_only=True).to(torch.int64).contiguous()
             sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
             ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
-            row_cats = None
+            row_cats: list[str] | None = None
             row_sub_doms: list[str | None] | None = None
             row_sub_langs: list[str | None] | None = None
-            man_path = p / "manifest.json"
-            if man_path.is_file():
-                try:
-                    man = json.loads(man_path.read_text(encoding="utf-8"))
-                    rc = man.get("row_categories")
-                    if isinstance(rc, list) and len(rc) >= int(ids.shape[0]):
-                        row_cats = [str(c) for c in rc[: int(ids.shape[0])]]
-                    rsd = man.get("row_sub_domains")
-                    if isinstance(rsd, list) and len(rsd) >= int(ids.shape[0]):
-                        row_sub_doms = [
-                            (str(x).strip() if isinstance(x, str) and x.strip() else None)
-                            for x in rsd[: int(ids.shape[0])]
-                        ]
-                    rsl = man.get("row_sub_langs")
-                    if isinstance(rsl, list) and len(rsl) >= int(ids.shape[0]):
-                        row_sub_langs = [
-                            (str(x).strip() if isinstance(x, str) and x.strip() else None)
-                            for x in rsl[: int(ids.shape[0])]
-                        ]
-                except Exception:
-                    row_cats = None
-                    row_sub_doms = None
-                    row_sub_langs = None
-            if domain_weights is not None:
-                if row_cats is None:
-                    raise EvalError(
-                        f"--domain-weights requested on packed directory {p}, but manifest.json has no row_categories"
-                    )
-                try:
-                    w_parsed = parse_domain_weights(domain_weights)
-                    by_cat_idx: dict[str, list[int]] = {}
-                    for idx_r, c_r in enumerate(row_cats):
-                        by_cat_idx.setdefault(c_r, []).append(idx_r)
-                    avail = {c: len(idxs) for c, idxs in by_cat_idx.items()}
-                    take = _allocate_counts(avail, min(int(max_rows), int(ids.shape[0])), w_parsed)
-                except IngestError as e:
-                    raise EvalError(str(e)) from None
-                picked: list[int] = []
-                for c_r in sorted(take):
-                    picked.extend(by_cat_idx[c_r][: take[c_r]])
-                picked.sort()
-                ids = ids[picked].contiguous()
-                row_cats = [row_cats[i] for i in picked]
-                if row_sub_doms is not None:
-                    row_sub_doms = [row_sub_doms[i] for i in picked]
-                if row_sub_langs is not None:
-                    row_sub_langs = [row_sub_langs[i] for i in picked]
+            if is_pt:
+                if domain_weights is not None:
+                    raise EvalError(f"--domain-weights cannot be used with a bare token tensor ({p}) that has no domain tags")
+            else:
+                man_path = p / "manifest.json"
+                if man_path.is_file():
+                    try:
+                        man = json.loads(man_path.read_text(encoding="utf-8"))
+                        nr = int(ids.shape[0])
+                        def _opt_tags(key: str) -> list[str | None] | None:
+                            raw_t = man.get(key)
+                            if isinstance(raw_t, list) and len(raw_t) >= nr:
+                                return [(str(x).strip() if isinstance(x, str) and x.strip() else None) for x in raw_t[:nr]]
+                            return None
+                        rc = man.get("row_categories")
+                        if isinstance(rc, list) and len(rc) >= nr:
+                            row_cats = [str(c) for c in rc[:nr]]
+                        row_sub_doms, row_sub_langs = _opt_tags("row_sub_domains"), _opt_tags("row_sub_langs")
+                    except Exception:
+                        row_cats = row_sub_doms = row_sub_langs = None
+                if domain_weights is not None:
+                    if row_cats is None:
+                        raise EvalError(f"--domain-weights requested on packed directory {p}, but manifest.json has no row_categories")
+                    try:
+                        w_parsed = parse_domain_weights(domain_weights)
+                        by_cat_idx: dict[str, list[int]] = {}
+                        for idx_r, c_r in enumerate(row_cats):
+                            by_cat_idx.setdefault(c_r, []).append(idx_r)
+                        take = _allocate_counts({c: len(ix) for c, ix in by_cat_idx.items()}, min(int(max_rows), int(ids.shape[0])), w_parsed)
+                    except IngestError as e:
+                        raise EvalError(str(e)) from None
+                    picked = sorted(i for c_r in sorted(take) for i in by_cat_idx[c_r][: take[c_r]])
+                    ids = ids[picked].contiguous()
+                    row_cats = [row_cats[i] for i in picked]
+                    if row_sub_doms is not None:
+                        row_sub_doms = [row_sub_doms[i] for i in picked]
+                    if row_sub_langs is not None:
+                        row_sub_langs = [row_sub_langs[i] for i in picked]
             trimmed, info = _trim_tokens(
-                ids,
-                max_rows=max_rows,
-                seq_len=seq_len,
-                source=str(p),
-                sha256=sha,
-                ids_sha256=ids_sha,
-                row_categories=row_cats,
-                row_sub_domains=row_sub_doms,
-                row_sub_langs=row_sub_langs,
+                ids, max_rows=max_rows, seq_len=seq_len, source=str(p), sha256=sha, ids_sha256=ids_sha,
+                row_categories=row_cats, row_sub_domains=row_sub_doms, row_sub_langs=row_sub_langs,
                 score_tokens_mode=score_mode,
             )
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
@@ -735,39 +498,15 @@ def _load_eval_tokens(
     scored_n = int(score_mask.sum().item())
     valid_n = int(valid_mask.sum().item())
 
-    counts: dict[str, int] = {}
-    for c in row_cats:
-        counts[c] = counts.get(c, 0) + 1
-
     info: dict = {
-        "source": ", ".join(text_specs),
-        "rows": r,
-        "seq_len": s,
-        "tokens_evaluated": scored_n,
-        "scored_tokens": scored_n,
-        "total_valid_tokens": valid_n,
-        "score_tokens_mode": score_mode,
-        "unpacked_single_doc": True,
-        "chat_rows": n_chat_rows,
-        "assistant_masked_rows": n_asst_masked_rows,
-        "skipped_no_asst_docs": int(skipped_no_asst),
-        "truncated_long_context_docs": int(n_trunc_long_ctx),
-        "sha256": sha,
-        "ids_sha256": ids_sha,
-        "trimmed_ids_sha256": ids_sha,
-        "row_categories": row_cats,
-        "row_lengths": row_lengths,
-        "domains": dict(sorted(counts.items())),
+        "source": ", ".join(text_specs), "rows": r, "seq_len": s,
+        "tokens_evaluated": scored_n, "scored_tokens": scored_n, "total_valid_tokens": valid_n,
+        "score_tokens_mode": score_mode, "unpacked_single_doc": True,
+        "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
+        "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
+        "sha256": sha, "ids_sha256": ids_sha, "trimmed_ids_sha256": ids_sha, "row_lengths": row_lengths,
     }
-    if any(sd is not None for sd in row_sub_domains):
-        sd_counts: dict[str, int] = {}
-        for sd in row_sub_domains:
-            if sd is not None:
-                sd_counts[sd] = sd_counts.get(sd, 0) + 1
-        info["row_sub_domains"] = row_sub_domains
-        info["sub_domains"] = dict(sorted(sd_counts.items()))
-    if any(sl is not None for sl in row_sub_langs_out):
-        info["row_sub_langs"] = row_sub_langs_out
+    _attach_tag_summaries(info, row_categories=row_cats, row_sub_domains=row_sub_domains, row_sub_langs=row_sub_langs_out)
     return ids, valid_mask, score_mask, info
 
 
@@ -785,50 +524,20 @@ def _trim_tokens(
     score_tokens_mode: str = "auto",
 ) -> tuple[torch.Tensor, dict]:
     if ids.dim() != 2 or ids.shape[0] < 1 or ids.shape[1] < 2:
-        raise EvalError(
-            f"Evaluation tokens from {source!r} must have shape [rows>=1, seq_len>=2], got {tuple(ids.shape)}"
-        )
-    r = min(int(ids.shape[0]), int(max_rows))
-    s = min(int(ids.shape[1]), int(seq_len))
+        raise EvalError(f"Evaluation tokens from {source!r} must have shape [rows>=1, seq_len>=2], got {tuple(ids.shape)}")
+    r, s = min(int(ids.shape[0]), int(max_rows)), min(int(ids.shape[1]), int(seq_len))
     if s < 2:
         raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {s}")
     trimmed = ids[:r, :s].contiguous()
     trimmed_ids_sha = hashlib.sha256(trimmed.numpy().tobytes()).hexdigest()
     n_tok = r * (s - 1)
     info: dict = {
-        "source": source,
-        "rows": r,
-        "seq_len": s,
-        "tokens_evaluated": n_tok,
-        "scored_tokens": n_tok,
-        "total_valid_tokens": n_tok,
-        "score_tokens_mode": score_tokens_mode,
-        "unpacked_single_doc": False,
-        "sha256": sha256,
-        "ids_sha256": ids_sha256 or trimmed_ids_sha,
-        "trimmed_ids_sha256": trimmed_ids_sha,
+        "source": source, "rows": r, "seq_len": s, "tokens_evaluated": n_tok, "scored_tokens": n_tok,
+        "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "unpacked_single_doc": False,
+        "sha256": sha256, "ids_sha256": ids_sha256 or trimmed_ids_sha, "trimmed_ids_sha256": trimmed_ids_sha,
         "row_lengths": [s] * r,
     }
-    if row_categories is not None:
-        cats = [str(c) for c in row_categories[:r]]
-        info["row_categories"] = cats
-        counts: dict[str, int] = {}
-        for c in cats:
-            counts[c] = counts.get(c, 0) + 1
-        info["domains"] = dict(sorted(counts.items()))
-    if row_sub_domains is not None:
-        sds = list(row_sub_domains[:r])
-        if any(sd is not None for sd in sds):
-            sd_counts: dict[str, int] = {}
-            for sd in sds:
-                if sd is not None:
-                    sd_counts[sd] = sd_counts.get(sd, 0) + 1
-            info["row_sub_domains"] = sds
-            info["sub_domains"] = dict(sorted(sd_counts.items()))
-    if row_sub_langs is not None:
-        sls = list(row_sub_langs[:r])
-        if any(sl is not None for sl in sls):
-            info["row_sub_langs"] = sls
+    _attach_tag_summaries(info, row_categories=row_categories, row_sub_domains=row_sub_domains, row_sub_langs=row_sub_langs, n_rows=r)
     return trimmed, info
 
 
@@ -1073,51 +782,40 @@ def _apply_hx_layer(
                 else:
                     other_items.append((e, tn))
 
+            def _finish_expert(e_i: int, ent_i: dict, w_e: torch.Tensor, is_a8_ex: bool, ckey=None, u_obj=None) -> None:
+                nonlocal any_ex_a8, a8_bound
+                if is_a8_ex:
+                    u_list[e_i] = u_obj
+                    if is_gu:
+                        gu_keys.add(ckey)
+                    any_ex_a8 = True
+                    a8_bound += 1
+                elif is_gu:
+                    gu_keys.add(None)
+                _store_expert(e_i, kind, w_e, p_all, lo_all, is_a8_ex)
+
             for items in packed_groups.values():
                 for e, tn, Wr in _decode_packed_batch(hx, items, device=p_all.device):
                     ent = hx.entry(tn)
                     N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
-                    rot_in = int(ent.get("rot_in", 1))
-                    rot_out = int(ent.get("rot_out", 1))
+                    rot_in, rot_out = int(ent.get("rot_in", 1)), int(ent.get("rot_out", 1))
                     neg = unpack_signs(hx._raw(tn, "out_signs"), N_e, tn) if rot_out > 1 else None
                     V = rht_from_signs(N_e, rot_out, neg, p_all.device)
                     if use_a8 and rot_in > 1:
                         ckey, u_obj = _get_u_in(ent, exec_dev)
                         w_e = unrotate_weight(Wr, _get_u_id(K_e, p_all.device), V)
-                        u_list[e] = u_obj
-                        if is_gu:
-                            gu_keys.add(ckey)
-                        any_ex_a8 = True
-                        a8_bound += 1
-                        _store_expert(e, kind, w_e, p_all, lo_all, True)
+                        _finish_expert(e, ent, w_e, True, ckey, u_obj)
                     else:
-                        if rot_in > 1:
-                            _, u_obj = _get_u_in(ent, p_all.device)
-                            U = u_obj
-                        else:
-                            U = _get_u_id(K_e, p_all.device)
-                        w_e = unrotate_weight(Wr, U, V)
-                        if is_gu:
-                            gu_keys.add(None)
-                        _store_expert(e, kind, w_e, p_all, lo_all, False)
+                        U = _get_u_in(ent, p_all.device)[1] if rot_in > 1 else _get_u_id(K_e, p_all.device)
+                        _finish_expert(e, ent, unrotate_weight(Wr, U, V), False)
 
             for e, tn in other_items:
                 ent = hx.entry(tn)
-                rot_in = int(ent.get("rot_in", 1))
-                if use_a8 and ent["kind"] in MATRIX_KINDS and rot_in > 1:
+                if use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1:
                     ckey, u_obj = _get_u_in(ent, exec_dev)
-                    w_e = _weight_in_rotated(hx, tn)
-                    u_list[e] = u_obj
-                    if is_gu:
-                        gu_keys.add(ckey)
-                    any_ex_a8 = True
-                    a8_bound += 1
-                    _store_expert(e, kind, w_e, p_all, lo_all, True)
+                    _finish_expert(e, ent, _weight_in_rotated(hx, tn), True, ckey, u_obj)
                 else:
-                    w_e = hx.weight(tn)
-                    if is_gu:
-                        gu_keys.add(None)
-                    _store_expert(e, kind, w_e, p_all, lo_all, False)
+                    _finish_expert(e, ent, hx.weight(tn), False)
 
         if use_a8 and any_ex_a8:
             only_key = next(iter(gu_keys)) if len(gu_keys) == 1 else None
@@ -1305,13 +1003,7 @@ def compute_logit_metrics(
     *,
     hc_threshold: float = 0.90,
 ) -> dict:
-    """Compute exact fp32 next-token forward/reverse KL, top-1/top-5 match, high-confidence flips, and NLL sums.
-
-    Args:
-        orig_logits:  [T, V] float32 logits from the reference model.
-        quant_logits: [T, V] float32 logits from the quantized model.
-        target_ids:   [T] int64 ground-truth next token IDs.
-    """
+    """Compute exact fp32 next-token forward/reverse KL, top-1/top-5 match, high-confidence flips, and NLL sums."""
     if orig_logits.shape != quant_logits.shape:
         raise EvalError(f"Logit shape mismatch: orig {tuple(orig_logits.shape)} != quant {tuple(quant_logits.shape)}")
     if orig_logits.dim() != 2 or orig_logits.shape[0] == 0:
@@ -1321,37 +1013,25 @@ def compute_logit_metrics(
     if not bool(torch.isfinite(quant_logits).all()):
         raise EvalError("Non-finite (NaN/Inf) logits produced by quantized model")
 
-    kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, ok = _compute_logit_tensors(
+    kl_t, rkl_t, t1_t, t5_t, hcm_t, hcf_t, no_t, nq_t, ok = _compute_logit_tensors(
         orig_logits, quant_logits, target_ids, hc_threshold=hc_threshold
     )
     if not bool(ok.item()):
         raise EvalError("Unexpected negative or non-finite KL divergence")
 
-    kl_np = kl_tok.detach().cpu().numpy().astype(np.float64)
-    rev_kl_np = rev_kl_tok.detach().cpu().numpy().astype(np.float64)
-    top1_np = top1_hit_tok.detach().cpu().numpy().astype(np.bool_)
-    top5_np = top5_hit_tok.detach().cpu().numpy().astype(np.bool_)
-    hc_mask_np = hc_mask.detach().cpu().numpy().astype(np.bool_)
-    hc_flip_np = hc_flip_tok.detach().cpu().numpy().astype(np.bool_)
-    nll_o_np = nll_orig_tok.detach().cpu().numpy().astype(np.float64)
-    nll_q_np = nll_quant_tok.detach().cpu().numpy().astype(np.float64)
-
+    kl_np, rev_kl_np = kl_t.detach().cpu().numpy().astype(np.float64), rkl_t.detach().cpu().numpy().astype(np.float64)
+    top1_np, top5_np = t1_t.detach().cpu().numpy().astype(np.bool_), t5_t.detach().cpu().numpy().astype(np.bool_)
+    hc_mask_np, hc_flip_np = hcm_t.detach().cpu().numpy().astype(np.bool_), hcf_t.detach().cpu().numpy().astype(np.bool_)
+    nll_o_np, nll_q_np = no_t.detach().cpu().numpy().astype(np.float64), nq_t.detach().cpu().numpy().astype(np.float64)
     return {
-        "kl_per_token": kl_np,
-        "rev_kl_per_token": rev_kl_np,
-        "top1_per_token": top1_np,
-        "top5_per_token": top5_np,
-        "hc_mask_per_token": hc_mask_np,
-        "hc_flip_per_token": hc_flip_np,
-        "nll_orig_per_token": nll_o_np,
-        "nll_quant_per_token": nll_q_np,
+        "kl_per_token": kl_np, "rev_kl_per_token": rev_kl_np,
+        "top1_per_token": top1_np, "top5_per_token": top5_np,
+        "hc_mask_per_token": hc_mask_np, "hc_flip_per_token": hc_flip_np,
+        "nll_orig_per_token": nll_o_np, "nll_quant_per_token": nll_q_np,
         "n_tokens": int(orig_logits.shape[0]),
-        "top1_hits": int(top1_np.sum()),
-        "top5_hits": int(top5_np.sum()),
-        "hc_total": int(hc_mask_np.sum()),
-        "hc_flips": int(hc_flip_np.sum()),
-        "nll_orig_sum": float(nll_o_np.sum()),
-        "nll_quant_sum": float(nll_q_np.sum()),
+        "top1_hits": int(top1_np.sum()), "top5_hits": int(top5_np.sum()),
+        "hc_total": int(hc_mask_np.sum()), "hc_flips": int(hc_flip_np.sum()),
+        "nll_orig_sum": float(nll_o_np.sum()), "nll_quant_sum": float(nll_q_np.sum()),
     }
 
 
@@ -1369,88 +1049,49 @@ def _summarize_token_slice(
     hc_threshold: float = 0.90,
 ) -> dict:
     """Summarize exact distribution metrics over any 1D or 2D slice of per-token arrays."""
-    if mask is not None:
-        m_flat = mask.reshape(-1).astype(np.bool_, copy=False)
-        kl_flat = kl.reshape(-1)[m_flat]
-        rev_kl_flat = rev_kl.reshape(-1)[m_flat] if rev_kl is not None else None
-        top1_flat = top1.reshape(-1)[m_flat]
-        top5_flat = top5.reshape(-1)[m_flat]
-        hc_mask_flat = hc_mask.reshape(-1)[m_flat]
-        hc_flip_flat = hc_flip.reshape(-1)[m_flat]
-        nll_o_flat = nll_orig.reshape(-1)[m_flat]
-        nll_q_flat = nll_quant.reshape(-1)[m_flat]
-    else:
-        kl_flat = kl.reshape(-1)
-        rev_kl_flat = rev_kl.reshape(-1) if rev_kl is not None else None
-        top1_flat = top1.reshape(-1)
-        top5_flat = top5.reshape(-1)
-        hc_mask_flat = hc_mask.reshape(-1)
-        hc_flip_flat = hc_flip.reshape(-1)
-        nll_o_flat = nll_orig.reshape(-1)
-        nll_q_flat = nll_quant.reshape(-1)
+    def _flat(arr: np.ndarray) -> np.ndarray:
+        f = arr.reshape(-1)
+        return f[m_flat] if m_flat is not None else f
+
+    m_flat = mask.reshape(-1).astype(np.bool_, copy=False) if mask is not None else None
+    kl_flat = _flat(kl)
+    rev_kl_flat = _flat(rev_kl) if rev_kl is not None else None
+    top1_flat, top5_flat = _flat(top1), _flat(top5)
+    hc_mask_flat, hc_flip_flat = _flat(hc_mask), _flat(hc_flip)
+    nll_o_flat, nll_q_flat = _flat(nll_orig), _flat(nll_quant)
     n_tokens = int(kl_flat.size)
     if n_tokens <= 0:
         raise EvalError("Zero tokens evaluated in metric slice")
-    kl_mean = float(kl_flat.mean())
-    kl_p95 = float(np.percentile(kl_flat, 95))
-    kl_p99 = float(np.percentile(kl_flat, 99))
-    kl_max = float(kl_flat.max())
-    top1_hits = int(top1_flat.sum())
-    top5_hits = int(top5_flat.sum())
-    hc_total = int(hc_mask_flat.sum())
-    hc_flips = int(hc_flip_flat.sum())
-    nll_o_sum = float(nll_o_flat.sum())
-    nll_q_sum = float(nll_q_flat.sum())
-    ppl_orig = float(math.exp(min(nll_o_sum / n_tokens, 80.0)))
-    ppl_quant = float(math.exp(min(nll_q_sum / n_tokens, 80.0)))
+    kl_mean, kl_p95, kl_p99, kl_max = float(kl_flat.mean()), float(np.percentile(kl_flat, 95)), float(np.percentile(kl_flat, 99)), float(kl_flat.max())
+    top1_hits, top5_hits = int(top1_flat.sum()), int(top5_flat.sum())
+    hc_total, hc_flips = int(hc_mask_flat.sum()), int(hc_flip_flat.sum())
+    ppl_orig = float(math.exp(min(float(nll_o_flat.sum()) / n_tokens, 80.0)))
+    ppl_quant = float(math.exp(min(float(nll_q_flat.sum()) / n_tokens, 80.0)))
     checks: list[tuple[str, float]] = [
-        ("kl_mean", kl_mean),
-        ("kl_p95", kl_p95),
-        ("kl_p99", kl_p99),
-        ("kl_max", kl_max),
-        ("ppl_orig", ppl_orig),
-        ("ppl_quant", ppl_quant),
+        ("kl_mean", kl_mean), ("kl_p95", kl_p95), ("kl_p99", kl_p99), ("kl_max", kl_max),
+        ("ppl_orig", ppl_orig), ("ppl_quant", ppl_quant),
     ]
     rev_extra: dict[str, float] = {}
     if rev_kl_flat is not None:
-        rev_kl_mean = float(rev_kl_flat.mean())
-        rev_kl_p95 = float(np.percentile(rev_kl_flat, 95))
-        rev_kl_p99 = float(np.percentile(rev_kl_flat, 99))
-        rev_kl_max = float(rev_kl_flat.max())
-        checks.extend([
-            ("rev_kl_mean", rev_kl_mean),
-            ("rev_kl_p95", rev_kl_p95),
-            ("rev_kl_p99", rev_kl_p99),
-            ("rev_kl_max", rev_kl_max),
-        ])
         rev_extra = {
-            "rev_kl_mean": rev_kl_mean,
-            "rev_kl_p95": rev_kl_p95,
-            "rev_kl_p99": rev_kl_p99,
-            "rev_kl_max": rev_kl_max,
+            "rev_kl_mean": float(rev_kl_flat.mean()),
+            "rev_kl_p95": float(np.percentile(rev_kl_flat, 95)),
+            "rev_kl_p99": float(np.percentile(rev_kl_flat, 99)),
+            "rev_kl_max": float(rev_kl_flat.max()),
         }
+        checks.extend(rev_extra.items())
     for name, val in checks:
         if not math.isfinite(val):
             raise EvalError(f"Non-finite evaluation metric {name}={val!r}")
-    out: dict[str, Any] = {
-        "tokens_evaluated": n_tokens,
-        "kl_mean": kl_mean,
-        "kl_p95": kl_p95,
-        "kl_p99": kl_p99,
-        "kl_max": kl_max,
+    return {
+        "tokens_evaluated": n_tokens, "kl_mean": kl_mean, "kl_p95": kl_p95, "kl_p99": kl_p99, "kl_max": kl_max,
         **rev_extra,
-        "top1_match": top1_hits / n_tokens,
-        "top5_match": top5_hits / n_tokens,
-        "hc_threshold": hc_threshold,
-        "hc_total": hc_total,
-        "hc_flips": hc_flips,
+        "top1_match": top1_hits / n_tokens, "top5_match": top5_hits / n_tokens,
+        "hc_threshold": hc_threshold, "hc_total": hc_total, "hc_flips": hc_flips,
         "hc_flip_rate": (hc_flips / hc_total) if hc_total > 0 else 0.0,
-        "ppl_orig": ppl_orig,
-        "ppl_quant": ppl_quant,
-        "delta_ppl": ppl_quant - ppl_orig,
+        "ppl_orig": ppl_orig, "ppl_quant": ppl_quant, "delta_ppl": ppl_quant - ppl_orig,
         "rel_delta_ppl_pct": (100.0 * (ppl_quant - ppl_orig) / ppl_orig) if ppl_orig > 0 else 0.0,
     }
-    return out
 
 
 def _position_buckets(pred_len: int) -> list[tuple[str, int, int]]:
@@ -1502,6 +1143,114 @@ def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any
     if all(isinstance(v.get("rev_kl_macro_mean"), (int, float)) for v in vals):
         out["rev_kl_macro_mean"] = float(sum(float(v["rev_kl_macro_mean"]) for v in vals) / n)
     return out
+
+
+def _score_logit_pair(
+    arch,
+    h_ref: torch.Tensor,
+    h_cmp: torch.Tensor,
+    ids: torch.Tensor,
+    score_mask: torch.Tensor,
+    score_mask_np: np.ndarray,
+    ref_head: torch.Tensor,
+    cmp_head: torch.Tensor,
+    *,
+    eff_bs: int,
+    logit_chunk: int,
+    dev: torch.device,
+    row_lens: list[int] | None = None,
+    cmp_head_u: RHT | None = None,
+    return_top1_prob: bool = False,
+    err_label: str = "logit evaluation",
+) -> dict[str, np.ndarray]:
+    """Stream final-norm + head logits and return 2D per-token metric arrays for a ``(ref, cmp)`` hidden pair."""
+    n_rows, s_len = int(ids.shape[0]), int(ids.shape[1])
+    pred_len = s_len - 1
+    out: dict[str, np.ndarray] = {
+        "kl": np.zeros((n_rows, pred_len), dtype=np.float64),
+        "rev_kl": np.zeros((n_rows, pred_len), dtype=np.float64),
+        "top1": np.zeros((n_rows, pred_len), dtype=np.bool_),
+        "top5": np.zeros((n_rows, pred_len), dtype=np.bool_),
+        "hc_mask": np.zeros((n_rows, pred_len), dtype=np.bool_),
+        "hc_flip": np.zeros((n_rows, pred_len), dtype=np.bool_),
+        "nll_o": np.zeros((n_rows, pred_len), dtype=np.float64),
+        "nll_q": np.zeros((n_rows, pred_len), dtype=np.float64),
+    }
+    if return_top1_prob:
+        out["top1_prob"] = np.zeros((n_rows, pred_len), dtype=np.float32)
+
+    for r0 in range(0, n_rows, eff_bs):
+        r1 = min(n_rows, r0 + eff_bs)
+        b_len = min(s_len, max(row_lens[r0:r1])) if row_lens is not None else s_len
+        b_pred = b_len - 1
+        active_idx = torch.nonzero(score_mask[r0:r1, :b_pred].reshape(-1), as_tuple=False).squeeze(-1)
+        if active_idx.numel() == 0:
+            continue
+        ref_f = arch.final(h_ref[r0:r1, :b_len])[:, :b_pred, :]
+        cmp_f = arch.final(h_cmp[r0:r1, :b_len])[:, :b_pred, :]
+        ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
+        cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
+        tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
+        ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
+        cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
+        tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
+        total_b = int(ref_act.shape[0])
+        cols: dict[str, list[torch.Tensor]] = {k: [] for k in out}
+        b_ok = torch.tensor(True, device=dev)
+        for c0 in range(0, total_b, logit_chunk):
+            c1 = min(total_b, c0 + logit_chunk)
+            ol = arch.logits(ref_act[c0:c1], ref_head).float()
+            if cmp_head_u is not None:
+                a_h, sc_h = quantize_activation_a8(cmp_act[c0:c1], cmp_head_u)
+                ql = arch.logits(a_h * sc_h, cmp_head).float()
+            else:
+                ql = arch.logits(cmp_act[c0:c1], cmp_head).float()
+            res = _compute_logit_tensors(ol, ql, tgt_act[c0:c1], return_top1_prob=return_top1_prob)
+            kt, rkt, t1, t5, hm, hf, no, nq, cok = res[:9]
+            for k_arr, ten in (
+                ("kl", kt), ("rev_kl", rkt), ("top1", t1), ("top5", t5),
+                ("hc_mask", hm), ("hc_flip", hf), ("nll_o", no), ("nll_q", nq),
+            ):
+                cols[k_arr].append(ten)
+            if return_top1_prob:
+                cols["top1_prob"].append(res[9])
+            b_ok = b_ok & cok
+        if not bool(b_ok.item()):
+            raise EvalError(f"Non-finite or invalid negative KL divergence encountered in {err_label}")
+        bm_2d = score_mask_np[r0:r1, :b_pred]
+        for k_arr, buf in out.items():
+            buf[r0:r1, :b_pred][bm_2d] = torch.cat(cols[k_arr]).detach().cpu().numpy().astype(buf.dtype)
+    return out
+
+
+def _summarize_row_group(
+    idx: np.ndarray,
+    scored: dict[str, np.ndarray],
+    score_mask_np: np.ndarray,
+    row_counts: np.ndarray,
+    *,
+    hc_thr: float = DEFAULT_HC_THRESHOLD,
+) -> dict[str, Any]:
+    if abs(hc_thr - DEFAULT_HC_THRESHOLD) < 1e-9:
+        hcm, hcf = scored["hc_mask"][idx], scored["hc_flip"][idx]
+    else:
+        hcm = (scored["top1_prob"][idx] >= hc_thr) & score_mask_np[idx]
+        hcf = hcm & (~scored["top1"][idx])
+    res = _summarize_token_slice(
+        scored["kl"][idx], scored["top1"][idx], scored["top5"][idx], hcm, hcf,
+        scored["nll_o"][idx], scored["nll_q"][idx],
+        rev_kl=scored["rev_kl"][idx], mask=score_mask_np[idx], hc_threshold=hc_thr,
+    )
+    act = idx[row_counts[idx] > 0]
+    row_kl = (scored["kl"][act] * score_mask_np[act]).sum(axis=1) / row_counts[act]
+    row_rkl = (scored["rev_kl"][act] * score_mask_np[act]).sum(axis=1) / row_counts[act]
+    res["kl_macro_mean"] = float(row_kl.mean())
+    res["rev_kl_macro_mean"] = float(row_rkl.mean())
+    res["rows"] = int(idx.size)
+    res["doc_count"] = int(act.size)
+    res["eff_n"] = float(_kish_eff_n(row_counts[act]))
+    res["low_sample_warning"] = bool(res["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
+    return res
 
 
 @torch.no_grad()
@@ -1837,183 +1586,60 @@ def evaluate_checkpoint(
         if not bool(score_mask_np.any()):
             raise EvalError("Zero scored tokens evaluated")
 
-        kl_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
-        rev_kl_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
-        top1_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
-        top5_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
-        top1_prob_2d = np.zeros((n_rows, pred_len), dtype=np.float32)
-        hc_mask_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
-        hc_flip_2d = np.zeros((n_rows, pred_len), dtype=np.bool_)
-        nll_o_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
-        nll_q_2d = np.zeros((n_rows, pred_len), dtype=np.float64)
-
-        for r0 in range(0, n_rows, eff_bs):
-            r1 = min(n_rows, r0 + eff_bs)
-            b_len = min(s_len, max(row_lens[r0:r1]))
-            b_pred = b_len - 1
-            b_mask_1d = score_mask[r0:r1, :b_pred].reshape(-1)
-            active_idx = torch.nonzero(b_mask_1d, as_tuple=False).squeeze(-1)
-            if active_idx.numel() == 0:
-                continue
-            oh_f = arch.final(orig_h[r0:r1, :b_len])[:, :b_pred, :]
-            qh_f = arch.final(quant_h[r0:r1, :b_len])[:, :b_pred, :]
-            oh_flat = oh_f.reshape(-1, oh_f.shape[-1])
-            qh_flat = qh_f.reshape(-1, qh_f.shape[-1])
-            tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
-            oh_act = oh_flat.index_select(0, active_idx.to(device=oh_flat.device))
-            qh_act = qh_flat.index_select(0, active_idx.to(device=qh_flat.device))
-            tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
-            total_b = int(oh_act.shape[0])
-            b_kl, b_rkl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq, b_tp = [], [], [], [], [], [], [], [], []
-            b_ok = torch.tensor(True, device=dev)
-            for c0 in range(0, total_b, logit_chunk):
-                c1 = min(total_b, c0 + logit_chunk)
-                ol = arch.logits(oh_act[c0:c1], orig_head).float()
-                if head_u is not None:
-                    a_h, sc_h = quantize_activation_a8(qh_act[c0:c1], head_u)
-                    ql = arch.logits(a_h * sc_h, quant_head).float()
-                else:
-                    ql = arch.logits(qh_act[c0:c1], quant_head).float()
-                kt, rkt, t1, t5, hm, hf, no, nq, cok, tp = _compute_logit_tensors(
-                    ol, ql, tgt_act[c0:c1], return_top1_prob=True
-                )
-                b_kl.append(kt)
-                b_rkl.append(rkt)
-                b_t1.append(t1)
-                b_t5.append(t5)
-                b_hm.append(hm)
-                b_hf.append(hf)
-                b_no.append(no)
-                b_nq.append(nq)
-                b_tp.append(tp)
-                b_ok = b_ok & cok
-            if not bool(b_ok.item()):
-                raise EvalError("Non-finite or invalid negative KL divergence encountered in logit evaluation")
-            bm_2d = score_mask_np[r0:r1, :b_pred]
-            kl_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
-            rev_kl_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_rkl).detach().cpu().numpy().astype(np.float64)
-            top1_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
-            top5_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
-            top1_prob_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_tp).detach().cpu().numpy().astype(np.float32)
-            hc_mask_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
-            hc_flip_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_hf).detach().cpu().numpy().astype(np.bool_)
-            nll_o_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_no).detach().cpu().numpy().astype(np.float64)
-            nll_q_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
-
-        # Optional teacher BF16 noise-floor scoring: orig(bs=1) vs orig(eff_bs) on noise_idx
-        tn_kl_2d: np.ndarray | None = None
-        tn_rev_kl_2d: np.ndarray | None = None
-        tn_top1_2d: np.ndarray | None = None
-        tn_top5_2d: np.ndarray | None = None
-        tn_hcm_2d: np.ndarray | None = None
-        tn_hcf_2d: np.ndarray | None = None
-        tn_no_2d: np.ndarray | None = None
-        tn_nq_2d: np.ndarray | None = None
+        scored = _score_logit_pair(
+            arch, orig_h, quant_h, ids, score_mask, score_mask_np, orig_head, quant_head,
+            eff_bs=eff_bs, logit_chunk=logit_chunk, dev=dev, row_lens=row_lens,
+            cmp_head_u=head_u, return_top1_prob=True, err_label="logit evaluation",
+        )
+        tn_scored: dict[str, np.ndarray] | None = None
         tn_mask_np: np.ndarray | None = None
         if noise_h is not None and noise_idx:
-            n_sub = len(noise_idx)
             tn_mask = score_mask[noise_idx]
             tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
             if bool(tn_mask_np.any()):
-                tn_kl_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
-                tn_rev_kl_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
-                tn_top1_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
-                tn_top5_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
-                tn_hcm_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
-                tn_hcf_2d = np.zeros((n_sub, pred_len), dtype=np.bool_)
-                tn_no_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
-                tn_nq_2d = np.zeros((n_sub, pred_len), dtype=np.float64)
                 orig_idx_t = torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)
-                orig_sub_h = orig_h.index_select(0, orig_idx_t)
-                for r0 in range(0, n_sub, eff_bs):
-                    r1 = min(n_sub, r0 + eff_bs)
-                    b_len = min(s_len, max(noise_row_lens[r0:r1])) if noise_row_lens is not None else s_len
-                    b_pred = b_len - 1
-                    b_mask_1d = tn_mask[r0:r1, :b_pred].reshape(-1)
-                    active_idx = torch.nonzero(b_mask_1d, as_tuple=False).squeeze(-1)
-                    if active_idx.numel() == 0:
-                        continue
-                    ref_f = arch.final(noise_h[r0:r1, :b_len])[:, :b_pred, :]
-                    cmp_f = arch.final(orig_sub_h[r0:r1, :b_len])[:, :b_pred, :]
-                    ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
-                    cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
-                    tgt_flat = ids[noise_idx[r0:r1], 1:b_len].reshape(-1)
-                    ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
-                    cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
-                    tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
-                    total_b = int(ref_act.shape[0])
-                    b_kl, b_rkl, b_t1, b_t5, b_hm, b_hf, b_no, b_nq = [], [], [], [], [], [], [], []
-                    b_ok = torch.tensor(True, device=dev)
-                    for c0 in range(0, total_b, logit_chunk):
-                        c1 = min(total_b, c0 + logit_chunk)
-                        ol = arch.logits(ref_act[c0:c1], orig_head).float()
-                        ql = arch.logits(cmp_act[c0:c1], orig_head).float()
-                        kt, rkt, t1, t5, hm, hf, no, nq, cok = _compute_logit_tensors(ol, ql, tgt_act[c0:c1])
-                        b_kl.append(kt)
-                        b_rkl.append(rkt)
-                        b_t1.append(t1)
-                        b_t5.append(t5)
-                        b_hm.append(hm)
-                        b_hf.append(hf)
-                        b_no.append(no)
-                        b_nq.append(nq)
-                        b_ok = b_ok & cok
-                    if not bool(b_ok.item()):
-                        raise EvalError("Non-finite or invalid negative KL divergence encountered in teacher noise-floor evaluation")
-                    bm_2d = tn_mask_np[r0:r1, :b_pred]
-                    tn_kl_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_kl).detach().cpu().numpy().astype(np.float64)
-                    tn_rev_kl_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_rkl).detach().cpu().numpy().astype(np.float64)
-                    tn_top1_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_t1).detach().cpu().numpy().astype(np.bool_)
-                    tn_top5_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_t5).detach().cpu().numpy().astype(np.bool_)
-                    tn_hcm_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_hm).detach().cpu().numpy().astype(np.bool_)
-                    tn_hcf_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_hf).detach().cpu().numpy().astype(np.bool_)
-                    tn_no_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_no).detach().cpu().numpy().astype(np.float64)
-                    tn_nq_2d[r0:r1, :b_pred][bm_2d] = torch.cat(b_nq).detach().cpu().numpy().astype(np.float64)
+                tn_scored = _score_logit_pair(
+                    arch, noise_h, orig_h.index_select(0, orig_idx_t), ids[noise_idx],
+                    tn_mask, tn_mask_np, orig_head, orig_head,
+                    eff_bs=eff_bs, logit_chunk=logit_chunk, dev=dev, row_lens=noise_row_lens,
+                    err_label="teacher noise-floor evaluation",
+                )
 
+    kl_2d, rev_kl_2d = scored["kl"], scored["rev_kl"]
     overall = _summarize_token_slice(
-        kl_2d, top1_2d, top5_2d, hc_mask_2d, hc_flip_2d, nll_o_2d, nll_q_2d,
-        rev_kl=rev_kl_2d, mask=score_mask_np,
+        kl_2d, scored["top1"], scored["top5"], scored["hc_mask"], scored["hc_flip"],
+        scored["nll_o"], scored["nll_q"], rev_kl=rev_kl_2d, mask=score_mask_np,
     )
     n_tokens = overall.pop("tokens_evaluated")
     row_counts = score_mask_np.sum(axis=1)
     active_rows = row_counts > 0
     row_means = (kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
     row_rev_means = (rev_kl_2d * score_mask_np).sum(axis=1)[active_rows] / row_counts[active_rows]
-    overall["kl_macro_mean"] = float(row_means.mean())
-    overall["rev_kl_macro_mean"] = float(row_rev_means.mean())
-    overall["doc_count"] = int(active_rows.sum())
-    overall["eff_n"] = float(_kish_eff_n(row_counts[active_rows]))
-    overall["row_kl_min"] = float(row_means.min())
-    overall["row_kl_median"] = float(np.median(row_means))
-    overall["row_kl_p90"] = float(np.percentile(row_means, 90))
-    overall["row_kl_max"] = float(row_means.max())
+    overall.update({
+        "kl_macro_mean": float(row_means.mean()),
+        "rev_kl_macro_mean": float(row_rev_means.mean()),
+        "doc_count": int(active_rows.sum()),
+        "eff_n": float(_kish_eff_n(row_counts[active_rows])),
+        "row_kl_min": float(row_means.min()),
+        "row_kl_median": float(np.median(row_means)),
+        "row_kl_p90": float(np.percentile(row_means, 90)),
+        "row_kl_max": float(row_means.max()),
+    })
 
-    # Optional per-domain and per-sub-domain breakdowns
     by_domain: dict[str, dict] | None = None
     domain_macro: dict[str, dict] | None = None
     by_sub_domain: dict[str, dict] | None = None
     row_cats = text_info.get("row_categories")
     has_row_cats = isinstance(row_cats, list) and len(row_cats) == n_rows
     row_sub_doms = text_info.get("row_sub_domains")
-    has_row_sub_doms = (
-        isinstance(row_sub_doms, list)
-        and len(row_sub_doms) == n_rows
-        and any(isinstance(sd, str) and sd for sd in row_sub_doms)
-    )
+    has_row_sub_doms = isinstance(row_sub_doms, list) and len(row_sub_doms) == n_rows and any(isinstance(sd, str) and sd for sd in row_sub_doms)
     row_sub_langs = text_info.get("row_sub_langs")
-    has_row_sub_langs = (
-        isinstance(row_sub_langs, list)
-        and len(row_sub_langs) == n_rows
-        and any(isinstance(sl, str) and sl for sl in row_sub_langs)
-    )
+    has_row_sub_langs = isinstance(row_sub_langs, list) and len(row_sub_langs) == n_rows and any(isinstance(sl, str) and sl for sl in row_sub_langs)
     per_row: list[dict] = []
-    active_idx = np.flatnonzero(active_rows)
-    for r_pos, r_idx in enumerate(active_idx.tolist()):
+    for r_pos, r_idx in enumerate(np.flatnonzero(active_rows).tolist()):
         entry: dict[str, Any] = {
-            "row": int(r_idx),
-            "tokens": int(row_counts[r_idx]),
-            "kl_mean": float(row_means[r_pos]),
-            "rev_kl": float(row_rev_means[r_pos]),
+            "row": int(r_idx), "tokens": int(row_counts[r_idx]),
+            "kl_mean": float(row_means[r_pos]), "rev_kl": float(row_rev_means[r_pos]),
         }
         if has_row_cats:
             entry["domain"] = str(row_cats[r_idx])
@@ -2028,23 +1654,8 @@ def evaluate_checkpoint(
             by_domain = {}
             for cat in unique_cats:
                 idx = np.array([i for i, c in enumerate(row_cats) if c == cat], dtype=np.int64)
-                if not bool(score_mask_np[idx].any()):
-                    continue
-                dm = _summarize_token_slice(
-                    kl_2d[idx], top1_2d[idx], top5_2d[idx], hc_mask_2d[idx], hc_flip_2d[idx],
-                    nll_o_2d[idx], nll_q_2d[idx],
-                    rev_kl=rev_kl_2d[idx], mask=score_mask_np[idx],
-                )
-                dom_active_idx = idx[row_counts[idx] > 0]
-                dom_row_kl = (kl_2d[dom_active_idx] * score_mask_np[dom_active_idx]).sum(axis=1) / row_counts[dom_active_idx]
-                dom_row_rkl = (rev_kl_2d[dom_active_idx] * score_mask_np[dom_active_idx]).sum(axis=1) / row_counts[dom_active_idx]
-                dm["kl_macro_mean"] = float(dom_row_kl.mean())
-                dm["rev_kl_macro_mean"] = float(dom_row_rkl.mean())
-                dm["rows"] = int(idx.size)
-                dm["doc_count"] = int(dom_active_idx.size)
-                dm["eff_n"] = float(_kish_eff_n(row_counts[dom_active_idx]))
-                dm["low_sample_warning"] = bool(dm["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
-                by_domain[cat] = dm
+                if bool(score_mask_np[idx].any()):
+                    by_domain[cat] = _summarize_row_group(idx, scored, score_mask_np, row_counts)
             if len(by_domain) >= 2:
                 all_dm = _summarize_domain_macro(by_domain)
                 domain_macro = {"all_domains": all_dm}
@@ -2066,52 +1677,34 @@ def evaluate_checkpoint(
                 idx = np.array([i for i, s in enumerate(row_sub_doms) if s == sd], dtype=np.int64)
                 if not bool(score_mask_np[idx].any()):
                     continue
-                hc_thr = hc_threshold_for_sub_domain(sd)
-                if abs(hc_thr - DEFAULT_HC_THRESHOLD) < 1e-9:
-                    sd_hcm = hc_mask_2d[idx]
-                    sd_hcf = hc_flip_2d[idx]
-                else:
-                    sd_hcm = (top1_prob_2d[idx] >= hc_thr) & score_mask_np[idx]
-                    sd_hcf = sd_hcm & (~top1_2d[idx])
-                sdm = _summarize_token_slice(
-                    kl_2d[idx], top1_2d[idx], top5_2d[idx], sd_hcm, sd_hcf,
-                    nll_o_2d[idx], nll_q_2d[idx],
-                    rev_kl=rev_kl_2d[idx], mask=score_mask_np[idx], hc_threshold=hc_thr,
-                )
-                sd_active_idx = idx[row_counts[idx] > 0]
-                sd_row_kl = (kl_2d[sd_active_idx] * score_mask_np[sd_active_idx]).sum(axis=1) / row_counts[sd_active_idx]
-                sd_row_rkl = (rev_kl_2d[sd_active_idx] * score_mask_np[sd_active_idx]).sum(axis=1) / row_counts[sd_active_idx]
+                sdm = _summarize_row_group(idx, scored, score_mask_np, row_counts, hc_thr=hc_threshold_for_sub_domain(sd))
                 if has_row_cats:
                     parent_doms = sorted({str(row_cats[i]) for i in idx.tolist()})
                     sdm["domain"] = parent_doms[0] if len(parent_doms) == 1 else ",".join(parent_doms)
                 sdm["scored_tokens"] = int(sdm["tokens_evaluated"])
-                sdm["kl_macro_mean"] = float(sd_row_kl.mean())
-                sdm["rev_kl_macro_mean"] = float(sd_row_rkl.mean())
-                sdm["rows"] = int(idx.size)
-                sdm["doc_count"] = int(sd_active_idx.size)
-                sdm["eff_n"] = float(_kish_eff_n(row_counts[sd_active_idx]))
-                sdm["low_sample_warning"] = bool(sdm["tokens_evaluated"] < LOW_DOMAIN_TOKENS)
                 by_sub_domain[sd] = sdm
 
-    # Summarize teacher BF16 noise floor (overall + per-domain when applicable)
-    teacher_noise_report: dict | None = None
-    if tn_kl_2d is not None and tn_mask_np is not None and bool(tn_mask_np.any()):
-        assert tn_top1_2d is not None and tn_top5_2d is not None and tn_hcm_2d is not None
-        assert tn_hcf_2d is not None and tn_no_2d is not None and tn_nq_2d is not None
-        tn_sum = _summarize_token_slice(
-            tn_kl_2d, tn_top1_2d, tn_top5_2d, tn_hcm_2d, tn_hcf_2d, tn_no_2d, tn_nq_2d,
-            rev_kl=tn_rev_kl_2d, mask=tn_mask_np,
+    def _sum_dict(d: dict[str, np.ndarray], mask_a: np.ndarray, *, sel=None, slc=None) -> dict:
+        def _g(k: str) -> np.ndarray:
+            arr = d[k]
+            if sel is not None:
+                return arr[sel]
+            if slc is not None:
+                return arr[:, slc[0]:slc[1]]
+            return arr
+        return _summarize_token_slice(
+            _g("kl"), _g("top1"), _g("top5"), _g("hc_mask"), _g("hc_flip"), _g("nll_o"), _g("nll_q"),
+            rev_kl=_g("rev_kl"), mask=mask_a,
         )
-        # Also compute quant KL on the exact same noise_idx subset for an exact apples-to-apples ratio!
+
+    teacher_noise_report: dict | None = None
+    if tn_scored is not None and tn_mask_np is not None and bool(tn_mask_np.any()):
+        tn_sum = _sum_dict(tn_scored, tn_mask_np)
         q_sub_mask = score_mask_np[noise_idx]
         q_sub_kl = float((kl_2d[noise_idx] * q_sub_mask).sum() / max(1, int(q_sub_mask.sum())))
         teacher_noise_report = {
-            "method": "orig_bf16_bs1_vs_batch",
-            "ref_batch_size": 1,
-            "cmp_batch_size": int(eff_bs),
-            "rows": len(noise_idx),
-            **tn_sum,
-            "quant_kl_on_subset": q_sub_kl,
+            "method": "orig_bf16_bs1_vs_batch", "ref_batch_size": 1, "cmp_batch_size": int(eff_bs),
+            "rows": len(noise_idx), **tn_sum, "quant_kl_on_subset": q_sub_kl,
             "quant_to_floor_kl_ratio": _safe_kl_ratio(overall["kl_mean"], tn_sum["kl_mean"]),
             "subset_quant_to_floor_kl_ratio": _safe_kl_ratio(q_sub_kl, tn_sum["kl_mean"]),
         }
@@ -2122,19 +1715,13 @@ def evaluate_checkpoint(
                 sub_i = np.array([j for j, c in enumerate(tn_cats) if c == cat], dtype=np.int64)
                 if sub_i.size == 0 or not bool(tn_mask_np[sub_i].any()):
                     continue
-                tdm = _summarize_token_slice(
-                    tn_kl_2d[sub_i], tn_top1_2d[sub_i], tn_top5_2d[sub_i],
-                    tn_hcm_2d[sub_i], tn_hcf_2d[sub_i], tn_no_2d[sub_i], tn_nq_2d[sub_i],
-                    rev_kl=tn_rev_kl_2d[sub_i] if tn_rev_kl_2d is not None else None,
-                    mask=tn_mask_np[sub_i],
-                )
+                tdm = _sum_dict(tn_scored, tn_mask_np[sub_i], sel=sub_i)
                 tdm["rows"] = int(sub_i.size)
                 tdm["quant_to_floor_kl_ratio"] = _safe_kl_ratio(by_domain[cat]["kl_mean"], tdm["kl_mean"])
                 tn_by_dom[cat] = tdm
             if tn_by_dom:
                 teacher_noise_report["by_domain"] = tn_by_dom
 
-    # Optional long-context position breakdown when sequence length > 2048
     by_position: dict[str, dict] | None = None
     buckets = _position_buckets(pred_len)
     if buckets:
@@ -2143,55 +1730,32 @@ def evaluate_checkpoint(
             sub_mask = score_mask_np[:, lo:hi]
             if not bool(sub_mask.any()):
                 continue
-            pm = _summarize_token_slice(
-                kl_2d[:, lo:hi], top1_2d[:, lo:hi], top5_2d[:, lo:hi],
-                hc_mask_2d[:, lo:hi], hc_flip_2d[:, lo:hi],
-                nll_o_2d[:, lo:hi], nll_q_2d[:, lo:hi],
-                rev_kl=rev_kl_2d[:, lo:hi], mask=sub_mask,
-            )
-            pm["pos_start"] = lo
-            pm["pos_end"] = hi
+            pm = _sum_dict(scored, sub_mask, slc=(lo, hi))
+            pm["pos_start"], pm["pos_end"] = lo, hi
             by_position[label] = pm
 
     _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths"})
-    text_report = {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS}
     report: dict = {
-        "format": "fitq-eval/1",
-        "orig_model": str(orig_dir),
-        "quant_model": str(quant_path),
-        "device": dev_str,
-        "dtype": dtype,
-        "activation_route": activation,
-        "a8_matrices": a8_matrices,
-        "batch_size": eff_bs,
-        "score_tokens_mode": str(text_info["score_tokens_mode"]),
+        "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
+        "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
+        "batch_size": eff_bs, "score_tokens_mode": str(text_info["score_tokens_mode"]),
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
-        "scored_tokens": int(n_tokens),
-        "total_valid_tokens": int(text_info["total_valid_tokens"]),
-        "text": text_report,
-        "in_sample_warning": in_sample_warning,
-        "layers_evaluated": len(schedule),
-        "tensors_applied": tensors_applied,
-        "tokens_evaluated": n_tokens,
-        "metrics": overall,
-        "elapsed_s": round(time.time() - t0, 2),
+        "scored_tokens": int(n_tokens), "total_valid_tokens": int(text_info["total_valid_tokens"]),
+        "text": {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS},
+        "in_sample_warning": in_sample_warning, "layers_evaluated": len(schedule),
+        "tensors_applied": tensors_applied, "tokens_evaluated": n_tokens,
+        "metrics": overall, "elapsed_s": round(time.time() - t0, 2),
     }
-    if preset is not None:
-        report["preset"] = str(preset).strip().lower()
-    if teacher_noise_report is not None:
-        report["teacher_noise_floor"] = teacher_noise_report
-    if eval_warnings:
-        report["warnings"] = eval_warnings
-    if by_domain is not None:
-        report["by_domain"] = by_domain
-    if domain_macro is not None:
-        report["domain_macro"] = domain_macro
-    if by_sub_domain is not None:
-        report["by_sub_domain"] = by_sub_domain
-    if by_position is not None:
-        report["by_position"] = by_position
-    if per_row:
-        report["per_row"] = per_row
+    for rk, rv in (
+        ("preset", str(preset).strip().lower() if preset is not None else None),
+        ("teacher_noise_floor", teacher_noise_report),
+        ("warnings", eval_warnings or None),
+        ("by_domain", by_domain), ("domain_macro", domain_macro),
+        ("by_sub_domain", by_sub_domain), ("by_position", by_position),
+        ("per_row", per_row or None),
+    ):
+        if rv is not None:
+            report[rk] = rv
     return report
 
 
@@ -2262,22 +1826,18 @@ def format_eval_report(r: dict) -> str:
         has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
         lines.append("-" * 72)
         lines.append("  By Domain:")
-        if has_tn_dom:
-            lines.append(
-                f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} "
-                f"{'BF16 floor':>14s} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
-            )
-        else:
-            lines.append(
-                f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} "
-                f"{'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
-            )
+        fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
+        lines.append(
+            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}"
+            f"{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
+        )
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
             docs_n = int(dm.get("doc_count", dm.get("rows", 0)))
             kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
             rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
+            fl_col = ""
             if has_tn_dom:
                 td = tn_dom.get(cat)  # type: ignore[union-attr]
                 if isinstance(td, dict):
@@ -2285,15 +1845,11 @@ def format_eval_report(r: dict) -> str:
                     fl_s = f"{td['kl_mean']:.4f} ({rv:.1f}x)" if isinstance(rv, (int, float)) else f"{td['kl_mean']:.4f}"
                 else:
                     fl_s = "-"
-                lines.append(
-                    f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s} "
-                    f"{fl_s:>14s} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
-                )
-            else:
-                lines.append(
-                    f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s} "
-                    f"{dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
-                )
+                fl_col = f" {fl_s:>14s}"
+            lines.append(
+                f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
+                f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
+            )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)
         if low_domains:
@@ -2303,22 +1859,15 @@ def format_eval_report(r: dict) -> str:
             )
         dom_mac = r.get("domain_macro")
         if isinstance(dom_mac, dict):
-            all_dm = dom_mac.get("all_domains")
-            if isinstance(all_dm, dict):
-                rkl_s = f", RevKL={all_dm['rev_kl_mean']:.5f}" if isinstance(all_dm.get("rev_kl_mean"), (int, float)) else ""
-                lines.append(
-                    f"  Equal-domain macro ({all_dm['domain_count']} domains): "
-                    f"KL={all_dm['kl_mean']:.5f} (item={all_dm['kl_macro_mean']:.5f}){rkl_s}, "
-                    f"Top-1={all_dm['top1_match'] * 100:.2f}%"
-                )
-            dm_2k = dom_mac.get("domains_2k")
-            if isinstance(dm_2k, dict):
-                rkl_s = f", RevKL={dm_2k['rev_kl_mean']:.5f}" if isinstance(dm_2k.get("rev_kl_mean"), (int, float)) else ""
-                lines.append(
-                    f"  Equal-domain macro ({dm_2k['domain_count']} 2K domains, excl. long_context): "
-                    f"KL={dm_2k['kl_mean']:.5f} (item={dm_2k['kl_macro_mean']:.5f}){rkl_s}, "
-                    f"Top-1={dm_2k['top1_match'] * 100:.2f}%"
-                )
+            for m_key, m_lbl in (("all_domains", "domains"), ("domains_2k", "2K domains, excl. long_context")):
+                dm_i = dom_mac.get(m_key)
+                if isinstance(dm_i, dict):
+                    rkl_s = f", RevKL={dm_i['rev_kl_mean']:.5f}" if isinstance(dm_i.get("rev_kl_mean"), (int, float)) else ""
+                    lines.append(
+                        f"  Equal-domain macro ({dm_i['domain_count']} {m_lbl}): "
+                        f"KL={dm_i['kl_mean']:.5f} (item={dm_i['kl_macro_mean']:.5f}){rkl_s}, "
+                        f"Top-1={dm_i['top1_match'] * 100:.2f}%"
+                    )
     by_sub_domain = r.get("by_sub_domain")
     if by_sub_domain:
         lines.append("-" * 72)
@@ -2365,73 +1914,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--orig", required=True, help="Original Hugging Face model directory or Hub repo ID")
     p.add_argument("--quant", required=True, help="Quantized FITQ model folder or standalone .fitq file")
-    p.add_argument(
-        "--text",
-        action="append",
-        required=False,
-        default=None,
-        metavar="SRC",
-        help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 6-domain held-out set)",
-    )
-    p.add_argument(
-        "--domain-weights",
-        default=None,
-        metavar="SPEC",
-        help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance",
-    )
-    p.add_argument(
-        "--preset",
-        choices=list(EVAL_PRESETS.keys()),
-        default=None,
-        help=(
-            "Evaluation row preset (mutually exclusive with --rows): "
-            "fast (24 rows / 4 per bundled domain) or full (180 rows / 30 per bundled domain)"
-        ),
-    )
-    p.add_argument(
-        "--rows",
-        type=int,
-        default=None,
-        help=f"Number of evaluation rows / documents (default: {DEFAULT_EVAL_ROWS} / 8 per bundled domain when --preset is not set)",
-    )
+    p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
+                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 6-domain held-out set)")
+    p.add_argument("--domain-weights", default=None, metavar="SPEC",
+                   help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
+    p.add_argument("--preset", choices=list(EVAL_PRESETS.keys()), default=None,
+                   help="Evaluation row preset (mutually exclusive with --rows): fast (24 rows / 4 per bundled domain) or full (180 rows / 30 per bundled domain)")
+    p.add_argument("--rows", type=int, default=None,
+                   help=f"Number of evaluation rows / documents (default: {DEFAULT_EVAL_ROWS} / 8 per bundled domain when --preset is not set)")
     p.add_argument("--seq-len", type=int, default=2048, help="Maximum sequence length per row (default: 2048)")
-    p.add_argument(
-        "--score-tokens",
-        choices=list(SCORE_TOKEN_MODES),
-        default="auto",
-        help=(
-            "Which tokens to score: auto (default: assistant response tokens on chat/messages records, "
-            "all valid tokens on raw text records), assistant (assistant response tokens only), "
-            "or all (all valid non-padding tokens)"
-        ),
-    )
-    p.add_argument(
-        "--batch-size",
-        type=int,
-        default=None,
-        help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)",
-    )
+    p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
+                   help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
+    p.add_argument("--batch-size", type=int, default=None,
+                   help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
     p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
-    p.add_argument(
-        "--activation",
-        choices=list(ACTIVATION_ROUTES),
-        default="a8",
-        help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)",
-    )
-    p.add_argument(
-        "--no-teacher-noise",
-        action="store_true",
-        help=(
-            "Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset). "
-            "Enabled by default in bf16 mode so users can compare quantization KL against the teacher's own batching jitter."
-        ),
-    )
-    p.add_argument(
-        "--teacher-noise-rows",
-        type=int,
-        default=DEFAULT_TEACHER_NOISE_ROWS,
-        help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})",
-    )
+    p.add_argument("--activation", choices=list(ACTIVATION_ROUTES), default="a8",
+                   help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
+    p.add_argument("--no-teacher-noise", action="store_true",
+                   help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
+    p.add_argument("--teacher-noise-rows", type=int, default=DEFAULT_TEACHER_NOISE_ROWS,
+                   help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})")
     p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, cuda:0, or cpu")
     p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
@@ -2460,24 +1962,11 @@ def main(argv: list[str] | None = None) -> int:
             text_specs = []
     try:
         report = evaluate_checkpoint(
-            a.orig,
-            a.quant,
-            text_specs,
-            rows=a.rows,
-            preset=a.preset,
-            seq_len=a.seq_len,
-            batch_size=a.batch_size,
-            logit_chunk=a.logit_chunk,
-            domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens,
-            activation=a.activation,
-            device=a.device,
-            dtype=a.dtype,
-            model_settings=a.model_settings,
-            trust_remote_code=a.trust_remote_code,
-            teacher_noise=not bool(a.no_teacher_noise),
-            teacher_noise_rows=a.teacher_noise_rows,
-            quiet=a.json,
+            a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
+            batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
+            score_tokens=a.score_tokens, activation=a.activation, device=a.device, dtype=a.dtype,
+            model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
+            teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows, quiet=a.json,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)
