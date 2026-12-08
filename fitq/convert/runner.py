@@ -310,11 +310,11 @@ def has_history_arch(arch) -> bool:
     return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
 
 
-def arch_schedule_info(arch) -> ArchScheduleInfo:
+def arch_schedule_info(arch, *, n_layers: int | None = None) -> ArchScheduleInfo:
     """Return normalized schedule, looped/history flags, per-layer apps, last-use map, and ``takes_app``."""
-    n_layers = int(arch.n_layers)
-    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(n_layers)])
-    is_looped = [j for j, _ in sched] != list(range(n_layers))
+    nl = int(arch.n_layers) if n_layers is None else int(n_layers)
+    sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(nl)])
+    is_looped = [j for j, _ in sched] != list(range(nl))
     has_history = has_history_arch(arch)
     apps_of: dict[int, list[int]] = {}
     for app_i, (phys_l, _pass_i) in enumerate(sched):

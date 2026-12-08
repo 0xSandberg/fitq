@@ -275,7 +275,7 @@ def test_cross_command_budget_parity_plan_quantize_automap(tmp_path: Path, kind:
         am_kw = {"vram_gib": 4.0, "context_tokens": 4096, "quality": "standard", "allow_lowbit": True}
 
     p_args = plan_mod.parser().parse_args([*common, *target_args])
-    p_res = plan_mod.compute_plan(p_args)
+    p_res = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_args))
 
     q_args = quant_mod.parser().parse_args([*common, *target_args, "--out", str(out_dir), "--text", str(cdir), "--dry-run"])
     q_plan, q_map = quant_mod._build_plan_with_automap(q_args)
@@ -301,15 +301,17 @@ def test_cross_command_shared_refusal_gates(tmp_path: Path):
     cdir = _make_prebuilt_calib(tmp_path / "calib_refuse")
     out_dir = tmp_path / "out_refuse"
 
+    p_speed = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"])
     with pytest.raises(plan_mod.PlanError, match="--prefer-speed"):
-        plan_mod.compute_plan(plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"]))
+        plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_speed))
     with pytest.raises(quant_mod.QuantizeError, match="--prefer-speed"):
         quant_mod.build_plan(quant_mod.parser().parse_args([
             "--model", str(mdir), "--bpw", "4.0", "--prefer-speed", "--out", str(out_dir), "--text", str(cdir), "--dry-run",
         ]))
 
+    p_multi = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--target-gb", "1.0"])
     with pytest.raises(plan_mod.PlanError, match="at most one"):
-        plan_mod.compute_plan(plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--target-gb", "1.0"]))
+        plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_multi))
     with pytest.raises(quant_mod.QuantizeError, match="at most one"):
         quant_mod.build_plan(quant_mod.parser().parse_args([
             "--model", str(mdir), "--bpw", "4.0", "--target-gb", "1.0", "--out", str(out_dir), "--text", str(cdir), "--dry-run",
