@@ -95,6 +95,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.budget.memory import estimate_hout_segment_from_vram
 from fitq.convert.runner import (
     LayerPrefetcher,
     available_host_ram_bytes,
@@ -2442,8 +2443,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     if layer_bytes <= 0:
         layer_bytes = max(1, int(arch.D) * int(arch.D) * 12 * item)
     per_layer_est = max(1, int(layer_bytes * 2.5))
-    usable = int(free_bytes * 0.70)
-    seg = max(1, min(int(arch.n_layers), usable // per_layer_est))
+    seg = estimate_hout_segment_from_vram(int(arch.n_layers), int(free_bytes), layer_bytes)
     log(f"hout: --segment auto -> {seg} layers (free VRAM {free_bytes / 2 ** 30:.1f} GiB, "
         f"est {per_layer_est / 2 ** 30:.2f} GiB/layer)")
     return seg

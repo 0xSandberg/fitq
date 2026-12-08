@@ -34,6 +34,17 @@ import time
 from pathlib import Path
 
 from fitq.budget import automap, rules
+from fitq.budget.memory import (
+    estimate_hout_segment as _mem_estimate_hout_segment,
+    hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
+    select_hout_row_chunk as _mem_select_hout_row_chunk,
+)
+from fitq.budget.solver import (
+    build_automap_kwargs,
+    enforce_lowbit_gate,
+    enforce_prefer_speed_moe,
+    validate_targeting_opts,
+)
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import ASYM_MAX_EFFORT, LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
@@ -456,116 +467,14 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         )
 
 
-def _estimate_hout_segment(
-    *,
-    n_layers: int,
-    hidden_size: int,
-    total_params: int = 0,
-    is_looped: bool = False,
-    has_history: bool = False,
-    gpus: list[str] | None = None,
-    stage_device: str = "auto",
-    free_vram_bytes_override: int | None = None,
-) -> int:
-    """Estimate the segment length ``hout --segment auto`` selects (mirrors ``hout.py:segment_plan``).
-
-    Queries free GPU VRAM via ``nvidia-smi`` (never initializes CUDA in the parent process and matches exact
-    physical GPU IDs even when ``CUDA_VISIBLE_DEVICES`` remaps logical indices).
-    """
-    n_l = max(1, int(n_layers))
-    if is_looped or has_history:
-        return 1
-    free_vram = free_vram_bytes_override
-    if free_vram is None:
-        want_cuda = bool(gpus) or str(stage_device).startswith("cuda") or str(stage_device) == "auto"
-        if want_cuda:
-            smi = _query_nvidia_smi_gpus()
-            if smi:
-                sel: list[str] = [str(g) for g in (gpus or ()) if str(g) in smi]
-                if not sel:
-                    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-                    if cvd is not None:
-                        sel = [t.strip() for t in cvd.split(",") if t.strip() in smi]
-                if not sel:
-                    first = sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)[0]
-                    sel = [first]
-                free_vram = min(smi[gid][0] for gid in sel)
-    if free_vram is None or free_vram <= 0:
-        return 1
-    if total_params > 0:
-        layer_bytes = max(1, (int(total_params) * 2) // n_l)
-    else:
-        d_i = max(1, int(hidden_size))
-        layer_bytes = max(1, d_i * d_i * 12 * 2)
-    per_layer_est = max(1, int(layer_bytes * 2.5))
-    usable = int(free_vram * 0.70)
-    return max(1, min(n_l, usable // per_layer_est))
+def _estimate_hout_segment(**kwargs) -> int:
+    """Delegate to ``fitq.budget.memory.estimate_hout_segment``."""
+    return _mem_estimate_hout_segment(query_gpus_fn=_query_nvidia_smi_gpus, **kwargs)
 
 
-def _hout_scratch_per_row_bytes(
-    *,
-    n_apps: int,
-    seq_len: int,
-    hidden_size: int,
-    hc_mult: int = 1,
-    is_looped: bool = False,
-    has_history: bool = False,
-    carry_mult: int | None = None,
-    segment: int = 1,
-) -> int:
-    """Transient disk scratch bytes per row for ``hout --row-chunk off`` (with 1.25x safety margin).
-
-    On history-carried models (looped or unlooped AttnRes): ``(n_apps * D + 2 * W + D) * seq_len * 2``
-    where ``W = D * carry_mult`` (accounts for ``x0..xA`` compact history files of width ``D`` plus
-    ``g0, g1`` carried gradient files of width ``W``).
-    On other non-looped models with ``--segment S``: ``(ceil(n_apps / S) + 3) * (D * hc_mult) * seq_len * 2``
-    (only segment boundary hidden-state files ``x0, xS, ..., xA`` plus ``g0, g1`` are stored on disk).
-    """
-    d_i = max(1, int(hidden_size))
-    s_i = max(1, int(seq_len))
-    a_i = max(1, int(n_apps))
-    if is_looped or has_history:
-        cm = max(1, int(carry_mult)) if carry_mult is not None else max(int(hc_mult), 9)
-        w_i = d_i * cm
-        raw = (a_i * d_i + 2 * w_i + d_i) * s_i * 2
-    else:
-        seg = max(1, int(segment))
-        eff_hidden = d_i * max(1, int(hc_mult))
-        n_files = math.ceil(a_i / seg) + 3
-        raw = n_files * s_i * eff_hidden * 2
-    return max(1, int(math.ceil(raw * 1.25)))
-
-
-def _select_hout_row_chunk(
-    work_dir: Path,
-    *,
-    n_layers: int,
-    hidden_size: int,
-    n_rows: int,
-    seq_len: int,
-    is_looped: bool,
-    has_history: bool = False,
-    hc_mult: int = 1,
-    carry_mult: int | None = None,
-    n_apps: int | None = None,
-    segment: int = 1,
-) -> str:
-    """R6 + P1-2: Prefer ``--row-chunk off`` (enabling ``--segment auto``) when disk space suffices for one-pass H_out work files."""
-    if is_looped:
-        return "off"
-    eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
-    if has_history:
-        cm = max(1, int(carry_mult)) if carry_mult is not None else max(int(hc_mult), 9)
-        est_bytes = max(1, (eff_apps * int(hidden_size) + 2 * int(hidden_size) * cm + int(hidden_size)) * int(n_rows) * int(seq_len) * 2)
-    else:
-        seg = max(1, int(segment))
-        eff_hidden = int(hidden_size) * max(1, int(hc_mult))
-        n_files = math.ceil(eff_apps / seg) + 3
-        est_bytes = max(1, n_files * int(n_rows) * int(seq_len) * eff_hidden * 2)
-    free_bytes = _free_disk_bytes(work_dir)
-    if free_bytes is None:
-        return "off"
-    return "off" if free_bytes >= 2 * est_bytes else "auto"
+def _select_hout_row_chunk(work_dir: Path, **kwargs) -> str:
+    """Delegate to ``fitq.budget.memory.select_hout_row_chunk``."""
+    return _mem_select_hout_row_chunk(work_dir, free_disk_fn=_free_disk_bytes, **kwargs)
 
 
 def _build_hout_waves_plan(
@@ -761,30 +670,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     except PlanError as e:
         raise QuantizeError(str(e)) from None
 
-    # Validate mutual exclusion of sizing flags
-    sizing_flags = [k for k in ("vram_gib", "target_gb", "bpw", "bits") if opts[k] is not None]
-    if len(sizing_flags) > 1:
-        raise QuantizeError("give at most one of --vram, --target-gb, --bpw, or --bits")
-    if a.width_map is not None and any(opts[k] is not None for k in ("vram_gib", "target_gb", "bpw")):
-        raise QuantizeError("--width-map cannot be combined with --vram, --target-gb, or --bpw")
-    if opts["vram_gib"] is not None and not opts["context_explicit"]:
-        raise QuantizeError(
-            "--vram requires an explicit --context (e.g. --context 32k or --context 128k) so the converter knows "
-            "how much GPU memory to leave for KV cache; run 'fitq plan --model ... --vram ...' to preview context options"
-        )
-    if opts["context_explicit"] and opts["vram_gib"] is None:
-        raise QuantizeError(
-            "--context only affects sizing when paired with --vram "
-            "(use 'fitq plan --target-gb ... --context ...' to preview VRAM usage without changing model size)"
-        )
-
-    # Refuse --sensitivity DIR with fixed --bits or --width-map (--quality max resolves cleanly to
-    # fixed-width two-sided + 2x effort without sensitivity, matching --help).
-    if opts["sensitivity"] is not None and (opts["bits"] is not None or a.width_map is not None):
-        raise QuantizeError(
-            "--sensitivity DIR runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
-            "--bits or --width-map (target --vram / --target-gb / --bpw instead)"
-        )
+    validate_targeting_opts(
+        opts,
+        width_map=a.width_map,
+        require_context_for_vram=True,
+        error_cls=QuantizeError,
+    )
     if a.calib_rows is not None and int(a.calib_rows) < 1:
         raise QuantizeError(f"--calib-rows must be >= 1, got {a.calib_rows}")
     if getattr(a, "coverage_rows", None) is not None and int(a.coverage_rows) < 0:
@@ -824,10 +715,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 flush=True,
             )
 
-    # E1: legacy-tail coverage is deleted!
-    if a.coverage == "legacy-tail":
-        raise QuantizeError("--coverage legacy-tail has been removed; omit --coverage for automatic MoE coverage or pass --coverage DIR | none")
-
     from fitq.convert.settings import SettingsError, for_model
     try:
         st = for_model(model_dir, opts["model_settings"])
@@ -853,12 +740,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else bool(lp_info)
     )
 
-    # C2: enforce MoE-only --prefer-speed up-front (even under --bits / --width-map)
-    if opts["prefer_speed"] and not is_moe:
-        raise QuantizeError(
-            "--prefer-speed is only supported on MoE models (on dense models every weight is read on every token, "
-            "so active bytes read per token are fixed by the target size)"
-        )
+    enforce_prefer_speed_moe(opts["prefer_speed"], is_moe, error_cls=QuantizeError)
 
     quality = opts["quality"]
     runs_auto_sensitivity = (
@@ -892,27 +774,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         try:
             gen = automap.generate(
                 model_dir,
-                bpw=eff_bpw,
-                target_gb=opts["target_gb"],
-                vram_gib=opts["vram_gib"],
-                cards=opts["cards"],
-                context_tokens=opts["context_tokens"],
-                users=opts["users"],
-                kv_dtype=opts["kv_dtype"],
-                reserve_gib=opts["reserve_gib"],
-                drafter=opts["drafter"],
-                include_vision_vram=opts["include_vision_vram"],
-                vision=opts["vision"],
-                mtp=opts["mtp"],
-                embedding=opts["embedding"],
-                prefer_speed=opts["prefer_speed"],
-                tp_safe=opts["tp_safe"],
-                alloc=opts["alloc"],
-                sensitivity_dir=opts["sensitivity"],
-                model_settings=opts["model_settings"],
-                quality=opts["quality"],
-                per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
-                allow_lowbit=bool(a.allow_lowbit),
+                **build_automap_kwargs(
+                    opts,
+                    bpw=eff_bpw,
+                    per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
+                    allow_lowbit=bool(a.allow_lowbit),
+                ),
             )
         except (automap.AutoMapError, ValueError) as e:
             raise QuantizeError(str(e)) from None
@@ -946,11 +813,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         needs_lowbit = True
         lowbit_params = int(total_params or 0)
 
-    if needs_lowbit and not a.allow_lowbit:
-        raise QuantizeError(
-            f"plan places {lowbit_params / 1e9:.2f}B weights at 2/2.5-bit (> {LOWBIT_GATE_WEIGHTS / 1e9:.1f}B gate); "
-            f"pass --allow-lowbit explicitly or raise target size"
-        )
+    enforce_lowbit_gate(needs_lowbit, lowbit_params, bool(a.allow_lowbit), error_cls=QuantizeError)
 
     # D2: Automatic MoE expert coverage sampling when --coverage is omitted
     if is_moe:
@@ -1172,13 +1035,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     hc_mult = int(info.get("hc_mult") or 1)
     has_history = bool(info.get("has_history", False))
     carry_mult = info.get("carry_mult")
-    if hc_mult <= 1:
-        try:
-            _raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            _tc = st.text_config(_raw_cfg) if hasattr(st, "text_config") else (_raw_cfg.get("text_config") or _raw_cfg)
-            hc_mult = max(1, int(_tc.get("hc_count") or _tc.get("hc_mult") or 1))
-        except Exception:
-            hc_mult = 1
     if hout_built_here:
         est_hout_seg = _estimate_hout_segment(
             n_layers=n_layers_i,
@@ -1618,34 +1474,21 @@ def _run_plan_map_stage(stage: dict) -> int:
     try:
         gen = automap.generate(
             Path(cfg["model"]),
-            bpw=cfg["bpw"],
-            target_gb=cfg["target_gb"],
-            vram_gib=cfg["vram_gib"],
-            cards=cfg["cards"],
-            context_tokens=cfg["context_tokens"],
-            users=cfg["users"],
-            kv_dtype=cfg["kv_dtype"],
-            reserve_gib=cfg["reserve_gib"],
-            drafter=cfg["drafter"],
-            include_vision_vram=cfg["include_vision_vram"],
-            vision=cfg["vision"],
-            mtp=cfg["mtp"],
-            embedding=cfg.get("embedding", "int8row"),
-            prefer_speed=cfg["prefer_speed"],
-            tp_safe=cfg["tp_safe"],
-            alloc="sensitivity",
-            sensitivity_dir=Path(cfg["sensitivity_dir"]),
-            model_settings=cfg["model_settings"],
-            quality=cfg["quality"],
-            per_expert=cfg.get("per_expert"),
-            allow_lowbit=bool(cfg.get("allow_lowbit", False)),
+            **build_automap_kwargs(
+                cfg,
+                alloc="sensitivity",
+                sensitivity_dir=Path(cfg["sensitivity_dir"]),
+                per_expert=cfg.get("per_expert"),
+                allow_lowbit=bool(cfg.get("allow_lowbit", False)),
+            ),
         )
         s = gen["summary"]
-        if s.get("needs_lowbit") and not cfg.get("allow_lowbit"):
-            raise automap.AutoMapError(
-                f"sensitivity plan places {s['lowbit_params'] / 1e9:.2f}B weights at 2/2.5-bit "
-                f"(> {LOWBIT_GATE_WEIGHTS / 1e9:.1f}B gate); pass --allow-lowbit explicitly or raise target size"
-            )
+        enforce_lowbit_gate(
+            bool(s.get("needs_lowbit")),
+            int(s.get("lowbit_params", 0)),
+            bool(cfg.get("allow_lowbit", False)),
+            error_cls=automap.AutoMapError,
+        )
         automap.write_width_map(gen["width_map"], Path(cfg["out_map"]))
         result_rec = {
             "head_width": str(s.get("head_width") or rules.HEAD_FAST_DEFAULT),

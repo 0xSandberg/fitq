@@ -21,6 +21,11 @@ from pathlib import Path
 
 from fitq.budget import automap
 from fitq.budget import memory as mem
+from fitq.budget.solver import (
+    build_automap_kwargs,
+    enforce_prefer_speed_moe,
+    validate_targeting_opts,
+)
 from fitq.format.codes import parse_bits
 from fitq.format.hadamard import validate_tp_safe
 
@@ -165,28 +170,7 @@ def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
     """Validate model-wide inputs and flag exclusivity before running single-plan or context-menu sizing."""
     if not model_path.is_dir() or not (model_path / "config.json").is_file():
         raise PlanError(f"--model {model_path}: directory with config.json not found")
-    spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
-    if spec_count > 1:
-        raise PlanError("give at most one of --vram, --target-gb, --bpw, or --bits")
-    if opts.get("sensitivity") is not None and opts.get("bits") is not None:
-        raise PlanError(
-            "--sensitivity DIR runs sensitivity-guided mixed-width allocation and cannot be combined with fixed "
-            "--bits or --width-map (target --vram / --target-gb / --bpw instead)"
-        )
-    if opts.get("alloc") == "sensitivity" and not opts.get("sensitivity"):
-        raise PlanError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
-    if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():
-        raise PlanError(f"--sensitivity {opts['sensitivity']}: path not found")
-    if opts.get("vram_gib") is not None and opts["vram_gib"] <= 0:
-        raise PlanError(f"--vram must be > 0, got {opts['vram_gib']}")
-    if opts.get("target_gb") is not None and opts["target_gb"] <= 0:
-        raise PlanError(f"--target-gb must be > 0, got {opts['target_gb']}")
-    if opts.get("bpw") is not None and opts["bpw"] <= 0:
-        raise PlanError(f"--bpw must be > 0, got {opts['bpw']}")
-    if opts.get("cards", 1) < 1:
-        raise PlanError(f"--cards must be >= 1, got {opts['cards']}")
-    if opts.get("users", 1) < 1:
-        raise PlanError(f"--users must be >= 1, got {opts['users']}")
+    validate_targeting_opts(opts, check_sensitivity_exists=True, error_cls=PlanError)
 
 
 def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int, ...] = DEFAULT_CONTEXT_MENU) -> dict:
@@ -197,8 +181,7 @@ def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int,
         info = automap.inspect_model(model_path, model_settings=opts["model_settings"])
     except (automap.AutoMapError, ValueError, OSError) as e:
         raise PlanError(str(e)) from None
-    if opts.get("prefer_speed") and not info.get("is_moe"):
-        raise PlanError("--prefer-speed is only supported on MoE models (not dense models)")
+    enforce_prefer_speed_moe(bool(opts.get("prefer_speed")), bool(info.get("is_moe")), error_cls=PlanError)
     if opts.get("sensitivity") is not None:
         try:
             automap._load_sensitivity_costs(
@@ -291,38 +274,11 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
     _validate_plan_inputs(model_path, opts)
     spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
 
-    # Default to 4.0 bpw when user runs `fitq plan --model M` with no explicit size target
-    bpw = opts["bpw"]
-    target_gb = opts["target_gb"]
-    vram_gib = opts["vram_gib"]
-    uniform_bits = opts["bits"]
-    if spec_count == 0:
-        bpw = 4.0
-
+    bpw = 4.0 if spec_count == 0 else opts["bpw"]
     try:
         gen = automap.generate(
             model_path,
-            bpw=bpw,
-            target_gb=target_gb,
-            vram_gib=vram_gib,
-            uniform_bits=uniform_bits,
-            cards=opts["cards"],
-            context_tokens=opts["context_tokens"],
-            users=opts["users"],
-            kv_dtype=opts["kv_dtype"],
-            reserve_gib=opts["reserve_gib"],
-            drafter=opts["drafter"],
-            include_vision_vram=opts["include_vision_vram"],
-            vision=opts["vision"],
-            mtp=opts["mtp"],
-            embedding=opts.get("embedding", "int8row"),
-            prefer_speed=opts["prefer_speed"],
-            tp_safe=opts["tp_safe"],
-            alloc=opts["alloc"],
-            sensitivity_dir=opts["sensitivity"],
-            model_settings=opts["model_settings"],
-            quality=opts["quality"],
-            allow_lowbit=bool(opts.get("allow_lowbit", False)),
+            **build_automap_kwargs(opts, bpw=bpw, uniform_bits=opts["bits"]),
         )
     except (automap.AutoMapError, ValueError) as e:
         raise PlanError(str(e)) from None

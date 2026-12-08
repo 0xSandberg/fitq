@@ -22,6 +22,8 @@ Key invariants:
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 import re
 from typing import Any
 
@@ -912,3 +914,123 @@ def estimate_conversion_resources(
         "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",
     }
+
+
+def estimate_hout_segment_from_vram(n_layers: int, free_vram_bytes: int, layer_bytes: int) -> int:
+    """Single source of truth for ``hout --segment auto`` sizing from free VRAM and max single-layer bytes."""
+    n_l = max(1, int(n_layers))
+    if free_vram_bytes <= 0:
+        return 1
+    per_layer_est = max(1, int(max(1, int(layer_bytes)) * 2.5))
+    usable = int(int(free_vram_bytes) * 0.70)
+    return max(1, min(n_l, usable // per_layer_est))
+
+
+def estimate_hout_segment(
+    *,
+    n_layers: int,
+    hidden_size: int,
+    total_params: int = 0,
+    is_looped: bool = False,
+    has_history: bool = False,
+    gpus: list[str] | None = None,
+    stage_device: str = "auto",
+    free_vram_bytes_override: int | None = None,
+    query_gpus_fn=None,
+) -> int:
+    """Estimate the segment length ``hout --segment auto`` selects without initializing CUDA in the parent process."""
+    n_l = max(1, int(n_layers))
+    if is_looped or has_history:
+        return 1
+    free_vram = free_vram_bytes_override
+    if free_vram is None:
+        want_cuda = bool(gpus) or str(stage_device).startswith("cuda") or str(stage_device) == "auto"
+        if want_cuda and query_gpus_fn is not None:
+            smi = query_gpus_fn()
+            if smi:
+                sel: list[str] = [str(g) for g in (gpus or ()) if str(g) in smi]
+                if not sel:
+                    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+                    if cvd is not None:
+                        sel = [t.strip() for t in cvd.split(",") if t.strip() in smi]
+                if not sel:
+                    first = sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)[0]
+                    sel = [first]
+                free_vram = min(smi[gid][0] for gid in sel)
+    if free_vram is None or free_vram <= 0:
+        return 1
+    if total_params > 0:
+        layer_bytes = max(1, (int(total_params) * 2) // n_l)
+    else:
+        d_i = max(1, int(hidden_size))
+        layer_bytes = max(1, d_i * d_i * 12 * 2)
+    return estimate_hout_segment_from_vram(n_l, int(free_vram), layer_bytes)
+
+
+def hout_scratch_per_row_bytes(
+    *,
+    n_apps: int,
+    seq_len: int,
+    hidden_size: int,
+    hc_mult: int = 1,
+    is_looped: bool = False,
+    has_history: bool = False,
+    carry_mult: int | None = None,
+    segment: int = 1,
+    safety_margin: float = 1.25,
+    itemsize: int = 2,
+) -> int:
+    """Transient disk scratch bytes per row for ``hout`` (shared across ``quantize``, ``memory``, and ``hout``)."""
+    d_i = max(1, int(hidden_size))
+    s_i = max(1, int(seq_len))
+    a_i = max(1, int(n_apps))
+    it = max(1, int(itemsize))
+    if is_looped or has_history:
+        cm = max(1, int(carry_mult)) if carry_mult is not None else max(int(hc_mult), 9)
+        w_i = d_i * cm
+        raw = (a_i * d_i + 2 * w_i + d_i) * s_i * it
+    else:
+        seg = max(1, int(segment))
+        eff_hidden = d_i * max(1, int(hc_mult))
+        n_files = math.ceil(a_i / seg) + 3
+        raw = n_files * s_i * eff_hidden * it
+    if safety_margin != 1.0:
+        return max(1, int(math.ceil(raw * float(safety_margin))))
+    return max(1, int(raw))
+
+
+def select_hout_row_chunk(
+    work_dir: Path,
+    *,
+    n_layers: int,
+    hidden_size: int,
+    n_rows: int,
+    seq_len: int,
+    is_looped: bool,
+    has_history: bool = False,
+    hc_mult: int = 1,
+    carry_mult: int | None = None,
+    n_apps: int | None = None,
+    segment: int = 1,
+    free_disk_fn=None,
+) -> str:
+    """Prefer ``--row-chunk off`` (enabling ``--segment auto``) when disk space suffices for one-pass H_out work files."""
+    if is_looped:
+        return "off"
+    eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
+    per_row = hout_scratch_per_row_bytes(
+        n_apps=eff_apps,
+        seq_len=seq_len,
+        hidden_size=hidden_size,
+        hc_mult=hc_mult,
+        is_looped=False,
+        has_history=has_history,
+        carry_mult=carry_mult,
+        segment=segment,
+        safety_margin=1.0,
+    )
+    est_bytes = max(1, per_row * int(n_rows))
+    free_bytes = free_disk_fn(work_dir) if free_disk_fn is not None else None
+    if free_bytes is None:
+        return "off"
+    return "off" if free_bytes >= 2 * est_bytes else "auto"

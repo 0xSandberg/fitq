@@ -29,7 +29,7 @@ from collections import Counter
 from pathlib import Path
 
 from fitq.budget import memory as mem
-from fitq.budget import rules, solve
+from fitq.budget import rules
 from fitq.budget.rules import (
     OPTION2_LADDER,
     SENS_WIDTH_ALIAS as _SENS_WIDTH_ALIAS,
@@ -38,6 +38,15 @@ from fitq.budget.rules import (
     WIDTH_MSE,
     WIDTH_ORDER,
 )
+from fitq.budget.solver import (
+    enforce_prefer_speed_moe,
+    from_solve_w as _from_solve_w,
+    polish_assignment as _polish_assignment,
+    resolve_targeting_budget,
+    solve_exact_dp_with_polish as _solve_exact_dp_with_polish,
+    to_solve_w as _to_solve_w,
+)
+from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import LOWBIT_GATE_WEIGHTS, VALID_BITS, parse_bits
 from fitq.format.hadamard import (
     TP_COL_SHARDED_SUFFIXES,
@@ -56,11 +65,6 @@ VALID_MTP = ("keep", "omit")
 VALID_EMBEDDING = ("int8row", "exact")
 VALID_ALLOC = ("fast", "sensitivity")
 
-# Mapping between automap widthmap spellings and fitq.budget.solve / damage.ORDER spellings
-_TO_SOLVE_W: dict[str, str] = {
-    "2": "2", "2.5": "2.5", "3": "3", "3.5": "3.5", "4": "4", "t5": "5", "t6": "6p", "8": "8",
-}
-_FROM_SOLVE_W: dict[str, str] = {v: k for k, v in _TO_SOLVE_W.items()}
 # Intermediate fractional per-expert mean widths offered inside DP for skewed MoE units (exact half-bit sums)
 _PE_FRAC_MEAN_WIDTHS: tuple[str, ...] = ("2.25", "2.75", "3.125", "3.25", "3.375", "3.75", "4.5")
 
@@ -69,14 +73,6 @@ def _width_bits(width: str) -> float:
     """Bit width of a canonical FITQ width string or fractional per-expert mean width string."""
     b = WIDTH_BITS.get(width)
     return float(b) if b is not None else float(width)
-
-
-def _to_solve_w(width: str) -> str:
-    return _TO_SOLVE_W.get(width, width)
-
-
-def _from_solve_w(sw: str) -> str:
-    return _FROM_SOLVE_W.get(sw, sw)
 
 # Hardware-neutral role sensitivity weights:
 #   - On MoE: always-read dense layers get high priority (amplified by (E / topk)^0.85).
@@ -1632,240 +1628,6 @@ def _allowed_for_unit(
     )
 
 
-def _polish_assignment(
-    units: list[AllocUnit],
-    allowed: dict[str, tuple[str, ...]],
-    obj_cost: dict[str, dict[str, float]],
-    pos_in: dict[str, int],
-    budget_bytes: float,
-    *,
-    strict_cap: bool,
-) -> tuple[dict[str, int], float, float]:
-    """Exact local polish for a candidate knapsack assignment (H3):
-      - Pass 1: exact single-unit upgrades using leftover bytes below ``budget_bytes``
-      - Pass 2 (up to 256 rounds):
-          (a) pairwise ``(down, up)`` swaps inspecting ALL allowed widths ``j != idx`` (not just ``idx +/- 1``)
-          (b) 1-down-then-greedy-fill so 1 large expert downgrade can fund multiple small dense upgrades!
-      - Optional ``--bpw`` overshoot step (only when ``gain > 0``!).
-    Returns ``(pos, total_obj, cur_exact)``.
-    """
-    pos = dict(pos_in)
-    cur_exact = sum(u.storage_bytes(allowed[u.uid][pos[u.uid]]) for u in units)
-
-    def _greedy_fill_from(p_cur: dict[str, int], used_cur: float, *, skip_uid: str | None = None) -> tuple[dict[str, int], float, float]:
-        p_out = dict(p_cur)
-        used = used_cur
-        dc_gain = 0.0
-        while True:
-            rem = budget_bytes - used
-            if rem <= 1e-6:
-                break
-            best_up = None
-            for u in units:
-                if u.uid == skip_uid:
-                    continue
-                al = allowed[u.uid]
-                idx = p_out[u.uid]
-                if idx + 1 >= len(al):
-                    continue
-                w0 = al[idx]
-                b0 = u.storage_bytes(w0)
-                c0 = obj_cost[u.uid][w0]
-                for j in range(idx + 1, len(al)):
-                    wj = al[j]
-                    db = u.storage_bytes(wj) - b0
-                    if db <= 0.0 or db > rem + 1e-9:
-                        continue
-                    gain = (c0 - obj_cost[u.uid][wj]) / db
-                    if gain > 0.0:
-                        cand = (gain, -db, u.uid, j, db, obj_cost[u.uid][wj] - c0)
-                        if best_up is None or cand > best_up:
-                            best_up = cand
-            if best_up is None:
-                break
-            _, _, uid, nj, db, dc = best_up
-            p_out[uid] = nj
-            used += db
-            dc_gain += dc
-        return p_out, used, dc_gain
-
-    # Pass 1: exact single-unit upgrades using any leftover bytes
-    pos, cur_exact, _ = _greedy_fill_from(pos, cur_exact)
-
-    # Pass 2: up to 256 rounds of all-width pairwise swaps + 1-down-then-greedy-fill!
-    for _ in range(256):
-        rem = budget_bytes - cur_exact
-        downs: list[tuple[float, float, str, int]] = []
-        ups: list[tuple[float, float, str, int]] = []
-        for u in units:
-            al = allowed[u.uid]
-            idx = pos[u.uid]
-            w0 = al[idx]
-            b0 = u.storage_bytes(w0)
-            c0 = obj_cost[u.uid][w0]
-            for j in range(idx):
-                wj = al[j]
-                db = u.storage_bytes(wj) - b0
-                if db < -1e-9:
-                    downs.append((db, obj_cost[u.uid][wj] - c0, u.uid, j))
-            for j in range(idx + 1, len(al)):
-                wj = al[j]
-                db = u.storage_bytes(wj) - b0
-                dc = obj_cost[u.uid][wj] - c0
-                if db > 1e-9 and dc < -1e-12:
-                    ups.append((db, dc, u.uid, j))
-        best_solo_down = None
-        for db_d, dc_d, uid_d, idx_d in downs:
-            if dc_d < -1e-12:
-                cand = (-dc_d, -db_d, uid_d, idx_d, db_d)
-                if best_solo_down is None or cand > best_solo_down:
-                    best_solo_down = cand
-        if best_solo_down is not None:
-            _, _, uid_d, idx_d, db_d = best_solo_down
-            pos[uid_d] = idx_d
-            cur_exact += db_d
-            pos, cur_exact, _ = _greedy_fill_from(pos, cur_exact)
-            continue
-        if not downs or not ups:
-            break
-        ups.sort(key=lambda t: t[0])
-        best_swap = None
-        for db_d, dc_d, uid_d, idx_d in downs:
-            max_up_db = rem - db_d + 1e-9
-            for db_u, dc_u, uid_u, idx_u in ups:
-                if db_u > max_up_db:
-                    break
-                if uid_u == uid_d:
-                    continue
-                net_dc = dc_d + dc_u
-                if net_dc < -1e-12:
-                    cand = (-net_dc, -(db_d + db_u), uid_d, idx_d, uid_u, idx_u, db_d + db_u)
-                    if best_swap is None or cand > best_swap:
-                        best_swap = cand
-        if best_swap is not None:
-            _, _, uid_d, idx_d, uid_u, idx_u, net_db = best_swap
-            pos[uid_d] = idx_d
-            pos[uid_u] = idx_u
-            cur_exact += net_db
-            pos, cur_exact, _ = _greedy_fill_from(pos, cur_exact)
-            continue
-
-        # 1-down-then-greedy-fill: 1 large unit downgrade funding MULTIPLE small upgrades!
-        # Prioritize top-12 largest-byte / cheapest-damage-per-byte downgrades so runtime stays fast.
-        cand_downs = sorted(downs, key=lambda t: (t[1] / max(-t[0], 1.0), t[0]))[:12]
-        best_multi = None
-        for db_d, dc_d, uid_d, idx_d in cand_downs:
-            p_try = dict(pos)
-            p_try[uid_d] = idx_d
-            p_filled, used_f, dc_fill = _greedy_fill_from(p_try, cur_exact + db_d, skip_uid=uid_d)
-            net_dc = dc_d + dc_fill
-            if net_dc < -1e-12:
-                if best_multi is None or net_dc < best_multi[0]:
-                    best_multi = (net_dc, p_filled, used_f)
-        if best_multi is not None:
-            _, pos, cur_exact = best_multi
-            continue
-        break
-
-    # For --bpw (non-strict cap), allow one final smallest-overshoot step ONLY when gain > 0!
-    if not strict_cap and cur_exact < budget_bytes:
-        gap_below = budget_bytes - cur_exact
-        best_over = None
-        for u in units:
-            al = allowed[u.uid]
-            idx = pos[u.uid]
-            if idx + 1 >= len(al):
-                continue
-            w0, w1 = al[idx], al[idx + 1]
-            db = u.storage_bytes(w1) - u.storage_bytes(w0)
-            over = db - gap_below
-            if 0.0 < over < gap_below:
-                gain = (obj_cost[u.uid][w0] - obj_cost[u.uid][w1]) / db
-                if gain > 0.0:
-                    cand = (-over, gain, u.uid, idx + 1, db)
-                    if best_over is None or cand > best_over:
-                        best_over = cand
-        if best_over is not None:
-            _, _, uid, next_idx, db = best_over
-            pos[uid] = next_idx
-            cur_exact += db
-
-    total_obj = sum(obj_cost[u.uid][allowed[u.uid][pos[u.uid]]] for u in units)
-    return pos, total_obj, cur_exact
-
-
-def _solve_exact_dp_with_polish(
-    units: list[AllocUnit],
-    allowed: dict[str, tuple[str, ...]],
-    cost_fn,
-    budget_bytes: float,
-    *,
-    strict_cap: bool,
-) -> tuple[dict[str, int], float]:
-    """Solve multiple-choice knapsack via high-resolution exact DP (>=100k quanta) + 1-byte exact greedy cross-check
-    + multi-step local polish (H3), keeping the strictly better feasible solution!"""
-    budget_int = int(math.floor(budget_bytes + 1e-6))
-    byte_cost: dict[str, dict[str, int]] = {
-        u.uid: {w: int(math.ceil(u.storage_bytes(w))) for w in allowed[u.uid]}
-        for u in units
-    }
-    obj_cost: dict[str, dict[str, float]] = {
-        u.uid: {w: float(cost_fn(u, w)) for w in allowed[u.uid]}
-        for u in units
-    }
-
-    min_total = sum(byte_cost[u.uid][allowed[u.uid][0]] for u in units)
-    max_total = sum(byte_cost[u.uid][allowed[u.uid][-1]] for u in units)
-
-    candidates: list[dict[str, int]] = []
-    if budget_int <= min_total:
-        candidates.append({u.uid: 0 for u in units})
-    elif budget_int >= max_total:
-        # H3: Guard against non-monotone costs under --prefer-speed by picking true min-cost allowed width!
-        best_pos = {
-            u.uid: min(
-                range(len(allowed[u.uid])),
-                key=lambda j, uid=u.uid, al=allowed[u.uid]: (obj_cost[uid][al[j]], byte_cost[uid][al[j]]),
-            )
-            for u in units
-        }
-        candidates.append(best_pos)
-    else:
-        slack = budget_int - min_total
-        # H3: Discretize to >= 100,000 quanta (4x finer than before) AND cross-check with exact 1-byte solve.greedy!
-        quantum = max(1, slack // 100_000)
-        D_solve = {
-            u.uid: {_to_solve_w(w): obj_cost[u.uid][w] for w in allowed[u.uid]}
-            for u in units
-        }
-        allowed_solve = {
-            u.uid: [_to_solve_w(w) for w in allowed[u.uid]]
-            for u in units
-        }
-
-        def cost_solve(uid: str, sw: str) -> int:
-            return byte_cost[uid][_from_solve_w(sw)]
-
-        dp_asg = solve.dp(units, D_solve, cost_solve, allowed_solve, budget_int, fixed=0, quantum=quantum)
-        candidates.append({u.uid: allowed[u.uid].index(_from_solve_w(dp_asg[u.uid])) for u in units})
-
-        gr_asg = solve.greedy(units, D_solve, cost_solve, allowed_solve, budget_int, fixed=0)
-        candidates.append({u.uid: allowed[u.uid].index(_from_solve_w(gr_asg[u.uid])) for u in units})
-
-    best_res: tuple[float, float, dict[str, int]] | None = None
-    for cand_pos in candidates:
-        p_pol, tot_obj, used_b = _polish_assignment(
-            units, allowed, obj_cost, cand_pos, budget_bytes, strict_cap=strict_cap,
-        )
-        if strict_cap and used_b > budget_bytes + 1e-6:
-            continue
-        if best_res is None or (tot_obj, used_b) < (best_res[0], best_res[1]):
-            best_res = (tot_obj, used_b, p_pol)
-
-    assert best_res is not None
-    return best_res[2], best_res[1]
-
-
 def generate(
     model_dir: Path,
     *,
@@ -1944,11 +1706,7 @@ def generate(
     mapped_params: int = info["mapped_params"]
     role_params: dict[str, int] = info.get("role_params") or {}
 
-    if prefer_speed and not is_moe:
-        raise AutoMapError(
-            "--prefer-speed is only supported on MoE models (on dense models every weight is read on every token, "
-            "so active bytes read per token are fixed by the target size)"
-        )
+    enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
 
     sens_curves: dict[str, dict[str, float]] | None = None
     route_counts: dict[str, dict[int, list[float]]] | None = None
@@ -2057,162 +1815,48 @@ def generate(
         solver_name = "uniform_bits"
     else:
         solver_name = "dp_knapsack"
-        vram_budget_info: dict | None = None
-        if bpw is not None:
-            target_bpw = float(bpw)
-            # Trunk budgeted strictly at target_bpw (lm_head stays plain8 since head savings aren't reinvested)
-            target_solve_bytes = mapped_params * (target_bpw / 8.0) + trunk_scale_total
-            strict_cap = False
-            target_gb_val = None
-        elif target_gb is not None:
-            target_gb_val = float(target_gb)
-            target_total_bytes = target_gb_val * float(mem.GB)
-            min_total_storage = fixed_disk_bytes + min_solve_storage
-            max_total_storage = fixed_disk_bytes + max_solve_storage
-            if target_total_bytes < min_total_storage - 1e-6:
-                min_gb = min_total_storage / float(mem.GB)
-                raise AutoMapError(
-                    f"--target-gb {target_gb_val:g} is below the 2-bit floor for {kept_total_params / 1e9:.2f}B kept params "
-                    f"(need >= {min_gb:.2f} GB)"
-                )
-            if target_total_bytes > max_total_storage + 1e-6:
-                max_gb = max_total_storage / float(mem.GB)
-                raise AutoMapError(
-                    f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {kept_total_params / 1e9:.2f}B kept params "
-                    f"(max <= {max_gb:.2f} GB)"
-                )
-            target_solve_bytes = min(max_solve_storage, target_total_bytes - fixed_disk_bytes)
-            head_nom = lm_head_plain8_bytes if head_in_dp else 0.0
-            target_bpw = round(max(2.0, min(8.0, (target_solve_bytes - head_nom - trunk_scale_total) * 8.0 / float(mapped_params))), 4)
-            strict_cap = True
-        else:
-            assert vram_gib is not None
-            target_gb_val = None
-            vram_budget_info = mem.weight_budget_bytes_for_vram(
-                vram_per_card_gib=float(vram_gib),
-                cards=cards,
-                kv_spec=info["kv_spec"],
-                context_tokens=context_tokens,
-                users=users,
-                kv_dtype=kv_dtype,
-                reserve_gib=reserve_gib,
-                drafter=drafter,
-                hidden_size=info["hidden_size"],
-                replicated_text_weights_bytes=replicated_text_bytes,
-                vision_bytes=vis_disk_bytes,
-                vision_vram_bytes=vis_vram_bytes,
-                include_vision_vram=include_vision_vram,
-            )
-            avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
-            min_text_vram = fixed_text_bytes + min_solve_storage
-            if avail_text_bytes < min_text_vram - 1e-6:
-                sharded_min = max(0.0, min_text_vram - replicated_text_bytes)
-                need_gib = (
-                    (sharded_min / float(mem.GIB)) / cards
-                    + (replicated_text_bytes / float(mem.GIB))
-                    + (vis_vram_bytes / float(mem.GIB) if include_vision_vram else 0.0)
-                    + vram_budget_info["kv_gib_per_card"]
-                    + vram_budget_info["state_gib_per_card"]
-                    + vram_budget_info["drafter_gib_per_card"]
-                    + vram_budget_info["overhead_per_card_gib"]
-                )
-                raise AutoMapError(
-                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {kept_total_params / 1e9:.2f}B model + "
-                    f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
-                    f"even 2-bit needs >= {need_gib:.2f} GiB/card"
-                )
-            target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
-            head_nom = lm_head_plain8_bytes if head_in_dp else 0.0
-            target_bpw = round(max(2.0, min(8.0, (target_solve_bytes - head_nom - trunk_scale_total) * 8.0 / float(mapped_params))), 4)
-            strict_cap = True
-
-        # M4 floor relaxation order:
-        #   1) Gently relax middle attn/shared down to 3-bit (NOT 2-bit!)
-        #   2) Relax L0/L_last end-layer floor (3.5 -> 3 -> 2.5 -> 2) BEFORE crushing middle attn to 2-bit
-        #   3) Only if still infeasible, relax middle attn/shared below 3-bit (2.5 -> 2).
-        max_mid_before_end = 2 if is_moe else 1  # index of "3" in MOE (4,3.5,3,...) / DENSE (3.5,3,...) ladders
-        max_mid_total = (len(rules.MOE_ATTN_SHARED_FLOOR_LADDER) if is_moe else len(rules.DENSE_ATTN_FLOOR_LADDER)) - 1
-        cap_level = 0
-        while True:
-            allowed_try = {
-                u.uid: _allowed_for_unit(
-                    u, is_moe, prefer_speed, cap_level,
-                    n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
-                )
-                for u in solve_units
-            }
-            floor_min = sum(u.storage_bytes(allowed_try[u.uid][0]) for u in solve_units)
-            if floor_min <= target_solve_bytes + 1e-6:
-                break
-            if floor_relax < max_mid_before_end:
-                floor_relax += 1
-            elif end_floor_relax < len(rules.END_LAYER_SOFT_FLOOR_LADDER) - 1:
-                end_floor_relax += 1
-            elif floor_relax < max_mid_total:
-                floor_relax += 1
-            else:
-                break
-
-        while cap_level < 1:
-            allowed_try = {
-                u.uid: _allowed_for_unit(
-                    u, is_moe, prefer_speed, cap_level,
-                    n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
-                )
-                for u in solve_units
-            }
-            cap_max = sum(u.storage_bytes(allowed_try[u.uid][-1]) for u in solve_units)
-            if cap_max >= target_solve_bytes - 1e-6:
-                break
-            cap_level += 1
-
-        allowed = {
-            u.uid: _allowed_for_unit(
-                u, is_moe, prefer_speed, cap_level,
-                n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
-            )
-            for u in solve_units
-        }
-        # H4: When allow_lowbit=False and the budget is feasible at >= 3-bit, keep all DP options >= 3-bit
-        # so neither DP nor per-expert allocation trips the >1B lowbit gate after sensitivity completes!
-        if not allow_lowbit:
-            al_no_lb = {
-                u.uid: tuple(w for w in allowed[u.uid] if WIDTH_BITS[w] >= 3.0 - 1e-9) or allowed[u.uid]
-                for u in solve_units
-            }
-            if sum(u.storage_bytes(al_no_lb[u.uid][0]) for u in solve_units) <= target_solve_bytes + 1e-6:
-                allowed = al_no_lb
-            else:
-                # B-P1-3: Relax soft attn/shared and L0/L_last floors down to 3-bit before falling back to < 3-bit.
-                fr_try = floor_relax
-                efr_try = end_floor_relax
-                max_end_3bit = next(
-                    (i for i, w in enumerate(rules.END_LAYER_SOFT_FLOOR_LADDER) if WIDTH_BITS[w] <= 3.0 + 1e-9),
-                    len(rules.END_LAYER_SOFT_FLOOR_LADDER) - 1,
-                )
-                while True:
-                    al_relaxed = {
-                        u.uid: tuple(
-                            w
-                            for w in _allowed_for_unit(
-                                u, is_moe, prefer_speed, cap_level,
-                                n_layers=n_layers, alloc=alloc, floor_relax=fr_try, end_floor_relax=efr_try,
-                            )
-                            if WIDTH_BITS[w] >= 3.0 - 1e-9
-                        ) or allowed[u.uid]
-                        for u in solve_units
-                    }
-                    if sum(u.storage_bytes(al_relaxed[u.uid][0]) for u in solve_units) <= target_solve_bytes + 1e-6:
-                        floor_relax = fr_try
-                        end_floor_relax = efr_try
-                        allowed = al_relaxed
-                        break
-                    if fr_try < max_mid_before_end:
-                        fr_try += 1
-                    elif efr_try < max_end_3bit:
-                        efr_try += 1
-                    else:
-                        break
+        budget_res = resolve_targeting_budget(
+            info=info,
+            solve_units=solve_units,
+            bpw=bpw,
+            target_gb=target_gb,
+            vram_gib=vram_gib,
+            cards=cards,
+            context_tokens=context_tokens,
+            users=users,
+            kv_dtype=kv_dtype,
+            reserve_gib=reserve_gib,
+            drafter=drafter,
+            include_vision_vram=include_vision_vram,
+            is_moe=is_moe,
+            n_layers=n_layers,
+            prefer_speed=prefer_speed,
+            alloc=alloc,
+            allow_lowbit=allow_lowbit,
+            mapped_params=mapped_params,
+            kept_total_params=kept_total_params,
+            trunk_scale_total=trunk_scale_total,
+            fixed_disk_bytes=fixed_disk_bytes,
+            fixed_text_bytes=fixed_text_bytes,
+            replicated_text_bytes=replicated_text_bytes,
+            vis_disk_bytes=vis_disk_bytes,
+            vis_vram_bytes=vis_vram_bytes,
+            min_solve_storage=min_solve_storage,
+            max_solve_storage=max_solve_storage,
+            lm_head_plain8_bytes=lm_head_plain8_bytes,
+            head_in_dp=head_in_dp,
+            allowed_fn=_allowed_for_unit,
+            error_cls=AutoMapError,
+        )
+        target_bpw = budget_res["target_bpw"]
+        target_solve_bytes = budget_res["target_solve_bytes"]
+        strict_cap = budget_res["strict_cap"]
+        target_gb_val = budget_res["target_gb_val"]
+        vram_budget_info = budget_res["vram_budget_info"]
+        allowed = budget_res["allowed"]
+        cap_level = budget_res["cap_level"]
+        floor_relax = budget_res["floor_relax"]
+        end_floor_relax = budget_res["end_floor_relax"]
 
         # M1: Sublayer-normalized heuristic proxy (numel ** 0.35) gives small MLA/GQA bottlenecks proper extra bits
         #     without starving middle MLPs at tight budgets!
@@ -2604,9 +2248,6 @@ def generate(
 
 def write_width_map(width_map: dict, path: Path) -> Path:
     """Write a ``qf-widthmap/1`` JSON document to ``path`` atomically."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(width_map, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return path
+    p = Path(path)
+    atomic_write_json(p, width_map, indent=1, sort_keys=True, trailing_newline=True)
+    return p
