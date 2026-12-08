@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from fitq.text.schema import canonical_compare_domain
+
 DEFAULT_BOOTSTRAP_RESAMPLES = 2000
 DEFAULT_BOOTSTRAP_SEED = 0
 EXACT_WILCOXON_MAX_N = 50
@@ -98,6 +100,8 @@ def _validate_and_align(
 ) -> tuple[
     list[int | str],
     list[str | None],
+    list[str | None],
+    bool,
     np.ndarray,
     np.ndarray,
     np.ndarray,
@@ -169,6 +173,8 @@ def _validate_and_align(
 
     row_ids: list[int | str] = []
     domains: list[str | None] = []
+    sub_domains: list[str | None] = []
+    domain_alias_mapped = False
     tokens_l: list[int] = []
     base_kl_l: list[float] = []
     cand_kl_l: list[float] = []
@@ -194,12 +200,34 @@ def _validate_and_align(
 
         b_dom = br.get("domain")
         c_dom = cr.get("domain")
-        if b_dom != c_dom:
-            raise EvalCompareError(
-                f"Domain mismatch on document {rid!r}: base={b_dom!r} != cand={c_dom!r}"
-            )
         if b_dom is not None and not isinstance(b_dom, str):
             raise EvalCompareError(f"Invalid non-string domain on document {rid!r}: {b_dom!r}")
+        if c_dom is not None and not isinstance(c_dom, str):
+            raise EvalCompareError(f"Invalid non-string domain on document {rid!r}: {c_dom!r}")
+        if b_dom == c_dom:
+            eff_dom = b_dom
+        else:
+            b_can = canonical_compare_domain(b_dom)
+            c_can = canonical_compare_domain(c_dom)
+            if b_can is not None and b_can == c_can:
+                eff_dom = b_can
+                domain_alias_mapped = True
+            else:
+                raise EvalCompareError(
+                    f"Domain mismatch on document {rid!r}: base={b_dom!r} != cand={c_dom!r}"
+                )
+
+        b_sd = br.get("sub_domain")
+        c_sd = cr.get("sub_domain")
+        if b_sd is not None and not isinstance(b_sd, str):
+            raise EvalCompareError(f"Invalid non-string sub_domain on document {rid!r}: {b_sd!r}")
+        if c_sd is not None and not isinstance(c_sd, str):
+            raise EvalCompareError(f"Invalid non-string sub_domain on document {rid!r}: {c_sd!r}")
+        if b_sd is not None and c_sd is not None and b_sd != c_sd:
+            raise EvalCompareError(
+                f"Sub-domain mismatch on document {rid!r}: base={b_sd!r} != cand={c_sd!r}"
+            )
+        eff_sd = b_sd if b_sd is not None else c_sd
 
         b_kl = br.get("kl_mean")
         c_kl = cr.get("kl_mean")
@@ -209,7 +237,8 @@ def _validate_and_align(
             raise EvalCompareError(f"cand per_row[{rid!r}] has invalid 'kl_mean': {c_kl!r}")
 
         row_ids.append(rid)
-        domains.append(b_dom)
+        domains.append(eff_dom)
+        sub_domains.append(eff_sd)
         tokens_l.append(bt)
         base_kl_l.append(float(b_kl))
         cand_kl_l.append(float(c_kl))
@@ -225,6 +254,9 @@ def _validate_and_align(
             c_rev_present += 1
             cand_rkl_l.append(float(cr["rev_kl"]))
 
+    if domain_alias_mapped:
+        domains = [canonical_compare_domain(d) for d in domains]
+
     n = len(row_ids)
     if 0 < b_rev_present < n:
         raise EvalCompareError(f"base per_row has partial 'rev_kl' ({b_rev_present}/{n} rows)")
@@ -235,6 +267,8 @@ def _validate_and_align(
     return (
         row_ids,
         domains,
+        sub_domains,
+        domain_alias_mapped,
         np.asarray(tokens_l, dtype=np.float64),
         np.asarray(base_kl_l, dtype=np.float64),
         np.asarray(cand_kl_l, dtype=np.float64),
@@ -446,6 +480,49 @@ def _summarize_metric_pair(
     return {"pooled": pooled, "macro": macro}
 
 
+def _summarize_group_breakdown(
+    labels: list[str | None],
+    tokens: np.ndarray,
+    b_kl: np.ndarray,
+    c_kl: np.ndarray,
+    b_rkl: np.ndarray | None,
+    c_rkl: np.ndarray | None,
+    *,
+    n_boot: int,
+    seed: int,
+    parent_domains: list[str | None] | None = None,
+) -> dict[str, dict[str, Any]]:
+    unique_keys = sorted({g for g in labels if isinstance(g, str) and g})
+    out: dict[str, dict[str, Any]] = {}
+    for key in unique_keys:
+        idx = np.array([i for i, g in enumerate(labels) if g == key], dtype=np.int64)
+        d_tok = tokens[idx]
+        d_b = b_kl[idx]
+        d_c = c_kl[idx]
+        d_pair = _summarize_metric_pair(d_b, d_c, d_tok, n_boot=n_boot, seed=seed, include_ci=False)
+        entry: dict[str, Any] = {
+            "doc_count": int(idx.size),
+            "tokens_evaluated": int(d_tok.sum()),
+            "pooled": d_pair["pooled"],
+            "macro": d_pair["macro"],
+            "improved": int(np.sum(d_c < d_b)),
+            "regressed": int(np.sum(d_c > d_b)),
+            "tied": int(np.sum(d_c == d_b)),
+            "total": int(idx.size),
+            "paired_median_ratio": _paired_median_ratio(d_b, d_c),
+        }
+        if parent_domains is not None:
+            pdoms = sorted({str(parent_domains[i]) for i in idx.tolist() if parent_domains[i] is not None})
+            if pdoms:
+                entry["domain"] = pdoms[0] if len(pdoms) == 1 else ",".join(pdoms)
+        if b_rkl is not None and c_rkl is not None:
+            entry["rev_kl"] = _summarize_metric_pair(
+                b_rkl[idx], c_rkl[idx], d_tok, n_boot=n_boot, seed=seed, include_ci=False
+            )
+        out[key] = entry
+    return out
+
+
 def compare_eval_reports(
     base: dict[str, Any],
     cand: dict[str, Any],
@@ -459,7 +536,9 @@ def compare_eval_reports(
     if int(n_boot) < 1:
         raise EvalCompareError(f"--bootstrap must be >= 1, got {n_boot}")
 
-    row_ids, domains, tokens, b_kl, c_kl, b_rkl, c_rkl = _validate_and_align(base, cand)
+    row_ids, domains, sub_domains, domain_alias_mapped, tokens, b_kl, c_kl, b_rkl, c_rkl = _validate_and_align(
+        base, cand
+    )
     n_docs = len(row_ids)
     n_tokens = int(tokens.sum())
 
@@ -488,6 +567,8 @@ def compare_eval_reports(
             }
             if domains[i] is not None:
                 item["domain"] = domains[i]
+            if sub_domains[i] is not None:
+                item["sub_domain"] = sub_domains[i]
             reg_entries.append(item)
     reg_entries.sort(
         key=lambda e: (
@@ -526,34 +607,25 @@ def compare_eval_reports(
                 }
             }
 
-    # Per-domain breakdown when domain labels are present on per_row
+    # Per-domain and per-sub-domain breakdowns
     by_domain: dict[str, dict[str, Any]] | None = None
     if all(d is not None for d in domains):
-        unique_doms = sorted(set(d for d in domains if d is not None))
-        by_domain = {}
-        for dom in unique_doms:
-            idx = np.array([i for i, d in enumerate(domains) if d == dom], dtype=np.int64)
-            d_tok = tokens[idx]
-            d_b = b_kl[idx]
-            d_c = c_kl[idx]
-            d_pair = _summarize_metric_pair(d_b, d_c, d_tok, n_boot=int(n_boot), seed=int(seed), include_ci=False)
-            dom_entry: dict[str, Any] = {
-                "doc_count": int(idx.size),
-                "tokens_evaluated": int(d_tok.sum()),
-                "pooled": d_pair["pooled"],
-                "macro": d_pair["macro"],
-                "improved": int(np.sum(d_c < d_b)),
-                "regressed": int(np.sum(d_c > d_b)),
-                "tied": int(np.sum(d_c == d_b)),
-                "total": int(idx.size),
-                "paired_median_ratio": _paired_median_ratio(d_b, d_c),
-            }
-            if b_rkl is not None and c_rkl is not None:
-                d_rpair = _summarize_metric_pair(
-                    b_rkl[idx], c_rkl[idx], d_tok, n_boot=int(n_boot), seed=int(seed), include_ci=False
-                )
-                dom_entry["rev_kl"] = d_rpair
-            by_domain[dom] = dom_entry
+        by_domain = _summarize_group_breakdown(
+            domains, tokens, b_kl, c_kl, b_rkl, c_rkl, n_boot=int(n_boot), seed=int(seed)
+        )
+    by_sub_domain: dict[str, dict[str, Any]] | None = None
+    if any(sd is not None for sd in sub_domains):
+        by_sub_domain = _summarize_group_breakdown(
+            sub_domains,
+            tokens,
+            b_kl,
+            c_kl,
+            b_rkl,
+            c_rkl,
+            n_boot=int(n_boot),
+            seed=int(seed),
+            parent_domains=domains,
+        )
 
     report: dict[str, Any] = {
         "format": "fitq-eval-compare/1",
@@ -576,10 +648,14 @@ def compare_eval_reports(
         },
         "worst_regressed": worst_regressed,
     }
+    if domain_alias_mapped:
+        report["domain_alias_mapped"] = True
     if rev_kl_report is not None:
         report["rev_kl"] = rev_kl_report
     if by_domain is not None:
         report["by_domain"] = by_domain
+    if by_sub_domain is not None:
+        report["by_sub_domain"] = by_sub_domain
     return report
 
 
@@ -673,12 +749,52 @@ def format_compare_report(r: dict[str, Any]) -> str:
                     f"{_fmt_pct(dp['delta_pct']):>8s} {_fmt_pct(dmac['delta_pct']):>10s} {wl:>9s}"
                 )
 
+    by_sub = r.get("by_sub_domain")
+    if isinstance(by_sub, dict) and by_sub:
+        has_sub_rev = any(isinstance(v.get("rev_kl"), dict) for v in by_sub.values())
+        lines.append("-" * 78)
+        lines.append("  By Sub-Domain:")
+        if has_sub_rev:
+            lines.append(
+                f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
+                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'dRevKL%':>8s} {'Win/Loss':>9s}"
+            )
+        else:
+            lines.append(
+                f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
+                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'Win/Loss':>9s}"
+            )
+        for sd, sm in by_sub.items():
+            sp = sm["pooled"]
+            smac = sm["macro"]
+            dom_s = str(sm.get("domain", "-"))
+            wl = f"{sm['improved']}/{sm['regressed']}"
+            if has_sub_rev:
+                dr = sm.get("rev_kl", {}).get("pooled", {}).get("delta_pct") if isinstance(sm.get("rev_kl"), dict) else None
+                lines.append(
+                    f"  {sd:<22s} {dom_s:<12s} {sm['doc_count']:>4d} {sp['base_mean']:>9.5f} {sp['cand_mean']:>9.5f} "
+                    f"{_fmt_pct(sp['delta_pct']):>8s} {_fmt_pct(smac['delta_pct']):>10s} "
+                    f"{_fmt_pct(dr):>8s} {wl:>9s}"
+                )
+            else:
+                lines.append(
+                    f"  {sd:<22s} {dom_s:<12s} {sm['doc_count']:>4d} {sp['base_mean']:>9.5f} {sp['cand_mean']:>9.5f} "
+                    f"{_fmt_pct(sp['delta_pct']):>8s} {_fmt_pct(smac['delta_pct']):>10s} {wl:>9s}"
+                )
+
     worst = r.get("worst_regressed") or []
     lines.append("-" * 78)
     if worst:
         lines.append("  Worst Regressed Docs (up to 3):")
         for item in worst:
-            dom_tag = f" [{item['domain']}]" if "domain" in item else ""
+            if "domain" in item and "sub_domain" in item:
+                dom_tag = f" [{item['domain']}/{item['sub_domain']}]"
+            elif "domain" in item:
+                dom_tag = f" [{item['domain']}]"
+            elif "sub_domain" in item:
+                dom_tag = f" [{item['sub_domain']}]"
+            else:
+                dom_tag = ""
             lines.append(
                 f"    row={item['row']}{dom_tag} ({item['tokens']} tok): "
                 f"{item['base_kl']:.6f} -> {item['cand_kl']:.6f} "

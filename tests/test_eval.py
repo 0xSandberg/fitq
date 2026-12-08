@@ -1332,3 +1332,390 @@ def test_eval_apply_hx_layer_a8_offloaded_experts_device_parity(tmp_path: Path):
         assert a_q.device == exec_dev and s_q.device == exec_dev
     finally:
         hx.close()
+
+
+def test_eval_v4_seven_domains_21_subdomains_and_v2_compat(tmp_path: Path):
+    """v2 6-domain backward-compat (no silent label mutation, no by_sub_domain) + v4 7-domain/21-sub-domain
+    reporting, equal-domain 7/6-2K macro averages, p>=0.7 code_* HC threshold, and planted-fault RED control."""
+    from fitq.eval import evaluate_checkpoint, format_eval_report
+    from fitq.text.schema import (
+        CANONICAL_V4_DOMAINS,
+        CANONICAL_V4_SUB_DOMAINS,
+        LEGACY_DOMAIN_ALIASES,
+        canonical_compare_domain,
+        default_calib_domain_weights_for,
+        hc_threshold_for_sub_domain,
+    )
+
+    # 1. Shared schema sanity
+    assert len(CANONICAL_V4_DOMAINS) == 7
+    assert sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
+    assert LEGACY_DOMAIN_ALIASES == {"tools": "agentic", "math": "stem"}
+    assert canonical_compare_domain("tools") == "agentic"
+    assert canonical_compare_domain("math") == "stem"
+    assert canonical_compare_domain("code") == "code"
+    assert hc_threshold_for_sub_domain("code_gen") == pytest.approx(0.70)
+    assert hc_threshold_for_sub_domain("code_edit") == pytest.approx(0.70)
+    assert hc_threshold_for_sub_domain("agentic_swe") == pytest.approx(0.90)
+    assert hc_threshold_for_sub_domain("stem_math") == pytest.approx(0.90)
+    assert set(default_calib_domain_weights_for(CANONICAL_V4_DOMAINS).keys()) == set(CANONICAL_V4_DOMAINS)
+    assert set(default_calib_domain_weights_for(["code", "tools", "math", "multilingual", "chat", "structured"]).keys()) == {
+        "code", "tools", "math", "multilingual", "chat", "structured"
+    }
+
+    orig_dir = tmp_path / "tiny_qwen3_v4"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=71)
+    q_exact = tmp_path / "fitq_v4_exact"
+    _write_fitq_from_sd(q_exact, orig_dir, sd, quantize_linears=False)
+    q_p8 = tmp_path / "fitq_v4_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+    q_bad = tmp_path / "fitq_v4_corrupt"
+    _write_fitq_from_sd(q_bad, orig_dir, sd, quantize_linears=True, corrupt_noise=0.5)
+    tok = _ByteChatTok()
+
+    # 2. Legacy v2 6-domain file: preserves legacy category labels verbatim and omits by_sub_domain & domains_2k
+    v2_p = tmp_path / "legacy_v2.jsonl"
+    v2_cats = ("code", "tools", "math", "multilingual", "chat", "structured")
+    v2_recs = [
+        {"category": c, "text": f"Legacy {c} sample #{i}: " + ("abcdef " * 6)}
+        for c in v2_cats
+        for i in range(2)
+    ]
+    v2_p.write_text("\n".join(json.dumps(r) for r in v2_recs) + "\n", encoding="utf-8")
+    rep_v2 = evaluate_checkpoint(
+        orig_dir, q_p8, [str(v2_p)], rows=12, seq_len=128, device="cpu", dtype="fp32", tokenizer=tok, quiet=True
+    )
+    assert sorted(rep_v2["by_domain"].keys()) == sorted(v2_cats)
+    assert "agentic" not in rep_v2["by_domain"] and "stem" not in rep_v2["by_domain"]
+    assert "by_sub_domain" not in rep_v2
+    assert all("sub_domain" not in row for row in rep_v2["per_row"])
+    assert rep_v2["domain_macro"]["all_domains"]["domain_count"] == 6
+    assert "domains_2k" not in rep_v2["domain_macro"]
+
+    # 3. Full v4 7-domain + 21-sub-domain JSONL (2 rows per sub-domain = 42 rows, rows=70 draws all 42)
+    v4_p = tmp_path / "eval_v4_21.jsonl"
+    v4_recs = []
+    for dom, sds in CANONICAL_V4_SUB_DOMAINS.items():
+        for s_idx, sd_name in enumerate(sds):
+            for k in range(2):
+                rec: dict = {
+                    "category": dom,
+                    "sub_domain": sd_name,
+                    "text": f"Domain {dom} sub {sd_name} item {k}: " + (chr(65 + ((s_idx + k) % 20)) * 24),
+                }
+                if dom in ("code", "multilingual"):
+                    rec["sub_lang"] = "python" if dom == "code" else "es"
+                v4_recs.append(rec)
+    v4_p.write_text("\n".join(json.dumps(r) for r in v4_recs) + "\n", encoding="utf-8")
+
+    # Exact weights -> KL == 0 across all 7 domains and all 21 sub-domains
+    rep_ex = evaluate_checkpoint(
+        orig_dir, q_exact, [str(v4_p)], rows=70, seq_len=128, device="cpu", dtype="fp32", tokenizer=tok, quiet=True
+    )
+    assert sorted(rep_ex["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
+    assert len(rep_ex["by_sub_domain"]) == 21
+    assert rep_ex["domain_macro"]["all_domains"]["kl_mean"] == pytest.approx(0.0, abs=1e-6)
+    assert rep_ex["domain_macro"]["domains_2k"]["kl_mean"] == pytest.approx(0.0, abs=1e-6)
+    assert all(sm["kl_mean"] == pytest.approx(0.0, abs=1e-6) for sm in rep_ex["by_sub_domain"].values())
+
+    # Plain8 -> all 7 domains, 21 sub-domains, exact macro averages, code_* p>=0.7 threshold vs p>=0.9 others
+    rep_v4 = evaluate_checkpoint(
+        orig_dir, q_p8, [str(v4_p)], rows=70, seq_len=128, device="cpu", dtype="fp32", tokenizer=tok, quiet=True
+    )
+    assert sorted(rep_v4["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
+    assert len(rep_v4["by_sub_domain"]) == 21
+    exp_7_kl = sum(d["kl_mean"] for d in rep_v4["by_domain"].values()) / 7.0
+    exp_6_kl = sum(d["kl_mean"] for k, d in rep_v4["by_domain"].items() if k != "long_context") / 6.0
+    assert rep_v4["domain_macro"]["all_domains"]["domain_count"] == 7
+    assert rep_v4["domain_macro"]["all_domains"]["kl_mean"] == pytest.approx(exp_7_kl, rel=1e-9, abs=1e-12)
+    assert rep_v4["metrics"]["domain_macro_kl_mean"] == pytest.approx(exp_7_kl, rel=1e-9, abs=1e-12)
+    assert rep_v4["domain_macro"]["domains_2k"]["domain_count"] == 6
+    assert rep_v4["domain_macro"]["domains_2k"]["kl_mean"] == pytest.approx(exp_6_kl, rel=1e-9, abs=1e-12)
+    assert rep_v4["metrics"]["domain_macro_2k_kl_mean"] == pytest.approx(exp_6_kl, rel=1e-9, abs=1e-12)
+
+    for sd_name, sm in rep_v4["by_sub_domain"].items():
+        assert sm["scored_tokens"] == sm["tokens_evaluated"] > 0
+        assert sm["eff_n"] > 0.0
+        assert math.isfinite(sm["kl_mean"]) and math.isfinite(sm["kl_macro_mean"]) and math.isfinite(sm["kl_p99"])
+        assert 0.0 <= sm["top1_match"] <= 1.0
+        want_thr = 0.70 if sd_name.startswith("code_") else 0.90
+        assert sm["hc_threshold"] == pytest.approx(want_thr)
+    assert sum(sm["scored_tokens"] for sm in rep_v4["by_sub_domain"].values()) == rep_v4["scored_tokens"]
+
+    txt = format_eval_report(rep_v4)
+    assert "Equal-domain macro (7 domains):" in txt
+    assert "Equal-domain macro (6 2K domains, excl. long_context):" in txt
+    assert "By Sub-Domain:" in txt
+    assert "code_gen" in txt and ">=0.7" in txt and ">=0.9" in txt
+
+    # 4. Planted-fault RED control: corrupted checkpoint explodes KL across every domain and sub-domain
+    rep_bad = evaluate_checkpoint(
+        orig_dir, q_bad, [str(v4_p)], rows=70, seq_len=128, device="cpu", dtype="fp32", tokenizer=tok, quiet=True
+    )
+    assert rep_bad["domain_macro"]["all_domains"]["kl_mean"] > rep_v4["domain_macro"]["all_domains"]["kl_mean"] * 10.0
+    assert rep_bad["domain_macro"]["domains_2k"]["kl_mean"] > rep_v4["domain_macro"]["domains_2k"]["kl_mean"] * 10.0
+    for sd_name in rep_v4["by_sub_domain"]:
+        assert rep_bad["by_sub_domain"][sd_name]["kl_mean"] > rep_v4["by_sub_domain"][sd_name]["kl_mean"] * 5.0
+
+
+def test_eval_code_subdomain_p07_vs_p09_hc_threshold_and_ingest_meta(tmp_path: Path):
+    """Confident flips trigger at p>=0.70 for code_* sub-domains while non-code sub-domains require p>=0.90,
+    and ingest_calibration_text preserves optional sub_domain/sub_lang metadata without altering packing."""
+    import numpy as np
+    from fitq.eval import _compute_logit_tensors, _summarize_token_slice
+    from fitq.text.ingest import ingest_calibration_text
+    from fitq.text.schema import hc_threshold_for_sub_domain
+
+    # Construct logits where orig top-1 prob is ~0.80 (strictly between 0.70 and 0.90) and quant flips argmax
+    V = 8
+    p_orig = torch.full((4, V), 0.20 / (V - 1), dtype=torch.float64)
+    p_orig[:, 0] = 0.80
+    p_quant = p_orig.clone()
+    p_quant[:, 0] = 0.20
+    p_quant[:, 1] = 0.60
+    tgts = torch.zeros(4, dtype=torch.long)
+
+    kt, rkt, t1, t5, hm90, hf90, no, nq, ok, tp = _compute_logit_tensors(
+        p_orig.log().float(), p_quant.log().float(), tgts, return_top1_prob=True
+    )
+    assert bool(ok.item())
+    assert float(tp.min().item()) == pytest.approx(0.80, abs=1e-4)
+
+    # Non-code sub-domain (threshold 0.90) sees 0 HC tokens and 0 HC flips
+    thr_chat = hc_threshold_for_sub_domain("chat_general")
+    assert thr_chat == pytest.approx(0.90)
+    s_chat = _summarize_token_slice(
+        kt.numpy(), t1.numpy(), t5.numpy(), hm90.numpy(), hf90.numpy(), no.numpy(), nq.numpy(),
+        rev_kl=rkt.numpy(), hc_threshold=thr_chat,
+    )
+    assert s_chat["hc_total"] == 0 and s_chat["hc_flips"] == 0
+
+    # code_* sub-domain (threshold 0.70) sees all 4 tokens as HC and all 4 flipped
+    thr_code = hc_threshold_for_sub_domain("code_gen")
+    assert thr_code == pytest.approx(0.70)
+    hm70 = tp.numpy() >= thr_code
+    hf70 = hm70 & (~t1.numpy())
+    s_code = _summarize_token_slice(
+        kt.numpy(), t1.numpy(), t5.numpy(), hm70, hf70, no.numpy(), nq.numpy(),
+        rev_kl=rkt.numpy(), hc_threshold=thr_code,
+    )
+    assert s_code["hc_total"] == 4 and s_code["hc_flips"] == 4 and s_code["hc_flip_rate"] == pytest.approx(1.0)
+
+    # ingest_calibration_text preserves sub_domain/sub_lang on unbroken rows with 0 packing changes
+    tok = _ByteChatTok()
+    src_p = tmp_path / "tagged_calib.jsonl"
+    recs = [
+        {"category": "code", "sub_domain": "code_gen", "sub_lang": "python", "text": "A" * 48},
+        {"category": "code", "sub_domain": "code_edit", "sub_lang": "rust", "text": "B" * 48},
+        {"category": "stem", "sub_domain": "stem_math", "text": "C" * 48},
+        {"category": "stem", "sub_domain": "stem_science", "text": "D" * 48},
+    ]
+    src_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "packed_tagged"
+    res = ingest_calibration_text(str(src_p), tmp_path, out_dir, rows=4, seq_len=32, tokenizer=tok)
+    man = res["manifest"]
+    assert man["rows"] == 4
+    assert sorted(man["sub_domains"].keys()) == ["code_edit", "code_gen", "stem_math", "stem_science"]
+    assert len(man["row_sub_domains"]) == 4
+    assert set(man["row_sub_langs"]) == {"python", "rust", None}
+
+
+def test_eval_mixed_length_long_context_and_older_qwen3_empty_tool_call_spans(tmp_path: Path):
+    """Mixed-length long_context evaluation works cleanly at >2K seq_len (with 2K truncation warning when capped),
+    and older Qwen3 empty-content <tool_call> turns score the full <tool_call>...</tool_call> span."""
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from fitq.eval import _load_eval_tokens, evaluate_checkpoint
+
+    # 1. Older Qwen3 template: add_generation_prompt emits <think>\n\n</think>\n\n while empty-content
+    # tool_calls assistant turns render <tool_call>...</tool_call> directly (and historical turns strip <think>).
+    class _OlderQwen3ToolTok(_ByteChatTok):
+        def apply_chat_template(
+            self,
+            msgs,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+            tools=None,
+        ) -> str:
+            last_user = max((i for i, m in enumerate(msgs) if m["role"] == "user"), default=-1)
+            parts: list[str] = []
+            if tools:
+                parts.append("<|im_start|>system\n<tools>tools_block</tools><|im_end|>\n")
+            for i, m in enumerate(msgs):
+                role = m["role"]
+                content = str(m.get("content", ""))
+                if role == "assistant":
+                    parts.append("<|im_start|>assistant\n")
+                    if i > last_user and content:
+                        parts.append(f"<think>\n\n</think>\n\n{content}")
+                    elif content:
+                        parts.append(content)
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc["function"]
+                        payload = json.dumps({"name": fn["name"], "arguments": fn["arguments"]}, sort_keys=True)
+                        parts.append(f"<tool_call>\n{payload}\n</tool_call>")
+                    parts.append("<|im_end|>\n")
+                else:
+                    parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            return "".join(parts)
+
+    q3_tok = _OlderQwen3ToolTok()
+    tc_rec = {
+        "category": "agentic",
+        "sub_domain": "agentic_swe",
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "user", "content": "Inspect the repo files now."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "read", "arguments": {"path": "/app/alpha.py"}}},
+                    {"type": "function", "function": {"name": "glob", "arguments": {"pattern": "*.py"}}},
+                ],
+            },
+            {"role": "tool", "content": "file_contents_xyz"},
+            {"role": "user", "content": "Summarize findings."},
+            {"role": "assistant", "content": "FINAL_SUMMARY_OK"},
+        ],
+    }
+    tc_p = tmp_path / "older_qwen3_tc.jsonl"
+    tc_p.write_text(json.dumps(tc_rec) + "\n", encoding="utf-8")
+    ids_tc, _, sm_tc, info_tc = _load_eval_tokens(
+        [str(tc_p)], tmp_path, max_rows=4, seq_len=1024, score_tokens="assistant", tokenizer=q3_tok
+    )
+    assert info_tc["rows"] == 1
+    scored_chars = "".join(
+        chr(int(ids_tc[0, p + 1])) for p in range(ids_tc.shape[1] - 1) if bool(sm_tc[0, p])
+    )
+    # Full <tool_call>...</tool_call> blocks (arguments + parallel second call) AND final answer must be scored!
+    assert "<tool_call>" in scored_chars
+    assert "/app/alpha.py" in scored_chars
+    assert "glob" in scored_chars
+    assert "</tool_call>" in scored_chars
+    assert "FINAL_SUMMARY_OK" in scored_chars
+    # User/tool prompt tokens must NEVER be scored!
+    assert "Inspect the repo" not in scored_chars
+    assert "file_contents_xyz" not in scored_chars
+    assert "Summarize findings" not in scored_chars
+
+    # 2. Mixed-length eval (short 2K rows + >2K long_context rows) at seq_len=2048 vs seq_len=4096
+    orig_long = tmp_path / "tiny_qwen3_mixed"
+    torch.manual_seed(88)
+    cfg_l = Qwen3Config(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=8192,
+        tie_word_embeddings=False,
+    )
+    ml = Qwen3ForCausalLM(cfg_l).eval()
+    orig_long.mkdir()
+    cfg_l.save_pretrained(orig_long)
+    (orig_long / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (orig_long / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}\n', encoding="utf-8")
+    sd_l = {k: v.detach().to(torch.float32).contiguous() for k, v in ml.state_dict().items()}
+    save_file(sd_l, str(orig_long / "model.safetensors"))
+    q_exact = tmp_path / "fitq_mixed_exact"
+    _write_fitq_from_sd(q_exact, orig_long, sd_l, quantize_linears=False)
+
+    mixed_p = tmp_path / "mixed_len.jsonl"
+    mixed_recs = [
+        {"category": "code", "sub_domain": "code_gen", "text": "def f(x): return x + 1\n" * 3},
+        {"category": "chat", "sub_domain": "chat_general", "text": "Hello short chat response.\n" * 3},
+        {"category": "long_context", "sub_domain": "long_papers", "text": "LONGPAPER " * 260},
+    ]
+    mixed_p.write_text("\n".join(json.dumps(r) for r in mixed_recs) + "\n", encoding="utf-8")
+
+    # At seq_len=2048, long_context doc (>2048 chars) is truncated and warning is recorded
+    rep_2k = evaluate_checkpoint(
+        orig_long, q_exact, [str(mixed_p)], rows=3, seq_len=2048, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=_ByteChatTok(), quiet=True,
+    )
+    assert rep_2k["text"]["truncated_long_context_docs"] == 1
+    assert any("Truncated 1 long_context" in w for w in rep_2k.get("warnings", []))
+
+    # At seq_len=4096, zero truncation, mixed batch lengths run cleanly, 0-2K + 2K-8K buckets populated, KL == 0
+    rep_4k = evaluate_checkpoint(
+        orig_long, q_exact, [str(mixed_p)], rows=3, seq_len=4096, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=_ByteChatTok(), quiet=True,
+    )
+    assert rep_4k["text"]["truncated_long_context_docs"] == 0
+    assert rep_4k["text"]["seq_len"] == 2600
+    assert "by_position" in rep_4k and list(rep_4k["by_position"].keys()) == ["0-2K", "2K-8K"]
+    assert rep_4k["by_position"]["2K-8K"]["tokens_evaluated"] == 2599 - 2048
+    assert rep_4k["metrics"]["kl_mean"] == pytest.approx(0.0, abs=1e-6)
+    assert sorted(rep_4k["by_sub_domain"].keys()) == ["chat_general", "code_gen", "long_papers"]
+    assert rep_4k["by_sub_domain"]["long_papers"]["scored_tokens"] == 2599
+
+
+def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
+    """eval-compare compares by_sub_domain, maps legacy tools/math <-> agentic/stem across v2/v4,
+    and refuses real domain or sub_domain mismatches."""
+    from fitq.eval_compare import EvalCompareError, compare_eval_reports, format_compare_report
+
+    def _mk(rows_data: list[dict]) -> dict:
+        return {
+            "format": "fitq-eval/1",
+            "score_tokens_mode": "auto",
+            "text": {"trimmed_ids_sha256": "d" * 64, "rows": len(rows_data)},
+            "per_row": rows_data,
+        }
+
+    # 1. v4 vs v4 with by_sub_domain diff
+    base_v4 = [
+        {"row": 0, "domain": "code", "sub_domain": "code_gen", "tokens": 200, "kl_mean": 0.10, "rev_kl": 0.12},
+        {"row": 1, "domain": "code", "sub_domain": "code_edit", "tokens": 150, "kl_mean": 0.08, "rev_kl": 0.09},
+        {"row": 2, "domain": "agentic", "sub_domain": "agentic_swe", "tokens": 300, "kl_mean": 0.20, "rev_kl": 0.22},
+        {"row": 3, "domain": "stem", "sub_domain": "stem_math", "tokens": 250, "kl_mean": 0.15, "rev_kl": 0.16},
+    ]
+    cand_v4 = [
+        {**base_v4[0], "kl_mean": 0.08, "rev_kl": 0.10},
+        {**base_v4[1], "kl_mean": 0.12, "rev_kl": 0.13},  # regressed
+        {**base_v4[2], "kl_mean": 0.15, "rev_kl": 0.18},
+        {**base_v4[3], "kl_mean": 0.12, "rev_kl": 0.14},
+    ]
+    cmp_v4 = compare_eval_reports(_mk(base_v4), _mk(cand_v4), n_boot=200, seed=0)
+    assert "by_sub_domain" in cmp_v4
+    assert sorted(cmp_v4["by_sub_domain"].keys()) == ["agentic_swe", "code_edit", "code_gen", "stem_math"]
+    assert cmp_v4["by_sub_domain"]["code_gen"]["domain"] == "code"
+    assert cmp_v4["by_sub_domain"]["code_gen"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+    assert cmp_v4["by_sub_domain"]["code_edit"]["pooled"]["delta_pct"] == pytest.approx(+50.0, abs=1e-9)
+    assert cmp_v4["by_sub_domain"]["code_edit"]["regressed"] == 1
+    assert cmp_v4["worst_regressed"][0]["sub_domain"] == "code_edit"
+    txt = format_compare_report(cmp_v4)
+    assert "By Sub-Domain:" in txt
+    assert "[code/code_edit]" in txt
+
+    # 2. Legacy v2 (tools/math) vs v4 (agentic/stem) alias mapping
+    base_v2 = [
+        {"row": 0, "domain": "code", "tokens": 200, "kl_mean": 0.10},
+        {"row": 1, "domain": "tools", "tokens": 300, "kl_mean": 0.20},
+        {"row": 2, "domain": "math", "tokens": 250, "kl_mean": 0.15},
+    ]
+    cand_v4_alias = [
+        {"row": 0, "domain": "code", "sub_domain": "code_gen", "tokens": 200, "kl_mean": 0.09},
+        {"row": 1, "domain": "agentic", "sub_domain": "agentic_swe", "tokens": 300, "kl_mean": 0.16},
+        {"row": 2, "domain": "stem", "sub_domain": "stem_math", "tokens": 250, "kl_mean": 0.12},
+    ]
+    cmp_alias = compare_eval_reports(_mk(base_v2), _mk(cand_v4_alias), n_boot=200, seed=0)
+    assert cmp_alias["domain_alias_mapped"] is True
+    assert sorted(cmp_alias["by_domain"].keys()) == ["agentic", "code", "stem"]
+    assert cmp_alias["by_domain"]["agentic"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+    assert cmp_alias["by_domain"]["stem"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
+    assert sorted(cmp_alias["by_sub_domain"].keys()) == ["agentic_swe", "code_gen", "stem_math"]
+
+    # 3. Planted-fault controls: real domain mismatch and sub_domain mismatch MUST refuse!
+    bad_dom = [dict(cand_v4_alias[0], domain="stem"), cand_v4_alias[1], cand_v4_alias[2]]
+    with pytest.raises(EvalCompareError, match="Domain mismatch"):
+        compare_eval_reports(_mk(base_v2), _mk(bad_dom))
+    bad_sd = [dict(cand_v4[0], sub_domain="code_edit"), *cand_v4[1:]]
+    with pytest.raises(EvalCompareError, match="Sub-domain mismatch"):
+        compare_eval_reports(_mk(base_v4), _mk(bad_sd))

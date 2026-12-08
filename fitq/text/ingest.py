@@ -20,6 +20,7 @@ Resumable when the input signature matches an existing packed directory.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import gzip
 import hashlib
 import json
@@ -31,6 +32,24 @@ from pathlib import Path
 from typing import Any
 
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
+from fitq.text.schema import (
+    default_calib_domain_weights_for,
+    extract_record_tags,
+    extract_sub_domain,
+    extract_sub_lang,
+)
+
+
+@dataclass(frozen=True)
+class StructuredDoc:
+    """Single document loaded for evaluation with optional chat turns, tools, and domain tags."""
+
+    category: str
+    messages: list[dict[str, Any]] | None
+    text: str
+    tools: list[dict[str, Any]] | None = None
+    sub_domain: str | None = None
+    sub_lang: str | None = None
 
 INGEST_FORMAT = "fitq-calib-ingest/1"
 TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
@@ -584,25 +603,25 @@ def _render_record_text(obj: dict, tok: Any) -> str:
     return plain
 
 
+def _extract_record_sub_domain(obj: dict) -> str | None:
+    """Extract optional normalized ``sub_domain`` tag from a JSONL / HF record, else ``None``."""
+    return extract_sub_domain(obj)
+
+
 def _extract_record_sub_lang(obj: dict) -> str | None:
     """Extract optional normalized ``sub_lang`` tag from a JSONL / HF record, else ``None``."""
-    raw = obj.get("sub_lang")
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s:
-            return s
-    return None
+    return extract_sub_lang(obj)
 
 
-def _read_jsonl_file_tagged(
+def _read_jsonl_file_meta(
     path: Path,
     default_cat: str,
     tok: Any,
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, str, str | None]]:
-    docs: list[tuple[str, str, str | None]] = []
+) -> list[tuple[str, str, str | None, str | None]]:
+    docs: list[tuple[str, str, str | None, str | None]] = []
     seen_chars = 0
     with _open_text_auto(path) as f:
         for lineno, line in enumerate(f, 1):
@@ -621,11 +640,28 @@ def _read_jsonl_file_tagged(
                 cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
             txt = _render_record_text(obj, tok)
             if txt.strip():
-                docs.append((cat, txt, _extract_record_sub_lang(obj)))
+                sub_dom, sub_lang = extract_record_tags(obj)
+                docs.append((cat, txt, sub_dom, sub_lang))
                 seen_chars += len(txt)
                 if max_chars is not None and seen_chars >= max_chars:
                     break
     return docs
+
+
+def _read_jsonl_file_tagged(
+    path: Path,
+    default_cat: str,
+    tok: Any,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, str, str | None]]:
+    return [
+        (cat, txt, sl)
+        for cat, txt, _sd, sl in _read_jsonl_file_meta(
+            path, default_cat, tok, explicit_cat=explicit_cat, max_chars=max_chars
+        )
+    ]
 
 
 def _read_jsonl_file(
@@ -667,7 +703,7 @@ def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None
     return [(default_cat, raw.strip())]
 
 
-def _load_hf_dataset_tagged(
+def _load_hf_dataset_meta(
     spec: str,
     default_cat: str,
     tok: Any,
@@ -675,7 +711,7 @@ def _load_hf_dataset_tagged(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, str, str | None]]:
+) -> list[tuple[str, str, str | None, str | None]]:
     ds_name = spec[3:] if spec.startswith("hf:") else spec
     try:
         from datasets import load_dataset  # type: ignore
@@ -691,7 +727,7 @@ def _load_hf_dataset_tagged(
         ds = load_dataset(name, subset, split=split, streaming=True)
     except Exception as e:
         raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
-    docs: list[tuple[str, str, str | None]] = []
+    docs: list[tuple[str, str, str | None, str | None]] = []
     seen_chars = 0
     for idx, row in enumerate(ds):
         if idx >= max_docs:
@@ -703,7 +739,8 @@ def _load_hf_dataset_tagged(
                 cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
             txt = _render_record_text(row, tok)
             if txt.strip():
-                docs.append((cat, txt, _extract_record_sub_lang(row)))
+                sub_dom, sub_lang = extract_record_tags(row)
+                docs.append((cat, txt, sub_dom, sub_lang))
                 seen_chars += len(txt)
                 if max_chars is not None and seen_chars >= max_chars:
                     break
@@ -714,6 +751,23 @@ def _load_hf_dataset_tagged(
             "prompt+completion/response/code, instruction+output, question+answer, problem+solution)"
         )
     return docs
+
+
+def _load_hf_dataset_tagged(
+    spec: str,
+    default_cat: str,
+    tok: Any,
+    max_docs: int = 8192,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+) -> list[tuple[str, str, str | None]]:
+    return [
+        (cat, txt, sl)
+        for cat, txt, _sd, sl in _load_hf_dataset_meta(
+            spec, default_cat, tok, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars
+        )
+    ]
 
 
 def _load_hf_dataset(
@@ -790,9 +844,9 @@ def _read_jsonl_structured(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
-    """Read a JSONL/JSONL.GZ file into ``[(category, chat_messages_or_None, plain_text, tools_or_None), ...]``."""
-    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
+) -> list[StructuredDoc]:
+    """Read a JSONL/JSONL.GZ file into ``StructuredDoc`` items preserving optional ``sub_domain``/``sub_lang``."""
+    docs: list[StructuredDoc] = []
     seen_chars = 0
     with _open_text_auto(path) as f:
         for lineno, line in enumerate(f, 1):
@@ -809,13 +863,14 @@ def _read_jsonl_structured(
                 cat = default_cat
             else:
                 cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
+            sub_dom, sub_lang = extract_record_tags(obj)
             msgs, plain = _extract_record_chat_or_text(obj)
             if msgs is not None:
                 tools = _extract_record_tools(obj)
-                docs.append((cat, msgs, "", tools))
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
-                docs.append((cat, None, plain, None))
+                docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
                 seen_chars += len(plain)
             if max_chars is not None and seen_chars >= max_chars:
                 break
@@ -829,7 +884,7 @@ def _load_hf_structured(
     *,
     explicit_cat: bool = False,
     max_chars: int | None = None,
-) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
+) -> list[StructuredDoc]:
     ds_name = spec[3:] if spec.startswith("hf:") else spec
     try:
         from datasets import load_dataset  # type: ignore
@@ -845,7 +900,7 @@ def _load_hf_structured(
         ds = load_dataset(name, subset, split=split, streaming=True)
     except Exception as e:
         raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
-    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
+    docs: list[StructuredDoc] = []
     seen_chars = 0
     for idx, row in enumerate(ds):
         if idx >= max_docs:
@@ -855,13 +910,14 @@ def _load_hf_structured(
                 cat = default_cat
             else:
                 cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
+            sub_dom, sub_lang = extract_record_tags(row)
             msgs, plain = _extract_record_chat_or_text(row)
             if msgs is not None:
                 tools = _extract_record_tools(row)
-                docs.append((cat, msgs, "", tools))
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
-                docs.append((cat, None, plain, None))
+                docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
                 seen_chars += len(plain)
             if max_chars is not None and seen_chars >= max_chars:
                 break
@@ -878,19 +934,39 @@ def _load_plan_structured_documents(
     plan_items: list[tuple[str, str, Path | str, bool]],
     *,
     max_chars_per_source: int | None = None,
-) -> list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]]:
-    """Load all plan items preserving structured chat turns, optional tools, vs. plain text per document."""
-    docs: list[tuple[str, list[dict[str, Any]] | None, str, list[dict[str, Any]] | None]] = []
+) -> list[StructuredDoc]:
+    """Load all plan items preserving structured chat turns, optional tools, and sub_domain/sub_lang tags."""
+    docs: list[StructuredDoc] = []
     for kind, cat, target, explicit in plan_items:
         if kind == "jsonl":
             docs.extend(_read_jsonl_structured(Path(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
         elif kind == "txt":
             for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
-                docs.append((c, None, txt, None))
+                docs.append(StructuredDoc(c, None, txt))
         elif kind == "hf_dataset":
             docs.extend(_load_hf_structured(str(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
     if not docs:
         raise IngestError("text sources contained 0 non-empty documents")
+    return docs
+
+
+def _load_plan_documents_meta(
+    plan_items: list[tuple[str, str, Path | str, bool]],
+    tok: Any,
+    *,
+    max_chars_per_source: int | None = None,
+) -> list[tuple[str, str, str | None, str | None]]:
+    docs: list[tuple[str, str, str | None, str | None]] = []
+    for kind, cat, target, explicit in plan_items:
+        if kind == "jsonl":
+            docs.extend(_read_jsonl_file_meta(Path(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
+        elif kind == "txt":
+            for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
+                docs.append((c, txt, None, None))
+        elif kind == "hf_dataset":
+            docs.extend(_load_hf_dataset_meta(str(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
+    if not docs:
+        raise IngestError("calibration text sources contained 0 non-empty documents")
     return docs
 
 
@@ -900,18 +976,10 @@ def _load_plan_documents_tagged(
     *,
     max_chars_per_source: int | None = None,
 ) -> list[tuple[str, str, str | None]]:
-    docs: list[tuple[str, str, str | None]] = []
-    for kind, cat, target, explicit in plan_items:
-        if kind == "jsonl":
-            docs.extend(_read_jsonl_file_tagged(Path(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
-        elif kind == "txt":
-            for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
-                docs.append((c, txt, None))
-        elif kind == "hf_dataset":
-            docs.extend(_load_hf_dataset_tagged(str(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
-    if not docs:
-        raise IngestError("calibration text sources contained 0 non-empty documents")
-    return docs
+    return [
+        (cat, txt, sl)
+        for cat, txt, _sd, sl in _load_plan_documents_meta(plan_items, tok, max_chars_per_source=max_chars_per_source)
+    ]
 
 
 def _load_plan_documents(
@@ -1024,7 +1092,7 @@ def _stratified_doc_order(
     return order, keys
 
 
-def _pack_category_rows_with_stats(
+def _pack_category_rows_with_meta(
     texts: list[str],
     tok: Any,
     seq_len: int,
@@ -1036,21 +1104,9 @@ def _pack_category_rows_with_stats(
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
     sub_langs: list[str | None] | None = None,
-) -> tuple[list[list[int]], int]:
-    """Deterministically tokenize (in batches) and pack documents of one category into fixed ``seq_len`` token rows.
-
-    Returns ``(rows, n_unbroken)`` where the first ``n_unbroken`` entries are unbroken single-document windows
-    (zero cross-document concatenation) and any remaining entries are EOS-separated stitched fallback rows.
-
-    When ``no_stitch=True``, never concatenates unrelated documents across boundaries; only single documents
-    with ``len(ids) >= seq_len`` contribute unbroken ``seq_len`` chunks.
-    When ``prefer_unbroken=True`` (default, with ``no_stitch=False``), prefers unbroken single-document chunks
-    first — taking the first window from each distinct long document before taking additional windows round-robin
-    so a single giant document never crowds out smaller documents — and only falls back to EOS-separated stream
-    stitching when fewer than ``max_rows`` unbroken rows exist.
-    When ``sub_langs`` carries 2+ distinct language tags, interleaves both document order and first-window
-    unbroken selection round-robin across ``sub_lang`` groups.
-    """
+    sub_domains: list[str | None] | None = None,
+) -> tuple[list[list[int]], int, list[tuple[str | None, str | None]]]:
+    """Pack documents of one category into ``seq_len`` token rows, preserving ``(sub_domain, sub_lang)`` on unbroken rows."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
     step = max(1, int(batch_size))
     cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
@@ -1075,11 +1131,13 @@ def _pack_category_rows_with_stats(
             rows.append(stream[off: off + seq_len])
             if cap is not None and len(rows) >= cap:
                 break
-        return rows, 0
+        return rows, 0, [(None, None)] * len(rows)
 
-    first_unbroken: list[list[int]] = []
-    first_unbroken_by_sl: dict[str, list[list[int]]] = {k: [] for k in strat_keys} if strat_keys else {}
-    extra_doc_chunks: list[list[list[int]]] = []
+    first_unbroken: list[tuple[list[int], tuple[str | None, str | None]]] = []
+    first_unbroken_by_sl: dict[str, list[tuple[list[int], tuple[str | None, str | None]]]] = (
+        {k: [] for k in strat_keys} if strat_keys else {}
+    )
+    extra_doc_chunks: list[list[tuple[list[int], tuple[str | None, str | None]]]] = []
     fallback_stream: list[int] = []
     per_sl_cap = int(math.ceil(cap / len(strat_keys))) + 1 if (strat_keys and cap is not None) else None
     for off in range(0, len(order), step):
@@ -1089,15 +1147,18 @@ def _pack_category_rows_with_stats(
             if not ids:
                 continue
             n_tok = len(ids)
+            doc_sd = sub_domains[doc_idx] if (sub_domains is not None and doc_idx < len(sub_domains)) else None
+            doc_sl = sub_langs[doc_idx] if (sub_langs is not None and doc_idx < len(sub_langs)) else None
+            meta = (doc_sd, doc_sl)
             if n_tok >= seq_len:
                 if strat_keys is not None and sub_langs is not None:
-                    sl_key = sub_langs[doc_idx] if (isinstance(sub_langs[doc_idx], str) and sub_langs[doc_idx]) else ""
-                    first_unbroken_by_sl[sl_key].append(ids[:seq_len])
+                    sl_key = doc_sl if (isinstance(doc_sl, str) and doc_sl) else ""
+                    first_unbroken_by_sl[sl_key].append((ids[:seq_len], meta))
                 else:
-                    first_unbroken.append(ids[:seq_len])
+                    first_unbroken.append((ids[:seq_len], meta))
                 n_full = n_tok // seq_len
                 if n_full > 1:
-                    extra_doc_chunks.append([ids[k * seq_len : (k + 1) * seq_len] for k in range(1, n_full)])
+                    extra_doc_chunks.append([(ids[k * seq_len : (k + 1) * seq_len], meta) for k in range(1, n_full)])
                 if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
                     break
                 if not no_stitch:
@@ -1129,33 +1190,78 @@ def _pack_category_rows_with_stats(
                 break
             pos += 1
 
-    unbroken = list(first_unbroken[:cap] if cap is not None else first_unbroken)
-    if (cap is None or len(unbroken) < cap) and extra_doc_chunks:
+    unbroken_items = list(first_unbroken[:cap] if cap is not None else first_unbroken)
+    if (cap is None or len(unbroken_items) < cap) and extra_doc_chunks:
         # Take additional non-overlapping contiguous windows round-robin across long documents.
         # For a single long .txt file (len(extra_doc_chunks) == 1), this preserves exact sequential order!
         round_idx = 0
-        while cap is None or len(unbroken) < cap:
+        while cap is None or len(unbroken_items) < cap:
             progressed = False
             for chunks in extra_doc_chunks:
                 if round_idx < len(chunks):
-                    unbroken.append(chunks[round_idx])
+                    unbroken_items.append(chunks[round_idx])
                     progressed = True
-                    if cap is not None and len(unbroken) >= cap:
+                    if cap is not None and len(unbroken_items) >= cap:
                         break
             if not progressed:
                 break
             round_idx += 1
 
-    n_unbroken = len(unbroken)
+    n_unbroken = len(unbroken_items)
     if no_stitch or (cap is not None and n_unbroken >= cap):
-        return (unbroken[:cap] if cap is not None else unbroken), min(n_unbroken, cap) if cap is not None else n_unbroken
+        kept = unbroken_items[:cap] if cap is not None else unbroken_items
+        return [r for r, _ in kept], len(kept), [m for _, m in kept]
 
-    rows = list(unbroken)
+    rows = [r for r, _ in unbroken_items]
+    metas = [m for _, m in unbroken_items]
     limit = len(fallback_stream) - seq_len + 1
     for off in range(0, limit, seq_len):
         rows.append(fallback_stream[off: off + seq_len])
+        metas.append((None, None))
         if cap is not None and len(rows) >= cap:
             break
+    return rows, n_unbroken, metas
+
+
+def _pack_category_rows_with_stats(
+    texts: list[str],
+    tok: Any,
+    seq_len: int,
+    eos_id: int,
+    rng: random.Random,
+    *,
+    max_rows: int | None = None,
+    batch_size: int = 64,
+    prefer_unbroken: bool = True,
+    no_stitch: bool = False,
+    sub_langs: list[str | None] | None = None,
+) -> tuple[list[list[int]], int]:
+    """Deterministically tokenize (in batches) and pack documents of one category into fixed ``seq_len`` token rows.
+
+    Returns ``(rows, n_unbroken)`` where the first ``n_unbroken`` entries are unbroken single-document windows
+    (zero cross-document concatenation) and any remaining entries are EOS-separated stitched fallback rows.
+
+    When ``no_stitch=True``, never concatenates unrelated documents across boundaries; only single documents
+    with ``len(ids) >= seq_len`` contribute unbroken ``seq_len`` chunks.
+    When ``prefer_unbroken=True`` (default, with ``no_stitch=False``), prefers unbroken single-document chunks
+    first — taking the first window from each distinct long document before taking additional windows round-robin
+    so a single giant document never crowds out smaller documents — and only falls back to EOS-separated stream
+    stitching when fewer than ``max_rows`` unbroken rows exist.
+    When ``sub_langs`` carries 2+ distinct language tags, interleaves both document order and first-window
+    unbroken selection round-robin across ``sub_lang`` groups.
+    """
+    rows, n_unbroken, _ = _pack_category_rows_with_meta(
+        texts,
+        tok,
+        seq_len,
+        eos_id,
+        rng,
+        max_rows=max_rows,
+        batch_size=batch_size,
+        prefer_unbroken=prefer_unbroken,
+        no_stitch=no_stitch,
+        sub_langs=sub_langs,
+    )
     return rows, n_unbroken
 
 
@@ -1365,12 +1471,14 @@ def ingest_calibration_text(
     want_total = int(rows) + want_extra
     # Bound raw text loaded per source (generous 16 chars/tok + 64 MiB floor) so multi-GB JSONL files never OOM host RAM
     max_chars_src = max(64 << 20, want_total * int(seq_len) * 16)
-    docs = _load_plan_documents_tagged(plan_items, tok, max_chars_per_source=max_chars_src)
+    docs = _load_plan_documents_meta(plan_items, tok, max_chars_per_source=max_chars_src)
 
     by_cat: dict[str, list[str]] = {}
+    by_cat_sub_domains: dict[str, list[str | None]] = {}
     by_cat_sub_langs: dict[str, list[str | None]] = {}
-    for cat, txt, sl in docs:
+    for cat, txt, sd, sl in docs:
         by_cat.setdefault(cat, []).append(txt)
+        by_cat_sub_domains.setdefault(cat, []).append(sd)
         by_cat_sub_langs.setdefault(cat, []).append(sl)
 
     # Cap tokenization per category: exact want_total when single-cat or weighted, or proportional char-budget cap
@@ -1378,7 +1486,7 @@ def ingest_calibration_text(
     cat_chars = {c: sum(len(t) for t in ts) for c, ts in by_cat.items()}
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(seed)
-    packed_by_cat: dict[str, list[tuple[list[int], bool]]] = {}
+    packed_by_cat: dict[str, list[tuple[list[int], bool, str | None, str | None]]] = {}
     any_capped_unweighted = False
     for cat in sorted(by_cat):
         if len(by_cat) == 1 or weights is not None:
@@ -1386,7 +1494,7 @@ def ingest_calibration_text(
         else:
             share = float(cat_chars[cat]) / float(tot_chars)
             cap_c = min(want_total, max(1, int(math.ceil(want_total * share * 1.5)) + 16))
-        cat_rows, n_unb_c = _pack_category_rows_with_stats(
+        cat_rows, n_unb_c, cat_metas = _pack_category_rows_with_meta(
             by_cat[cat],
             tok,
             seq_len,
@@ -1396,11 +1504,14 @@ def ingest_calibration_text(
             prefer_unbroken=prefer_unbroken,
             no_stitch=no_stitch,
             sub_langs=by_cat_sub_langs[cat],
+            sub_domains=by_cat_sub_domains[cat],
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
         if cat_rows:
-            packed_by_cat[cat] = [(r, idx < n_unb_c) for idx, r in enumerate(cat_rows)]
+            packed_by_cat[cat] = [
+                (r, idx < n_unb_c, cat_metas[idx][0], cat_metas[idx][1]) for idx, r in enumerate(cat_rows)
+            ]
 
     avail = {c: len(rs) for c, rs in packed_by_cat.items()}
     total_avail = sum(avail.values())
@@ -1420,8 +1531,8 @@ def ingest_calibration_text(
         eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
     take = _allocate_counts(avail, want_total, eff_alloc_weights)
 
-    selected_base: list[tuple[str, list[int], bool]] = []
-    selected_extra_user: list[tuple[str, list[int], bool]] = []
+    selected_base: list[tuple[str, list[int], bool, str | None, str | None]] = []
+    selected_extra_user: list[tuple[str, list[int], bool, str | None, str | None]] = []
     cat_counts: dict[str, int] = {}
 
     # Interleave categories deterministically; split base rows vs extra coverage rows cleanly.
@@ -1432,10 +1543,10 @@ def ingest_calibration_text(
         n_tot = take[cat]
         n_base = base_quota.get(cat, 0)
         cat_counts[cat] = n_tot
-        selected_base.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][:n_base])
-        selected_extra_user.extend((cat, r, is_unb) for r, is_unb in packed_by_cat[cat][n_base:n_tot])
+        selected_base.extend((cat, r, is_unb, sd, sl) for r, is_unb, sd, sl in packed_by_cat[cat][:n_base])
+        selected_extra_user.extend((cat, r, is_unb, sd, sl) for r, is_unb, sd, sl in packed_by_cat[cat][n_base:n_tot])
 
-    selected_extra_padded: list[tuple[str, list[int], bool]] = []
+    selected_extra_padded: list[tuple[str, list[int], bool, str | None, str | None]] = []
     coverage_padded_rows = 0
     coverage_pad_source: str | None = None
     extra_shortfall = want_extra - len(selected_extra_user)
@@ -1464,31 +1575,33 @@ def ingest_calibration_text(
             # Deduplicate bundled default_calib against user's --text (exact + 100-char shingles + token rows)
             user_norms: set[str] = set()
             user_shingles: set[str] = set()
-            for _c, txt, _sl in docs:
+            for _c, txt, _sd, _sl in docs:
                 nt = _norm_dedup_text(txt)
                 if nt:
                     user_norms.add(nt)
                     user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
-            existing_row_keys = {tuple(r) for _, r, _ in selected_base}
-            existing_row_keys.update(tuple(r) for _, r, _ in selected_extra_user)
+            existing_row_keys = {tuple(r) for _, r, _, _, _ in selected_base}
+            existing_row_keys.update(tuple(r) for _, r, _, _, _ in selected_extra_user)
 
             pad_max_chars = max(64 << 20, extra_shortfall * int(seq_len) * 20)
-            raw_pad_docs = _read_jsonl_file_tagged(pad_src, "general", tok, max_chars=pad_max_chars)
+            raw_pad_docs = _read_jsonl_file_meta(pad_src, "general", tok, max_chars=pad_max_chars)
             pad_by_cat: dict[str, list[str]] = {}
+            pad_by_cat_sd: dict[str, list[str | None]] = {}
             pad_by_cat_sl: dict[str, list[str | None]] = {}
-            for p_cat, p_txt, p_sl in raw_pad_docs:
+            for p_cat, p_txt, p_sd, p_sl in raw_pad_docs:
                 nt = _norm_dedup_text(p_txt)
                 if not nt or nt in user_norms:
                     continue
                 if user_shingles and (_dedup_shingles(nt, k=100, stride=10) & user_shingles):
                     continue
                 pad_by_cat.setdefault(p_cat, []).append(p_txt)
+                pad_by_cat_sd.setdefault(p_cat, []).append(p_sd)
                 pad_by_cat_sl.setdefault(p_cat, []).append(p_sl)
 
             pad_rng = random.Random(seed + 1337)
-            pad_packed_by_cat: dict[str, list[tuple[list[int], bool]]] = {}
+            pad_packed_by_cat: dict[str, list[tuple[list[int], bool, str | None, str | None]]] = {}
             for p_cat in sorted(pad_by_cat):
-                p_rows, p_unb = _pack_category_rows_with_stats(
+                p_rows, p_unb, p_metas = _pack_category_rows_with_meta(
                     pad_by_cat[p_cat],
                     tok,
                     seq_len,
@@ -1498,30 +1611,27 @@ def ingest_calibration_text(
                     prefer_unbroken=prefer_unbroken,
                     no_stitch=no_stitch,
                     sub_langs=pad_by_cat_sl[p_cat],
+                    sub_domains=pad_by_cat_sd[p_cat],
                 )
-                deduped_rows: list[tuple[list[int], bool]] = []
+                deduped_rows: list[tuple[list[int], bool, str | None, str | None]] = []
                 for idx_r, r in enumerate(p_rows):
                     rk = tuple(r)
                     if rk not in existing_row_keys:
                         existing_row_keys.add(rk)
-                        deduped_rows.append((r, idx_r < p_unb))
+                        deduped_rows.append((r, idx_r < p_unb, p_metas[idx_r][0], p_metas[idx_r][1]))
                 if deduped_rows:
                     pad_packed_by_cat[p_cat] = deduped_rows
 
             pad_avail = {c: len(rs) for c, rs in pad_packed_by_cat.items()}
             if sum(pad_avail.values()) > 0:
-                pad_weights = (
-                    dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
-                    if all(c in pad_avail for c in DEFAULT_CALIB_DOMAIN_WEIGHTS)
-                    else None
-                )
+                pad_weights = default_calib_domain_weights_for(pad_avail)
                 pad_take = _allocate_counts(pad_avail, extra_shortfall, pad_weights)
                 for p_cat in sorted(pad_take):
                     n_p = pad_take[p_cat]
                     if n_p > 0:
                         cat_counts[p_cat] = cat_counts.get(p_cat, 0) + n_p
                         selected_extra_padded.extend(
-                            (p_cat, r, is_unb) for r, is_unb in pad_packed_by_cat[p_cat][:n_p]
+                            (p_cat, r, is_unb, sd, sl) for r, is_unb, sd, sl in pad_packed_by_cat[p_cat][:n_p]
                         )
                 coverage_padded_rows = len(selected_extra_padded)
                 if coverage_padded_rows > 0:
@@ -1541,10 +1651,12 @@ def ingest_calibration_text(
     # Keep user --text extra coverage rows ahead of padded rows so MoE early-stop consumes on-policy rows first!
     selected_extra = selected_extra_user + selected_extra_padded
     all_tagged = selected_base + selected_extra
-    all_rows = [r for _, r, _ in all_tagged]
-    row_categories = [c for c, _, _ in all_tagged]
-    row_is_unbroken = [bool(u) for _, _, u in all_tagged]
-    base_unbroken_rows = sum(1 for _, _, u in selected_base if u)
+    all_rows = [r for _, r, _, _, _ in all_tagged]
+    row_categories = [c for c, _, _, _, _ in all_tagged]
+    row_is_unbroken = [bool(u) for _, _, u, _, _ in all_tagged]
+    row_sub_domains = [sd for _, _, _, sd, _ in all_tagged]
+    row_sub_langs = [sl for _, _, _, _, sl in all_tagged]
+    base_unbroken_rows = sum(1 for _, _, u, _, _ in selected_base if u)
     base_stitched_rows = len(selected_base) - base_unbroken_rows
     total_unbroken_rows = sum(1 for u in row_is_unbroken if u)
     total_stitched_rows = len(row_is_unbroken) - total_unbroken_rows
@@ -1554,7 +1666,7 @@ def ingest_calibration_text(
 
     out_path.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(tensor, tok_path)
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": INGEST_FORMAT,
         "text_id": f"ingest_{ids_sha[:16]}",
         "ingest_signature": ingest_sig,
@@ -1586,5 +1698,14 @@ def ingest_calibration_text(
             }
         },
     }
+    if any(sd is not None for sd in row_sub_domains):
+        sd_counts: dict[str, int] = {}
+        for sd in row_sub_domains:
+            if sd is not None:
+                sd_counts[sd] = sd_counts.get(sd, 0) + 1
+        manifest["sub_domains"] = dict(sorted(sd_counts.items()))
+        manifest["row_sub_domains"] = row_sub_domains
+    if any(sl is not None for sl in row_sub_langs):
+        manifest["row_sub_langs"] = row_sub_langs
     atomic_write_json(man_path, manifest, indent=2, sort_keys=True, trailing_newline=True)
     return {"dir": str(out_path), "prebuilt": False, "resumed": False, "manifest": manifest}
