@@ -288,7 +288,7 @@ def test_packed_blockfp_offload_and_composition():
     got_gpu = packed_gu.dequant_to(dev, torch.bfloat16, chunk=2)
     assert torch.equal(got_gpu.cpu(), ref_t)
 
-    # Stream C --offload-experts style: destination CPU, compute on GPU chunk-by-chunk
+    # --offload-experts style: destination CPU, compute on GPU chunk-by-chunk
     got_offload_gpu = packed_gu.dequant_to("cpu", torch.bfloat16, compute_device=dev, chunk=2)
     assert got_offload_gpu.device.type == "cpu"
     assert torch.equal(got_offload_gpu, ref_t)

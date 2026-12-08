@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Within-layer MoE expert CPU-offload streaming tests (Stream C):
+"""Within-layer MoE expert CPU-offload streaming tests:
   1. CLI registration & resume-safe signature invariance across driver, hout, hout_run, auto_sensitivity, quantize.
   2. Auto-trigger VRAM budget logic (simulated tight vs ample VRAM, never/always/auto, loud diagnostic logging).
   3. Exact forward & autograd backward parity across all expert kernels (grouped_experts_forward,
@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import types

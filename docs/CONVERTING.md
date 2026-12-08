@@ -27,14 +27,16 @@ Instead of rounding each weight independently on a coarse grid, the converter co
 ### Why you don't need huge VRAM to convert a huge model
 The converter streams **one decoder layer on GPU at a time**. Calibration activations are saved on host disk between layers, so a `70B` dense model or a `200B+` MoE model can be quantized on a single `24–48 GB` GPU (or faster across multiple GPUs with `--gpus auto`).
 
-### The 5 CLI Commands at a Glance
+### The 7 CLI Commands at a Glance
 
 | Command | GPU needed? | Purpose |
 |---|---:|---|
 | `fitq plan` | No | Inspect a model's headers and preview exact file size, per-GPU VRAM, KV cache headroom, and bit breakdown in seconds. |
+| `fitq self-calib` | Optional (API) | Generate on-policy 6-domain calibration corpora from an OpenAI-compatible server running the unquantized original model. |
 | `fitq quantize` | Yes (`sm_80+`) | Run the full pipeline: ingest text → plan bit map → (optional) measure sensitivity → compute statistics → quantize → assemble & verify `model.fitq`. |
 | `fitq verify` | No | Independently verify header signature, `meta.source_files`, every tensor SHA-256, finite FP16 scales, and tensor-parallel (`--tp`) alignment. |
-| `fitq eval` | Recommended | Compare your quantized `.fitq` checkpoint against the original BF16 model on held-out text (forward KL, top-1/top-5 match, high-confidence flips, perplexity). |
+| `fitq eval` | Recommended | Compare your quantized `.fitq` checkpoint against the original BF16 model on held-out text (forward/reverse KL, top-1/top-5 match, high-confidence flips, perplexity, BF16 floor). |
+| `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
 | `fitq drafter` | Optional | Convert a standalone speculative drafter (e.g. DFlash2) that pairs generically with any FITQ bit-width of the same base model. |
 
 ---
@@ -137,7 +139,7 @@ fitq eval \
 **When to use:** You don't care about an abstract "bpw" number — you want the highest-quality checkpoint that fits on your exact GPU(s) at your desired context length and user concurrency.
 
 ```bash
-# 1. Omit --context first to print a Context Tradeoff Menu (32K..1M) for your hardware
+# 1. Omit --context first to print a Context Tradeoff Menu (32K..256K) for your hardware
 fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q8
 
 # 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
@@ -259,7 +261,7 @@ fitq drafter \
 fitq verify ./My-Model-DFlash2-FITQ-6.00bpw
 ```
 
-- `--linear` supports `t6` *(default, best acceptance rate)*, `t5`, `t4`, or `plain8`.
+- `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `t6`, `t5`, or `t4`.
 - Pass `--pin-target-weights` only if you want to lock the drafter to one specific target `.fitq` file's `weights_sha256`.
 
 ---
@@ -352,7 +354,7 @@ fitq eval \
 ### How Much Calibration Text Do You Need?
 - **Auto sizing (`--calib-rows auto`, default):** `256` rows for dense default `--quality max`; `128` rows × `2,048` tokens (`262,144` tokens) for dense `--quality standard`/`fast` and MoE base rows.
 - **Automatic MoE coverage pool (`--coverage auto` + `--coverage-rows auto` + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `600`-prompt `fitq self-calib` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset moe`).
-- **On-policy self-calibration (`fitq self-calib`):** The bundled v3 6-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`1,200`-prompt seed bank** (6 domains, 7 coding languages, 10 human languages, 100% native OpenAI `tools` schemas) and **`--preset max` (`600`, default) / `--preset standard` (`300`) / `--preset moe` (`1200`)** (or explicit `--count N`, mutually exclusive with `--preset`).
+- **On-policy self-calibration (`fitq self-calib`):** The bundled v3 6-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`1,296`-prompt seed bank** (6 domains, 7 coding languages, 10 human languages, 100% native OpenAI `tools` schemas, including 96 multi-turn tool seeds) and **`--preset max` (`600`, default) / `--preset standard` (`300`) / `--preset moe` (`1200`)** (or explicit `--count N`, mutually exclusive with `--preset`).
   > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
@@ -440,7 +442,8 @@ FITQ Held-Out Evaluation Report
 | `--out` | *(required)* | Output FITQ model folder |
 | `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`) |
 | `--text` | Bundled 6-domain corpus (offline) | Calibration source (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
-| `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
+| `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, asymmetric `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
+| `--effort` | `2x` (`max`), `1x` (`standard`/`fast`) | Trellis search effort override: `1x`, `2x` (asymmetric per-code max effort: `t2=2048`, `t2p5=1024`, `t3=512` constrained, `t3p5`–`t6=1024` dense / `512` routed), or `keep<N>` |
 | `--gpus` | single `cuda` | `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--cards` / `--tp-safe` | `1` | Serving GPU count / multi-GPU tensor-parallel Hadamard block alignment |
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
@@ -456,6 +459,8 @@ FITQ Held-Out Evaluation Report
 | `--model-settings` | auto | Explicit custom model settings JSON path |
 | `--work` / `--keep-work` | `<out>.work` / off | Scratch directory location and retention toggle |
 | `--low-disk` | off | Delete each `work/layers/*.pt` immediately after copying into `model.fitq` (disables crash-resume during final assembly; incompatible with `--keep-work`) |
+| `--offload-experts` | `auto` | Within-layer MoE expert CPU offload: `auto` (triggers only when a layer's routed experts exceed GPU VRAM headroom) \| `always` \| `never` |
+| `--offload-expert-chunk` | auto (`<= 4 GiB`) | Routed experts per GPU transfer chunk when `--offload-experts` is active |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
 ### Most-Used `fitq eval` Flags
@@ -464,7 +469,8 @@ FITQ Held-Out Evaluation Report
 |---|---|---|
 | `--orig` / `--quant` | *(required)* | Original BF16 HF model and quantized FITQ model folder |
 | `--text` | Bundled v2 6-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows) |
-| `--rows` / `--seq-len` | `32` / `2048` | Number of single-document rows and max token length per row |
+| `--preset` | *(none)* | Row preset (mutually exclusive with `--rows`): `fast` (`24` rows / 4 per domain) \| `full` (`180` rows / 30 per domain) |
+| `--rows` / `--seq-len` | `48` / `2048` | Number of single-document rows (`8` per bundled domain) and max token length per row |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
 | `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
 | `--no-teacher-noise` | off (floor ON) | Skip the unquantized BF16 `bs=1` vs. batch noise-floor reference pass |

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Regression tests (with planted-fault RED controls) for all 10 Dark-Surface Part 1 fixes:
+"""Regression tests (with planted-fault RED controls) for cross-component edge-case fixes:
 
   1. BlockSource.values() bounded 1D indexed row gather for fp8_e8m0_2d / fp8_f32 + eval.py ple_cache() wiring.
   2. DeepSeek-V4.1 _EngramHasher hard RuntimeError when comp_vocab != vocab_size and compressed map fails.

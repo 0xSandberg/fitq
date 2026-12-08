@@ -815,7 +815,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "(use 'fitq plan --target-gb ... --context ...' to preview VRAM usage without changing model size)"
         )
 
-    # A-P1-2: refuse --sensitivity DIR with fixed --bits or --width-map (--quality max resolves cleanly to
+    # Refuse --sensitivity DIR with fixed --bits or --width-map (--quality max resolves cleanly to
     # fixed-width two-sided + 2x effort without sensitivity, matching --help).
     if opts["sensitivity"] is not None and (opts["bits"] is not None or a.width_map is not None):
         raise QuantizeError(
