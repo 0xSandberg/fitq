@@ -350,21 +350,103 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
     return False
 
 
-def syrk_gram(X: torch.Tensor, *, mode: str | None = None) -> torch.Tensor:
-    """Compute symmetric Gram matrix ``X^T @ X`` in FP32 without materialising ``X.T.contiguous()``.
+def _fp64_gram(X: torch.Tensor) -> torch.Tensor:
+    """Compute exact symmetric FP64 Gram matrix ``X^T @ X`` using bounded row-chunk staging (<= 128 MiB)."""
+    N, D = X.shape
+    H = torch.zeros((D, D), dtype=torch.float64, device=X.device)
+    if N == 0:
+        return H
+    chunk = max(64, (128 << 20) // max(1, D * 8))
+    for i0 in range(0, N, chunk):
+        xc = X[i0 : i0 + chunk].to(dtype=torch.float64)
+        H.addmm_(xc.T, xc)
+        del xc
+    return (H + H.T).mul_(0.5)
+
+
+def is_gram_psd(H: torch.Tensor, tol: float = 1e-3) -> bool:
+    """Return True iff symmetric Gram matrix ``H`` is positive definite after ``tol * mean_live_diag`` damping.
+
+    Matches ``prepare_hessian`` dead-channel decoupling (``diag <= 0`` set to identity) and checks
+    positive definiteness with ``torch.linalg.cholesky_ex`` (no silent damping retries).
+    """
+    if H.numel() == 0:
+        return True
+    if not bool(torch.isfinite(H).all()):
+        return False
+    Hc = H.to(dtype=torch.float32, copy=True)
+    Hc = (Hc + Hc.T).mul_(0.5)
+    diag = torch.diagonal(Hc)
+    dead = diag <= 0
+    live = ~dead
+    if not bool(live.any()):
+        return True
+    mean_live = diag[live].mean()
+    if not bool(torch.isfinite(mean_live)) or float(mean_live.item()) <= 0.0:
+        return False
+    if bool(dead.any()):
+        Hc[dead, :] = 0.0
+        Hc[:, dead] = 0.0
+    Hc.diagonal().add_(float(tol) * mean_live)
+    if bool(dead.any()):
+        Hc[dead, dead] = 1.0
+    _, info = torch.linalg.cholesky_ex(Hc, check_errors=False)
+    return int(info.item()) == 0
+
+
+def syrk_gram(
+    X: torch.Tensor,
+    *,
+    mode: str | None = None,
+    psd_tol: float | None = 1e-3,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Compute symmetric Gram matrix ``X^T @ X`` without materialising ``X.T.contiguous()``.
 
     Uses lower-triangle Triton SYRK when beneficial (``FITQ_SYRK=auto``) or forced (``triton``),
     and transpose-free ``torch.mm(X.T, X, out_dtype=torch.float32)`` / ``X.T @ X`` otherwise.
+
+    Rank-deficient FP64 guard (``psd_tol``, default ``1e-3``, 10x tighter than standard ``damp=0.01``):
+    because a true Gram matrix ``X^T @ X`` is mathematically positive semidefinite, any negative
+    eigenvalue worse than ``-psd_tol * mean_live_diag`` is an FP32 accumulation rounding artifact
+    (e.g. rank-deficient 4x-repeated hyper-connection streams). When detected, ``X^T @ X`` is
+    recomputed in exact FP64 (zero extra damping, never alters genuinely indefinite Hessians
+    passed directly to ``hinv_chol``).
     """
     m = syrk_mode() if mode is None else mode
     if m not in SYRK_MODES:
         raise ValueError(f"syrk_gram: mode {m!r} not in {SYRK_MODES}")
+    if X.dtype == torch.float64:
+        H64 = _fp64_gram(X)
+        if out_dtype == torch.float64:
+            return H64
+        H32 = H64.float()
+        if out_dtype is None and psd_tol is not None and psd_tol > 0 and not is_gram_psd(H32, psd_tol):
+            return H64
+        return H32 if out_dtype is None else H64.to(dtype=out_dtype)
+
     if _use_triton_for(X, m):
-        return triton_syrk(X, layout="sym")
-    if X.dtype == torch.float32:
-        return X.T @ X
-    from fitq.convert.runtime.compat import mm_f32
-    if X.is_cuda and X.dtype in (torch.bfloat16, torch.float16):
-        return mm_f32(X.T, X)
-    Xt = X.T.contiguous()
-    return mm_f32(Xt, Xt.T)
+        H = triton_syrk(X, layout="sym")
+    elif X.dtype == torch.float32:
+        H = X.T @ X
+    else:
+        from fitq.convert.runtime.compat import mm_f32
+        if X.is_cuda and X.dtype in (torch.bfloat16, torch.float16):
+            H = mm_f32(X.T, X)
+        else:
+            Xt = X.T.contiguous()
+            H = mm_f32(Xt, Xt.T)
+
+    if psd_tol is not None and psd_tol > 0 and H.numel() > 0 and not is_gram_psd(H, psd_tol):
+        if bool(torch.isfinite(X).all()):
+            H64 = _fp64_gram(X)
+            if out_dtype == torch.float64:
+                return H64
+            H32 = H64.float()
+            if out_dtype is None and not is_gram_psd(H32, psd_tol):
+                return H64
+            H = H32 if out_dtype is None else H64.to(dtype=out_dtype)
+
+    if out_dtype is not None and H.dtype != out_dtype:
+        return H.to(dtype=out_dtype)
+    return H
