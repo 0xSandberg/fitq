@@ -346,10 +346,10 @@ def run_app(arch, layer, phys_l: int, x: torch.Tensor, ids: torch.Tensor, app_id
     return arch.run_layer(layer, phys_l, x, ids)
 
 
-def ple_ctx(arch, layers: list[int], ids: torch.Tensor):
-    """Return ``arch.ple_cache(layers, ids)`` context manager when supported, else ``nullcontext()``."""
+def ple_ctx(arch, layers: list[int], *ids: torch.Tensor):
+    """Return ``arch.ple_cache(layers, *ids)`` context manager when supported, else ``nullcontext()``."""
     if hasattr(arch, "ple_cache"):
-        return arch.ple_cache(layers, ids)
+        return arch.ple_cache(layers, *ids)
     return nullcontext()
 
 
