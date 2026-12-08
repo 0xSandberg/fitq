@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "FITQ: Fewest-Instruction Trellis Quantization"
+message: "If you use FITQ, its format specification, converter, or checkpoints in your work, please cite it using the metadata below."
+type: software
+authors:
+  - name: "Morrowmake"
+    website: "https://github.com/Morrowmake"
+repository-code: "https://github.com/Morrowmake/fitq"
+url: "https://github.com/Morrowmake/fitq"
+license: Apache-2.0
+version: "1.0.0"
+date-released: "2026-12-08"
+keywords:
+  - quantization
+  - llm
+  - trellis-quantization
+  - mixture-of-experts
+  - cuda
+  - metal
