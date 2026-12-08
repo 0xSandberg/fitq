@@ -1,7 +1,8 @@
 FITQ (Fewest-Instruction Trellis Quantization)
 Copyright 2026 Morrowmake
 
-This product includes software developed by Morrowmake
+This product includes or is derived from FITQ trellis codebooks,
+quantization methods, or encoder/decoder software developed by Morrowmake
 (https://github.com/Morrowmake/fitq).
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).

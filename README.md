@@ -279,6 +279,12 @@ FITQ is completely engine-agnostic — nothing in the container format, header s
 - **Converter package (`fitq/` code and CUDA encoders), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
 - **Bundled default corpora & prompt seed bank (`fitq/text/*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
 
+### Attribution & Citing
+
+If you redistribute, adapt, or port FITQ codebooks, quantization methods, or encoder/decoder implementations, please retain the attribution in [`NOTICE`](NOTICE) (per Apache-2.0 §4(d)) and [`CITATION.cff`](CITATION.cff):
+
+> `Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0.`
+
 ---
 
 ## Special Thanks
