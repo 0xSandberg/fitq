@@ -1330,37 +1330,31 @@ def evaluate_checkpoint(
             flush=True,
         )
 
-    tensors_applied = 0
-    a8_matrices = 0
+    tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
     eval_warnings: list[str] = []
+
+    def _warn(msg: str) -> None:
+        eval_warnings.append(msg)
+        if not quiet:
+            print(f"WARNING: {msg}", file=sys.stderr)
+
     if not text_info.get("unpacked_single_doc", False):
-        msg = (
+        _warn(
             "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
             "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
             "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
         )
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
-    skipped_na = int(text_info.get("skipped_no_asst_docs") or 0)
-    if skipped_na > 0:
-        msg = (
+    if (skipped_na := int(text_info.get("skipped_no_asst_docs") or 0)) > 0:
+        _warn(
             f"Skipped {skipped_na} chat document(s) whose prompt exceeded --seq-len {seq_len} "
             "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
         )
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
-    trunc_lc = int(text_info.get("truncated_long_context_docs") or 0)
-    if trunc_lc > 0:
-        msg = (
+    if (trunc_lc := int(text_info.get("truncated_long_context_docs") or 0)) > 0:
+        _warn(
             f"Truncated {trunc_lc} long_context document(s) to --seq-len {seq_len} "
             "(pass --seq-len 8192 or 16384 to evaluate full long-context spans)."
         )
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
 
     raw_row_lens = text_info.get("row_lengths")
     row_lens: list[int] = (
@@ -1370,16 +1364,12 @@ def evaluate_checkpoint(
     )
     with HxFile(quant_path, device=dev) as hx:
         in_sample_warning = _check_calib_overlap(
-            quant_path,
-            text_info["sha256"],
-            ids_sha256=text_info.get("ids_sha256"),
-            trimmed_ids_sha256=text_info.get("trimmed_ids_sha256"),
-            hx_meta=hx.header.get("meta"),
+            quant_path, text_info["sha256"], ids_sha256=text_info.get("ids_sha256"),
+            trimmed_ids_sha256=text_info.get("trimmed_ids_sha256"), hx_meta=hx.header.get("meta"),
         )
         if in_sample_warning and not quiet:
             print(
-                "WARNING: evaluation text hash matches the checkpoint's calibration text "
-                "(results are in-sample, not held-out).",
+                "WARNING: evaluation text hash matches the checkpoint's calibration text (results are in-sample, not held-out).",
                 file=sys.stderr,
             )
         lin_names = hx.linear_names()
@@ -1387,9 +1377,8 @@ def evaluate_checkpoint(
         # 1. Embeddings (original vs. quantized)
         orig_h = _run_batched_embed(arch, ids, eff_bs, row_lens=row_lens)
         embed_tname = lin_names.get((-1, "embed_tokens"))
-        if embed_tname is None and arch.st.embedding_name in hx.tensors:
-            if hx.entry(arch.st.embedding_name)["kind"] != "exact":
-                embed_tname = arch.st.embedding_name
+        if embed_tname is None and arch.st.embedding_name in hx.tensors and hx.entry(arch.st.embedding_name)["kind"] != "exact":
+            embed_tname = arch.st.embedding_name
         q_embed_w = None
         if embed_tname is not None:
             q_embed_w = hx.weight(embed_tname).to(device=arch.dev, dtype=arch.dtype)
@@ -1403,28 +1392,18 @@ def evaluate_checkpoint(
         else:
             quant_h = orig_h.clone()
 
-        # Keep hidden states resident on GPU when VRAM headroom is ample (eliminating 2*L CPU<->GPU copies).
-        # Account for looped-architecture state expansion (e.g. packed block history) so long-context runs never OOM.
         if dev.type == "cuda":
             state_mult = max(1, int(getattr(arch, "final_blocks", 1)) + 4) if hasattr(arch, "final_blocks") else 1
             h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * state_mult
             if 2 * h_bytes <= int(_free_vram_bytes(dev) * 0.15):
-                orig_h = orig_h.to(dev)
-                quant_h = quant_h.to(dev)
+                orig_h, quant_h = orig_h.to(dev), quant_h.to(dev)
 
-        # Optional (opt-out) teacher BF16 self-noise floor: runs unquantized orig at bs=1 on a stratified
-        # subset while each orig layer is already resident (zero extra disk reads), measuring orig(bs=1) vs orig(eff_bs).
         noise_idx: list[int] = []
-        noise_h: torch.Tensor | None = None
-        noise_ids: torch.Tensor | None = None
-        noise_row_lens: list[int] | None = None
+        noise_h = noise_ids = noise_row_lens = None
         if bool(teacher_noise) and dtype == "bf16" and int(ids.shape[0]) >= 2 and eff_bs >= 2 and int(teacher_noise_rows) > 0:
-            noise_idx = _select_teacher_noise_indices(
-                int(ids.shape[0]), text_info.get("row_categories"), max_rows=int(teacher_noise_rows)
-            )
+            noise_idx = _select_teacher_noise_indices(int(ids.shape[0]), text_info.get("row_categories"), max_rows=int(teacher_noise_rows))
             if noise_idx:
-                noise_idx_t = torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)
-                noise_h = orig_h.index_select(0, noise_idx_t).clone()
+                noise_h = orig_h.index_select(0, torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)).clone()
                 noise_ids = ids[noise_idx].contiguous()
                 noise_row_lens = [row_lens[i] for i in noise_idx]
 
@@ -1435,23 +1414,21 @@ def evaluate_checkpoint(
         orig_cache: dict[int, nn.Module] = {}
         quant_cache: dict[int, nn.Module] = {}
         cached_bytes = 0
-        can_prefetch = (
-            hasattr(arch, "read_layer")
-            and "raw" in inspect.signature(arch.build_layer).parameters
-        )
-        prefetcher = (
-            LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch")
-            if can_prefetch
-            else None
-        )
+        can_prefetch = hasattr(arch, "read_layer") and "raw" in inspect.signature(arch.build_layer).parameters
+        prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch") if can_prefetch else None
 
         def _next_uncached(after_step: int, *, skip_phys: int | None = None) -> int | None:
             for nxt_idx in range(after_step + 1, len(schedule)):
                 nxt_l = schedule[nxt_idx][0]
-                if (nxt_l in orig_cache and nxt_l in quant_cache) or nxt_l == skip_phys:
-                    continue
-                return nxt_l
+                if not ((nxt_l in orig_cache and nxt_l in quant_cache) or nxt_l == skip_phys):
+                    return nxt_l
             return None
+
+        def _run_orig_and_noise(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
+            nonlocal orig_h, noise_h
+            orig_h = _run_batched_layer(arch, mod_l, phys_l, orig_h, ids, eff_bs, app=step_idx, takes_app=takes_app, row_lens=row_lens)
+            if noise_h is not None and noise_ids is not None:
+                noise_h = _run_batched_layer(arch, mod_l, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app, row_lens=noise_row_lens)
 
         try:
             if prefetcher is not None:
@@ -1462,70 +1439,39 @@ def evaluate_checkpoint(
                 with _ple_ctx(arch, [phys_l], ids):
                     if phys_l in orig_cache and phys_l in quant_cache:
                         orig_layer = orig_cache[phys_l].to(dev)
-                        orig_h = _run_batched_layer(
-                            arch, orig_layer, phys_l, orig_h, ids, eff_bs,
-                            app=step_idx, takes_app=takes_app, row_lens=row_lens,
-                        )
-                        if noise_h is not None and noise_ids is not None:
-                            noise_h = _run_batched_layer(
-                                arch, orig_layer, phys_l, noise_h, noise_ids, 1,
-                                app=step_idx, takes_app=takes_app, row_lens=noise_row_lens,
-                            )
+                        _run_orig_and_noise(orig_layer, phys_l, step_idx)
                         if keep_after:
                             orig_layer.to("cpu")
                         else:
                             cached_bytes -= _module_bytes(orig_layer)
                             del orig_cache[phys_l], orig_layer
                         quant_layer = quant_cache[phys_l].to(dev)
-                        quant_h = _run_batched_layer(
-                            arch, quant_layer, phys_l, quant_h, ids, eff_bs,
-                            app=step_idx, takes_app=takes_app, row_lens=row_lens,
-                        )
+                        quant_h = _run_batched_layer(arch, quant_layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app, row_lens=row_lens)
                         if keep_after:
                             quant_layer.to("cpu")
                         else:
                             cached_bytes -= _module_bytes(quant_layer)
                             del quant_cache[phys_l], quant_layer
-                        if not keep_after:
                             _maybe_clear_cuda(dev)
                         continue
 
-                    skip_p = phys_l if (keep_after and max_cache_bytes > 0) else None
-                    nxt_l = _next_uncached(step_idx, skip_phys=skip_p)
+                    nxt_l = _next_uncached(step_idx, skip_phys=(phys_l if (keep_after and max_cache_bytes > 0) else None))
                     layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                    orig_h = _run_batched_layer(
-                        arch, layer, phys_l, orig_h, ids, eff_bs,
-                        app=step_idx, takes_app=takes_app, row_lens=row_lens,
-                    )
-                    if noise_h is not None and noise_ids is not None:
-                        noise_h = _run_batched_layer(
-                            arch, layer, phys_l, noise_h, noise_ids, 1,
-                            app=step_idx, takes_app=takes_app, row_lens=noise_row_lens,
-                        )
+                    _run_orig_and_noise(layer, phys_l, step_idx)
                     ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
                     has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
                     lbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
-                    will_cache = (
-                        keep_after
-                        and not has_offload
-                        and max_cache_bytes > 0
-                        and (cached_bytes + 2 * lbytes <= max_cache_bytes)
-                    )
+                    will_cache = keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
                     if will_cache:
                         orig_cpu = copy.deepcopy(layer).to("cpu")
                         orig_cache[phys_l] = orig_cpu
                         cached_bytes += _module_bytes(orig_cpu)
-                    n_swapped, n_a8 = _apply_hx_layer(
-                        arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables
-                    )
+                    n_swapped, n_a8 = _apply_hx_layer(arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables)
                     if phys_l not in seen_phys:
                         tensors_applied += n_swapped
                         a8_matrices += n_a8
                         seen_phys.add(phys_l)
-                    quant_h = _run_batched_layer(
-                        arch, layer, phys_l, quant_h, ids, eff_bs,
-                        app=step_idx, takes_app=takes_app, row_lens=row_lens,
-                    )
+                    quant_h = _run_batched_layer(arch, layer, phys_l, quant_h, ids, eff_bs, app=step_idx, takes_app=takes_app, row_lens=row_lens)
                     if will_cache:
                         layer.to("cpu")
                         quant_cache[phys_l] = layer
@@ -1539,16 +1485,12 @@ def evaluate_checkpoint(
         orig_cache.clear()
         quant_cache.clear()
 
-        # Warn explicitly when quantized host-side n-gram tables (PLE / Engram) exist outside layer parameters
         if skipped_tables:
-            msg = (
+            _warn(
                 f"{len(skipped_tables)} quantized host-side table tensor(s) ({skipped_tables[0]}"
-                + (f", ..." if len(skipped_tables) > 1 else "")
+                + (", ..." if len(skipped_tables) > 1 else "")
                 + ") are evaluated via original host lookup; table quantization error is not included in these logits."
             )
-            eval_warnings.append(msg)
-            if not quiet:
-                print(f"WARNING: {msg}", file=sys.stderr)
 
         # 3. Final norm + output head + chunked fp32 logit metrics
         orig_head = arch.head_weight().to(device=dev, dtype=dt)
@@ -1782,123 +1724,91 @@ def format_eval_report(r: dict) -> str:
         f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
     ]
     if "kl_macro_mean" in m:
-        doc_n = m.get("doc_count", r.get("text", {}).get("rows"))
-        eff_n = m.get("eff_n")
-        if isinstance(doc_n, (int, float)) and isinstance(eff_n, (int, float)):
-            doc_s = f"  (docs={int(doc_n)}, eff_n={eff_n:.1f})"
-        elif isinstance(doc_n, (int, float)):
-            doc_s = f"  (docs={int(doc_n)})"
-        else:
-            doc_s = ""
+        doc_n, eff_n = m.get("doc_count", r.get("text", {}).get("rows")), m.get("eff_n")
+        doc_s = (
+            f"  (docs={int(doc_n)}, eff_n={eff_n:.1f})" if isinstance(doc_n, (int, float)) and isinstance(eff_n, (int, float))
+            else (f"  (docs={int(doc_n)})" if isinstance(doc_n, (int, float)) else "")
+        )
         lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
     if "rev_kl_mean" in m:
-        rmac = m.get("rev_kl_macro_mean")
-        parts: list[str] = []
-        if isinstance(rmac, (int, float)):
-            parts.append(f"macro={rmac:.6f}")
-        if isinstance(m.get("rev_kl_p95"), (int, float)):
-            parts.append(f"p95={m['rev_kl_p95']:.4f}")
-        if isinstance(m.get("rev_kl_max"), (int, float)):
-            parts.append(f"max={m['rev_kl_max']:.4f}")
-        suffix = f"  ({', '.join(parts)})" if parts else ""
-        lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok{suffix}")
+        parts = [
+            f"{lbl}={m[k]:{fmt}}"
+            for k, lbl, fmt in (("rev_kl_macro_mean", "macro", ".6f"), ("rev_kl_p95", "p95", ".4f"), ("rev_kl_max", "max", ".4f"))
+            if isinstance(m.get(k), (int, float))
+        ]
+        lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok" + (f"  ({', '.join(parts)})" if parts else ""))
     tn = r.get("teacher_noise_floor")
     if isinstance(tn, dict):
-        ratio_val = tn.get("quant_to_floor_kl_ratio")
-        ratio_s = f", quant/floor={ratio_val:.2f}x" if isinstance(ratio_val, (int, float)) else ""
+        rv = tn.get("quant_to_floor_kl_ratio")
+        ratio_s = f", quant/floor={rv:.2f}x" if isinstance(rv, (int, float)) else ""
         lines.append(
             f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
             f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
             f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
         )
     if "row_kl_median" in m and "row_kl_max" in m:
-        lines.append(
-            f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok"
-        )
+        lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
     lines.extend([
         f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
         f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",
         f"  Perplexity:         {m['ppl_quant']:.3f} vs. {m['ppl_orig']:.3f} orig  ({m['delta_ppl']:+.3f} / {m['rel_delta_ppl_pct']:+.2f}%)",
     ])
-    by_domain = r.get("by_domain")
-    if by_domain:
+    if by_domain := r.get("by_domain"):
         tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
         has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
-        lines.append("-" * 72)
-        lines.append("  By Domain:")
         fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
-        lines.append(
-            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}"
-            f"{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}"
-        )
+        lines.extend([
+            "-" * 72, "  By Domain:",
+            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
+        ])
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
-            docs_n = int(dm.get("doc_count", dm.get("rows", 0)))
             kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
             rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
             fl_col = ""
             if has_tn_dom:
                 td = tn_dom.get(cat)  # type: ignore[union-attr]
-                if isinstance(td, dict):
-                    rv = td.get("quant_to_floor_kl_ratio")
-                    fl_s = f"{td['kl_mean']:.4f} ({rv:.1f}x)" if isinstance(rv, (int, float)) else f"{td['kl_mean']:.4f}"
-                else:
-                    fl_s = "-"
+                fl_s = (
+                    (f"{td['kl_mean']:.4f} ({td['quant_to_floor_kl_ratio']:.1f}x)" if isinstance(td.get("quant_to_floor_kl_ratio"), (int, float)) else f"{td['kl_mean']:.4f}")
+                    if isinstance(td, dict) else "-"
+                )
                 fl_col = f" {fl_s:>14s}"
             lines.append(
-                f"  {cat:<13s} {docs_n:>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
+                f"  {cat:<13s} {int(dm.get('doc_count', dm.get('rows', 0))):>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
                 f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
             )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)
         if low_domains:
-            lines.append(
-                f"  Note: low token count (<{LOW_DOMAIN_TOKENS:,} tok) in domain(s): {', '.join(low_domains)} "
-                f"(increase --rows for tighter per-domain confidence)."
-            )
-        dom_mac = r.get("domain_macro")
-        if isinstance(dom_mac, dict):
+            lines.append(f"  Note: low token count (<{LOW_DOMAIN_TOKENS:,} tok) in domain(s): {', '.join(low_domains)} (increase --rows for tighter per-domain confidence).")
+        if isinstance(dom_mac := r.get("domain_macro"), dict):
             for m_key, m_lbl in (("all_domains", "domains"), ("domains_2k", "2K domains, excl. long_context")):
-                dm_i = dom_mac.get(m_key)
-                if isinstance(dm_i, dict):
+                if isinstance(dm_i := dom_mac.get(m_key), dict):
                     rkl_s = f", RevKL={dm_i['rev_kl_mean']:.5f}" if isinstance(dm_i.get("rev_kl_mean"), (int, float)) else ""
                     lines.append(
-                        f"  Equal-domain macro ({dm_i['domain_count']} {m_lbl}): "
-                        f"KL={dm_i['kl_mean']:.5f} (item={dm_i['kl_macro_mean']:.5f}){rkl_s}, "
-                        f"Top-1={dm_i['top1_match'] * 100:.2f}%"
+                        f"  Equal-domain macro ({dm_i['domain_count']} {m_lbl}): KL={dm_i['kl_mean']:.5f} (item={dm_i['kl_macro_mean']:.5f}){rkl_s}, Top-1={dm_i['top1_match'] * 100:.2f}%"
                     )
-    by_sub_domain = r.get("by_sub_domain")
-    if by_sub_domain:
-        lines.append("-" * 72)
-        lines.append("  By Sub-Domain:")
-        lines.append(
-            f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'EffN':>5s} {'Tokens':>8s} "
-            f"{'KL mean':>9s} {'KL macro':>9s} {'KL p99':>8s} {'Top-1':>7s} {'HC flips':>19s}"
-        )
+    if by_sub_domain := r.get("by_sub_domain"):
+        lines.extend([
+            "-" * 72, "  By Sub-Domain:",
+            f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'EffN':>5s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'KL p99':>8s} {'Top-1':>7s} {'HC flips':>19s}",
+        ])
         for sd, sm in by_sub_domain.items():
-            dom_s = str(sm.get("domain", "-"))
-            docs_n = int(sm.get("doc_count", sm.get("rows", 0)))
-            eff_n = float(sm.get("eff_n", 0.0))
-            tok_n = int(sm.get("scored_tokens", sm.get("tokens_evaluated", 0)))
-            thr = float(sm.get("hc_threshold", DEFAULT_HC_THRESHOLD))
-            hc_s = f"{sm['hc_flip_rate'] * 100:.3f}% ({sm['hc_flips']}, >={thr:.1f})"
+            hc_s = f"{sm['hc_flip_rate'] * 100:.3f}% ({sm['hc_flips']}, >={float(sm.get('hc_threshold', DEFAULT_HC_THRESHOLD)):.1f})"
             lines.append(
-                f"  {sd:<22s} {dom_s:<12s} {docs_n:>4d} {eff_n:>5.1f} {tok_n:>8,d} "
-                f"{sm['kl_mean']:>9.5f} {sm['kl_macro_mean']:>9.5f} {sm['kl_p99']:>8.4f} "
-                f"{sm['top1_match'] * 100:>6.2f}% {hc_s:>19s}"
+                f"  {sd:<22s} {str(sm.get('domain', '-')):<12s} {int(sm.get('doc_count', sm.get('rows', 0))):>4d} "
+                f"{float(sm.get('eff_n', 0.0)):>5.1f} {int(sm.get('scored_tokens', sm.get('tokens_evaluated', 0))):>8,d} "
+                f"{sm['kl_mean']:>9.5f} {sm['kl_macro_mean']:>9.5f} {sm['kl_p99']:>8.4f} {sm['top1_match'] * 100:>6.2f}% {hc_s:>19s}"
             )
-    by_pos = r.get("by_position")
-    if by_pos:
-        lines.append("-" * 72)
-        lines.append("  By Position Bucket:")
-        lines.append(f"  {'Positions':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}")
+    if by_pos := r.get("by_position"):
+        lines.extend([
+            "-" * 72, "  By Position Bucket:",
+            f"  {'Positions':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}",
+        ])
         for label, pm in by_pos.items():
             hc_s = f"{pm['hc_flip_rate'] * 100:.3f}% ({pm['hc_flips']})"
-            lines.append(
-                f"  {label:<16s} {pm['tokens_evaluated']:>9,d} {pm['kl_mean']:>10.6f} "
-                f"{pm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {pm['rel_delta_ppl_pct']:>+7.2f}%"
-            )
+            lines.append(f"  {label:<16s} {pm['tokens_evaluated']:>9,d} {pm['kl_mean']:>10.6f} {pm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {pm['rel_delta_ppl_pct']:>+7.2f}%")
     lines.append("=" * 72)
     if r.get("in_sample_warning"):
         lines.append("  WARNING: evaluation text SHA-256 matches calibration text (in-sample, not held-out).")

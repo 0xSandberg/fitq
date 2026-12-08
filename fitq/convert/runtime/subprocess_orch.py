@@ -251,68 +251,49 @@ def has_valid_hout_manifest(out_dir: Path | None) -> bool:
 
 
 def run_parallel_shard_merge(
-    stage: dict[str, Any],
-    *,
-    extra_env: dict[str, str] | None = None,
-    keep_work: bool = False,
-    error_cls: type[Exception] = ValueError,
-    run_stage_fn=None,
-    spawn_stage_fn=None,
-    terminate_procs_fn=None,
+    stage: dict[str, Any], *, extra_env: dict[str, str] | None = None,
+    keep_work: bool = False, error_cls: type[Exception] = ValueError,
+    run_stage_fn=None, spawn_stage_fn=None, terminate_procs_fn=None,
 ) -> int:
     """Run shard subprocesses in parallel (supporting sequential disk-bounded waves for ``hout``), then run merge."""
     _run = run_stage if run_stage_fn is None else run_stage_fn
     _spawn = spawn_stage if spawn_stage_fn is None else spawn_stage_fn
     _term = terminate_procs if terminate_procs_fn is None else terminate_procs_fn
 
-    mg = stage["multi_gpu"]
-    mod = stage["module"]
+    mg, mod = stage["multi_gpu"], stage["module"]
     waves: list[list[dict]] = mg["waves"] if "waves" in mg else [mg["shards"]]
     is_hout = stage.get("name") == "hout"
 
-    clean_argv = mg.get("clean_argv")
-    clean_cache_dir = mg.get("clean_cache_dir")
-    if clean_argv and clean_cache_dir:
-        if not (Path(clean_cache_dir) / "clean_meta.json").is_file():
-            lead_gpu = str((mg.get("gpus") or ["0"])[0])
-            print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
-            c_env = dict(extra_env or {})
-            c_env["CUDA_VISIBLE_DEVICES"] = lead_gpu
-            rc_clean = _run(mod, list(clean_argv), extra_env=c_env)
-            if rc_clean != 0:
-                return rc_clean
+    if mg.get("clean_argv") and mg.get("clean_cache_dir") and not (Path(mg["clean_cache_dir"]) / "clean_meta.json").is_file():
+        lead_gpu = str((mg.get("gpus") or ["0"])[0])
+        print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
+        rc_clean = _run(mod, list(mg["clean_argv"]), extra_env={**(extra_env or {}), "CUDA_VISIBLE_DEVICES": lead_gpu})
+        if rc_clean != 0:
+            return rc_clean
 
     merge_argv = list(mg.get("merge_argv") or [])
-    merge_out_dir: Path | None = None
-    if "--out" in merge_argv and merge_argv.index("--out") + 1 < len(merge_argv):
-        merge_out_dir = Path(merge_argv[merge_argv.index("--out") + 1])
+    merge_out_dir = (
+        Path(merge_argv[merge_argv.index("--out") + 1])
+        if ("--out" in merge_argv and merge_argv.index("--out") + 1 < len(merge_argv))
+        else None
+    )
     has_follow_state = bool(is_hout and merge_out_dir is not None and (merge_out_dir / "follow.json").is_file())
-    if has_follow_state or (
-        is_hout
-        and len(waves) == 1
-        and len(waves[0]) > 1
-        and not keep_work
-        and "--merge" in merge_argv
-        and all(sh.get("out") for sh in waves[0])
-    ):
-        merge_mode = MergeMode.FOLLOW_CONSUME
-    else:
-        merge_mode = MergeMode.BATCH
+    merge_mode = (
+        MergeMode.FOLLOW_CONSUME
+        if (has_follow_state or (is_hout and len(waves) == 1 and len(waves[0]) > 1 and not keep_work
+                                 and "--merge" in merge_argv and all(sh.get("out") for sh in waves[0])))
+        else MergeMode.BATCH
+    )
     follow_proc: subprocess.Popen | None = None
 
     for w_idx, wave_shards in enumerate(waves):
         if len(waves) > 1:
-            print(
-                f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} "
-                f"shards={len(wave_shards)}",
-                flush=True,
-            )
+            print(f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} shards={len(wave_shards)}", flush=True)
         procs: list[tuple[str, dict, subprocess.Popen]] = []
         try:
             for sh in wave_shards:
                 s_out = sh.get("out")
-                if is_hout and s_out and (Path(s_out) / "manifest.json").is_file():
-                    man_p = Path(s_out) / "manifest.json"
+                if is_hout and s_out and (man_p := Path(s_out) / "manifest.json").is_file():
                     try:
                         man = json.loads(man_p.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError) as e:
@@ -323,12 +304,9 @@ def run_parallel_shard_merge(
                     if rr and ":" in str(rr):
                         try:
                             want_r0, want_r1 = (int(x) for x in str(rr).split(":", 1))
-                            got_r0 = int(man.get("row0", 0))
-                            got_rows = int(man.get("rows", -1))
+                            got_r0, got_rows = int(man.get("row0", 0)), int(man.get("rows", -1))
                         except (TypeError, ValueError) as e:
-                            raise error_cls(
-                                f"hout shard {s_out}: malformed row0/rows in manifest.json ({e})"
-                            ) from None
+                            raise error_cls(f"hout shard {s_out}: malformed row0/rows in manifest.json ({e})") from None
                         if got_r0 != want_r0 or got_rows != (want_r1 - want_r0):
                             raise error_cls(
                                 f"hout shard {s_out}: existing manifest covers row0={got_r0} rows={got_rows} "
@@ -337,8 +315,7 @@ def run_parallel_shard_merge(
                     continue
                 if not is_hout and s_out and sh.get("shard") and "/" in str(sh["shard"]):
                     si_s, sn_s = str(sh["shard"]).split("/", 1)
-                    sf_p = Path(s_out) / f"shard_{si_s}_of_{sn_s}.json"
-                    if sf_p.is_file():
+                    if (sf_p := Path(s_out) / f"shard_{si_s}_of_{sn_s}.json").is_file():
                         try:
                             json.loads(sf_p.read_text(encoding="utf-8"))
                             continue
@@ -348,18 +325,15 @@ def run_parallel_shard_merge(
                 gid = sh.get("gpu")
                 if gid is not None:
                     env_i["CUDA_VISIBLE_DEVICES"] = str(gid)
-                lbl = str(gid) if gid is not None else "cpu/default"
-                procs.append((lbl, sh, _spawn(mod, sh["argv"], extra_env=env_i or None)))
+                procs.append((str(gid) if gid is not None else "cpu/default", sh, _spawn(mod, sh["argv"], extra_env=env_i or None)))
             if merge_mode == MergeMode.FOLLOW_CONSUME and procs:
-                follow_argv = [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"]
-                follow_proc = _spawn(mod, follow_argv, extra_env=extra_env)
+                follow_proc = _spawn(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
             bad_rc = 0
             for lbl, _sh, proc in procs:
                 rc = proc.wait()
                 if rc != 0:
                     print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
-                    if bad_rc == 0:
-                        bad_rc = rc
+                    bad_rc = bad_rc or rc
                     _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
             if bad_rc != 0:
                 return bad_rc
@@ -368,12 +342,8 @@ def run_parallel_shard_merge(
             raise
         if is_hout:
             for sh in wave_shards:
-                s_out = sh.get("out")
-                if s_out:
-                    s_path = Path(s_out)
-                    w_sub = s_path / "work"
-                    if w_sub.is_dir() and (s_path / "manifest.json").is_file():
-                        shutil.rmtree(w_sub, ignore_errors=True)
+                if (s_out := sh.get("out")) and (Path(s_out) / "work").is_dir() and (Path(s_out) / "manifest.json").is_file():
+                    shutil.rmtree(Path(s_out) / "work", ignore_errors=True)
 
     if follow_proc is not None:
         try:
@@ -382,33 +352,23 @@ def run_parallel_shard_merge(
             _term([follow_proc])
             raise
     elif merge_mode == MergeMode.FOLLOW_CONSUME:
-        follow_argv = [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"]
-        merge_rc = _run(mod, follow_argv, extra_env=extra_env)
+        merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
     else:
         merge_rc = _run(mod, merge_argv, extra_env=extra_env)
 
     if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
         assert merge_out_dir is not None
-        merged_res = merge_out_dir.resolve()
-        removed = 0
+        merged_res, removed = merge_out_dir.resolve(), 0
         for wave_shards in waves:
             for sh in wave_shards:
-                s_out = sh.get("out")
-                if not s_out:
-                    continue
-                s_path = Path(s_out)
-                if not s_path.is_dir():
+                if not sh.get("out") or not (s_path := Path(sh["out"])).is_dir():
                     continue
                 s_res = s_path.resolve()
-                if s_res == merged_res or s_res in merged_res.parents:
-                    continue
-                shutil.rmtree(s_path, ignore_errors=True)
-                removed += 1
+                if s_res != merged_res and s_res not in merged_res.parents:
+                    shutil.rmtree(s_path, ignore_errors=True)
+                    removed += 1
         if removed:
-            print(
-                f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}",
-                flush=True,
-            )
+            print(f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}", flush=True)
     return merge_rc
 
 
@@ -423,14 +383,11 @@ def atomic_hash_torch_save(obj: Any, dst_path: Path, *, tmp_path: Path | None = 
     class _HashWriter:
         def __init__(self, fh):
             self._f = fh
-
         def write(self, b):
             h.update(b)
             return self._f.write(b)
-
         def flush(self):
             return self._f.flush()
-
         def tell(self):
             return self._f.tell()
 

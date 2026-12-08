@@ -763,66 +763,30 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
     carry_mult = _extract_loop_carry_mult(cfg, st, n_layers, loop_passes, hc_mult)
 
     return {
-        "model_dir": str(model_dir),
-        "model_settings": st.name if st is not None else None,
-        "settings": st,
-        "config": cfg,
-        "kv_spec": kv_spec,
-        "n_layers": n_layers,
-        "n_apps": n_apps,
-        "hc_mult": hc_mult,
-        "has_history": has_history,
-        "carry_mult": carry_mult,
-        "hidden_size": hidden_size,
-        "is_moe": is_moe,
-        "topk": topk,
-        "n_experts": n_experts,
-        "loop_passes": loop_passes,
-        "total_params": total_params,
+        "model_dir": str(model_dir), "model_settings": st.name if st is not None else None,
+        "settings": st, "config": cfg, "kv_spec": kv_spec, "n_layers": n_layers, "n_apps": n_apps,
+        "hc_mult": hc_mult, "has_history": has_history, "carry_mult": carry_mult,
+        "hidden_size": hidden_size, "is_moe": is_moe, "topk": topk, "n_experts": n_experts,
+        "loop_passes": loop_passes, "total_params": total_params,
         "mapped_params": sum(u.numel for u in units),
         "fixed_text_vram_bytes": fixed_text_vram_bytes,
         "fixed_text_non_head_bytes": fixed_text_non_head_bytes,
-        "replicated_text_vram_bytes": replicated_text_vram_bytes,
-        "embed_shape": embed_shape,
-        "embed_bytes_by_mode": {
-            "int8row": embed_bytes_int8,
-            "exact": embed_bytes_exact,
-        },
-        "lm_head_shape": lm_head_shape,
-        "lm_head_16_aligned": lm_head_16_aligned,
-        "lm_head_default_kind": lm_head_default_kind,
-        "lm_head_key": lm_head_key,
-        "lm_head_unit": lm_head_unit,
-        "lm_head_bytes_plain8": lm_head_bytes_plain8,
-        "tied_embeddings": tied_lm_head_added,
-        "host_table_bytes": host_table_bytes,
-        "has_table": has_table,
-        "table_mode": rules.TABLE_DEFAULT if has_table else None,
-        "has_vision": has_vision,
-        "has_mtp": has_mtp,
-        "vision_bytes_by_mode": {
-            "omit": 0.0,
-            "int8": vision_bytes_int8,
-            "exact": vision_bytes_exact,
-        },
-        "vision_vram_bytes_by_mode": {
-            "omit": 0.0,
-            "int8": vision_vram_bytes_int8,
-            "exact": vision_bytes_exact,
-        },
-        "mtp_bytes_by_mode": {
-            "omit": 0.0,
-            "keep": mtp_bytes_keep,
-        },
-        # Backward-compat alias for callers reading info["fixed_bytes"]
+        "replicated_text_vram_bytes": replicated_text_vram_bytes, "embed_shape": embed_shape,
+        "embed_bytes_by_mode": {"int8row": embed_bytes_int8, "exact": embed_bytes_exact},
+        "lm_head_shape": lm_head_shape, "lm_head_16_aligned": lm_head_16_aligned,
+        "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
+        "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
+        "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
+        "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
+        "has_vision": has_vision, "has_mtp": has_mtp,
+        "vision_bytes_by_mode": {"omit": 0.0, "int8": vision_bytes_int8, "exact": vision_bytes_exact},
+        "vision_vram_bytes_by_mode": {"omit": 0.0, "int8": vision_vram_bytes_int8, "exact": vision_bytes_exact},
+        "mtp_bytes_by_mode": {"omit": 0.0, "keep": mtp_bytes_keep},
         "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_int8,
         "pinned_non16_exact": pinned_non16_exact,
-        "col_sharded_dims": sorted(set(col_sharded_dims)),
-        "row_sharded_dims": sorted(set(row_sharded_dims)),
-        "max_layer_params": max_layer_p,
-        "max_linear_dim": max_linear_dim,
-        "role_params": dict(sorted(role_params.items())),
-        "units": units,
+        "col_sharded_dims": sorted(set(col_sharded_dims)), "row_sharded_dims": sorted(set(row_sharded_dims)),
+        "max_layer_params": max_layer_p, "max_linear_dim": max_linear_dim,
+        "role_params": dict(sorted(role_params.items())), "units": units,
     }
 
 
@@ -1487,113 +1451,56 @@ def _allowed_for_unit(
 
 
 def generate(
-    model_dir: Path,
-    *,
-    bpw: float | None = None,
-    target_gb: float | None = None,
-    vram_gib: float | None = None,
-    uniform_bits: int | float | None = None,
-    cards: int = 1,
-    context_tokens: int = 4096,
-    users: int = 1,
-    kv_dtype: str = "bf16",
-    reserve_gib: float = 2.0,
-    drafter: str | float | None = "none",
-    include_vision_vram: bool = False,
-    vision: str = "int8",
-    mtp: str = "keep",
-    embedding: str = rules.EMBEDDING_DEFAULT,
-    prefer_speed: bool = False,
-    tp_safe: int | None = None,
-    alloc: str = "fast",
-    sensitivity_dir: Path | str | None = None,
-    model_settings: str | None = None,
-    quality: str = "max",
-    per_expert: bool | None = None,
-    per_expert_beta: float = 0.5,
-    per_expert_max_weight: float = 0.7,
-    per_expert_combine: str = "max",
-    allow_lowbit: bool = True,
+    model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
+    vram_gib: float | None = None, uniform_bits: int | float | None = None, cards: int = 1,
+    context_tokens: int = 4096, users: int = 1, kv_dtype: str = "bf16", reserve_gib: float = 2.0,
+    drafter: str | float | None = "none", include_vision_vram: bool = False, vision: str = "int8",
+    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, prefer_speed: bool = False,
+    tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
+    model_settings: str | None = None, quality: str = "max", per_expert: bool | None = None,
+    per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
+    per_expert_combine: str = "max", allow_lowbit: bool = True,
 ) -> dict:
-    """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only.
-
-    Targeting modes (give exactly one of ``bpw``, ``target_gb``, ``vram_gib``, or ``uniform_bits``):
-      - ``vram_gib``: hardware-neutral GPU VRAM budget per card across ``cards`` cards, after KV cache
-        (``context_tokens`` x ``users`` in ``kv_dtype``), per-user fixed state, ``drafter``, and ``reserve_gib``.
-      - ``target_gb``: on-disk total file size cap in GB (1e9 bytes, including vision/MTP per options).
-      - ``bpw``: target average trunk bits per weight in [2.0, 8.0].
-      - ``uniform_bits``: uniform FITQ 1.0 trellis width in ``{2, 2.5, 3, 3.5, 4, 5, 6}`` (no mixed-width DP).
-    """
-    spec_count = sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits))
-    if spec_count != 1:
+    """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
+    if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
-    if vision not in VALID_VISION:
-        raise AutoMapError(f"--vision {vision!r}: expected one of {VALID_VISION}")
-    if mtp not in VALID_MTP:
-        raise AutoMapError(f"--mtp {mtp!r}: expected one of {VALID_MTP}")
-    if embedding not in VALID_EMBEDDING:
-        raise AutoMapError(f"--embedding {embedding!r}: expected one of {VALID_EMBEDDING}")
-    if alloc not in VALID_ALLOC:
-        raise AutoMapError(f"--alloc {alloc!r}: expected one of {VALID_ALLOC}")
+    for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
+                             ("--embedding", embedding, VALID_EMBEDDING), ("--alloc", alloc, VALID_ALLOC)):
+        if val not in valid:
+            raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
     if cards < 1:
         raise AutoMapError(f"--cards {cards}: must be >= 1")
 
     eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else cards)
-
-    norm_uniform_bits: int | float | None = None
-    if uniform_bits is not None:
-        norm_uniform_bits = parse_bits(uniform_bits)
-    if bpw is not None:
-        if isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (2.0 <= float(bpw) <= 8.0):
-            raise AutoMapError(f"--bpw {bpw}: must be a finite number in [2.0, 8.0]")
-    if target_gb is not None:
-        if isinstance(target_gb, bool) or not math.isfinite(float(target_gb)) or float(target_gb) <= 0.0:
-            raise AutoMapError(f"--target-gb {target_gb}: must be a finite positive number")
-    if vram_gib is not None:
-        if isinstance(vram_gib, bool) or not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0.0:
-            raise AutoMapError(f"--vram {vram_gib}: must be a finite positive number")
+    norm_uniform_bits: int | float | None = parse_bits(uniform_bits) if uniform_bits is not None else None
+    if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (2.0 <= float(bpw) <= 8.0)):
+        raise AutoMapError(f"--bpw {bpw}: must be a finite number in [2.0, 8.0]")
+    for flag, val in (("--target-gb", target_gb), ("--vram", vram_gib)):
+        if val is not None and (isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0):
+            raise AutoMapError(f"{flag} {val}: must be a finite positive number")
 
     info = inspect_model(Path(model_dir), model_settings=model_settings)
-    trunk_units: list[AllocUnit] = list(info["units"])
-    lm_head_unit: AllocUnit | None = info["lm_head_unit"]
-    is_moe: bool = info["is_moe"]
-    n_layers: int = info["n_layers"]
-    topk: int = info["topk"]
-    n_experts: int = info["n_experts"]
-    total_params: int = info["total_params"]
-    mapped_params: int = info["mapped_params"]
-    role_params: dict[str, int] = info.get("role_params") or {}
+    trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
+    is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
+    total_params, mapped_params, role_params = info["total_params"], info["mapped_params"], info.get("role_params") or {}
 
     enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
 
     sens_curves: dict[str, dict[str, float]] | None = None
-    route_counts: dict[str, dict[int, list[float]]] | None = None
-    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None
-    expert_errors: dict[str, list[float]] = {}
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
     if norm_uniform_bits is None and alloc == "sensitivity":
         if sensitivity_dir is None:
             raise AutoMapError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
-        sens_curves = _load_sensitivity_costs(
-            Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings")
-        )
-        route_counts = _load_route_counts(sensitivity_dir)
-        routed_energy = _load_routed_energy(sensitivity_dir)
-        expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings"))
+        sens_curves = _load_sensitivity_costs(Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"))
         alloc_source = ALLOCATION_SOURCE_SENS
-        if (
-            lm_head_unit is not None
-            and lm_head_unit.uid in sens_curves
-            and bpw is None
-            and lm_head_unit.out_rows % 16 == 0
-            and lm_head_unit.in_dim % 16 == 0
-        ):
-            head_in_solver = True
-    elif sensitivity_dir is not None:
-        route_counts = _load_route_counts(sensitivity_dir)
-        routed_energy = _load_routed_energy(sensitivity_dir)
-        expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings"))
+        head_in_solver = bool(
+            lm_head_unit is not None and lm_head_unit.uid in sens_curves and bpw is None
+            and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
+        )
+    route_counts = _load_route_counts(sensitivity_dir) if sensitivity_dir is not None else None
+    routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
+    expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
 
     if per_expert is True and not is_moe:
         raise AutoMapError("--per-expert is only supported on MoE models")
@@ -1878,51 +1785,25 @@ def generate(
     predicted_trunk_bpw = (mapped_payload * 8.0) / float(mapped_params)
     predicted_total_bpw = (predicted_disk_bytes * 8.0) / float(kept_total_params)
 
-    # Full serving VRAM breakdown using memory.py (single source of truth!)
     serving_vram = mem.estimate_serving_vram(
-        text_weights_bytes=text_weights_bytes,
-        replicated_text_weights_bytes=replicated_text_bytes,
-        vision_bytes=vis_disk_bytes,
-        vision_vram_bytes=vis_vram_bytes,
-        include_vision_vram=include_vision_vram,
-        kv_spec=info["kv_spec"],
-        context_tokens=context_tokens,
-        users=users,
-        kv_dtype=kv_dtype,
-        cards=cards,
-        vram_per_card_gib=vram_gib,
-        reserve_gib=reserve_gib,
-        drafter=drafter,
-        hidden_size=info["hidden_size"],
+        text_weights_bytes=text_weights_bytes, replicated_text_weights_bytes=replicated_text_bytes,
+        vision_bytes=vis_disk_bytes, vision_vram_bytes=vis_vram_bytes, include_vision_vram=include_vision_vram,
+        kv_spec=info["kv_spec"], context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+        cards=cards, vram_per_card_gib=vram_gib, reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
     )
 
-    # Native TP compatibility under eff_tp_safe (matches settings.recipe['rot_in_max'/'rot_out_max'] / driver.py & fitq verify!)
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
-    rot_in_max_cfg = rec_cfg.get("rot_in_max")
-    rot_out_max_cfg = rec_cfg.get("rot_out_max", 128)
-    col_sharded_pairs = [
-        (k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=rot_in_max_cfg))
-        for k in info["col_sharded_dims"]
-    ]
-    row_sharded_pairs = [
-        (n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg))
-        for n_out in info.get("row_sharded_dims", [])
-    ]
-    native_tp = native_tp_compatibility(col_sharded_pairs, row_sharded=row_sharded_pairs)
+    rot_in_max_cfg, rot_out_max_cfg = rec_cfg.get("rot_in_max"), rec_cfg.get("rot_out_max", 128)
+    native_tp = native_tp_compatibility(
+        [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=rot_in_max_cfg)) for k in info["col_sharded_dims"]],
+        row_sharded=[(n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n_out in info.get("row_sharded_dims", [])],
+    )
 
-    # Upfront conversion-time RAM/VRAM/scratch estimate (D4, including n_apps/carry_mult for looped & hc_mult for hyper-conn)
     conv_est = mem.estimate_conversion_resources(
-        n_layers=info["n_layers"],
-        hidden_size=info["hidden_size"],
-        max_layer_params=info["max_layer_params"],
-        max_linear_dim=info["max_linear_dim"],
-        is_moe=is_moe,
-        quality=quality,
-        total_params=total_params,
-        n_apps=info.get("n_apps"),
-        hc_mult=int(info.get("hc_mult") or 1),
-        carry_mult=info.get("carry_mult"),
+        n_layers=info["n_layers"], hidden_size=info["hidden_size"], max_layer_params=info["max_layer_params"],
+        max_linear_dim=info["max_linear_dim"], is_moe=is_moe, quality=quality, total_params=total_params,
+        n_apps=info.get("n_apps"), hc_mult=int(info.get("hc_mult") or 1), carry_mult=info.get("carry_mult"),
         has_history=bool(info.get("has_history", False)),
     )
 

@@ -32,23 +32,27 @@ _CGROUP_V1_LIM_PATH = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 _CGROUP_V1_USE_PATH = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
 
 
+def _cgroup_headroom(lim_p: Path, cur_p: Path) -> int | None:
+    try:
+        if lim_p.is_file() and cur_p.is_file():
+            raw_lim, raw_cur = lim_p.read_text(encoding="utf-8").strip(), cur_p.read_text(encoding="utf-8").strip()
+            if raw_lim.isdigit() and raw_cur.isdigit():
+                lim, cur = int(raw_lim), int(raw_cur)
+                if 0 < lim < (1 << 60):
+                    return max(0, lim - cur)
+    except OSError:
+        pass
+    return None
+
+
 def available_host_ram_bytes(
-    *,
-    meminfo_path: Path | None = None,
-    cgroup_v2_max: Path | None = None,
-    cgroup_v2_cur: Path | None = None,
-    cgroup_v1_lim: Path | None = None,
-    cgroup_v1_use: Path | None = None,
-    fallback: int | None = 8 * (1 << 30),
+    *, meminfo_path: Path | None = None, cgroup_v2_max: Path | None = None,
+    cgroup_v2_cur: Path | None = None, cgroup_v1_lim: Path | None = None,
+    cgroup_v1_use: Path | None = None, fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
 ) -> int | None:
     """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom)."""
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
-    v2_max_p = _CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max)
-    v2_cur_p = _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)
-    v1_lim_p = _CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim)
-    v1_use_p = _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)
-
     candidates: list[int] = []
     try:
         if mi_p.is_file():
@@ -60,29 +64,14 @@ def available_host_ram_bytes(
                     break
     except OSError:
         pass
-
-    try:
-        if v2_max_p.is_file() and v2_cur_p.is_file():
-            raw_max = v2_max_p.read_text(encoding="utf-8").strip()
-            raw_cur = v2_cur_p.read_text(encoding="utf-8").strip()
-            if raw_max.isdigit() and raw_cur.isdigit():
-                lim, cur = int(raw_max), int(raw_cur)
-                if 0 < lim < (1 << 60):
-                    candidates.append(max(0, lim - cur))
-    except OSError:
-        pass
-
-    try:
-        if v1_lim_p.is_file() and v1_use_p.is_file():
-            raw_lim = v1_lim_p.read_text(encoding="utf-8").strip()
-            raw_use = v1_use_p.read_text(encoding="utf-8").strip()
-            if raw_lim.isdigit() and raw_use.isdigit():
-                lim, use = int(raw_lim), int(raw_use)
-                if 0 < lim < (1 << 60):
-                    candidates.append(max(0, lim - use))
-    except OSError:
-        pass
-
+    for lp, cp in (
+        (_CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max),
+         _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)),
+        (_CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim),
+         _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)),
+    ):
+        if (hr := _cgroup_headroom(lp, cp)) is not None:
+            candidates.append(hr)
     if not candidates and use_sysconf_fallback:
         try:
             avail = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))
@@ -90,10 +79,7 @@ def available_host_ram_bytes(
                 candidates.append(avail)
         except (AttributeError, OSError, ValueError):
             pass
-
-    if not candidates:
-        return fallback
-    return min(candidates)
+    return min(candidates) if candidates else fallback
 
 
 def free_vram_bytes(dev: torch.device | None) -> int:
@@ -189,18 +175,11 @@ class LayerPrefetcher:
     """
 
     def __init__(
-        self,
-        arch,
-        *,
-        dev: torch.device | None = None,
-        raw_cache_cap_bytes: int = 0,
-        priority_layers: set[int] | None = None,
-        vram_reserve_gib: float = 18.0,
-        read_threads: int = 0,
-        thread_prefix: str = "fitq-prefetch",
+        self, arch, *, dev: torch.device | None = None, raw_cache_cap_bytes: int = 0,
+        priority_layers: set[int] | None = None, vram_reserve_gib: float = 18.0,
+        read_threads: int = 0, thread_prefix: str = "fitq-prefetch",
     ):
-        self.arch = arch
-        self.enabled = hasattr(arch, "read_layer")
+        self.arch, self.enabled = arch, hasattr(arch, "read_layer")
         self._dev = dev
         self._dev_is_cuda = dev is not None and dev.type == "cuda"
         self._raw_cap = max(0, int(raw_cache_cap_bytes))
@@ -211,22 +190,18 @@ class LayerPrefetcher:
         self._raw_bytes = 0
         self._own_read_pool: ThreadPoolExecutor | None = None
         if self.enabled and read_threads > 1 and getattr(arch, "read_pool", None) is None:
-            self._own_read_pool = ThreadPoolExecutor(
-                max_workers=int(read_threads), thread_name_prefix=f"{thread_prefix}-ck"
-            )
+            self._own_read_pool = ThreadPoolExecutor(max_workers=int(read_threads), thread_name_prefix=f"{thread_prefix}-ck")
             arch.read_pool = self._own_read_pool
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
         self._fut: dict[int, Any] = {}
 
     @staticmethod
     def _raw_nbytes(raw: dict) -> int:
-        total = 0
-        for v in raw.values():
-            if isinstance(v, torch.Tensor):
-                total += int(v.numel()) * int(v.element_size())
-            elif hasattr(v, "nbytes"):
-                total += int(v.nbytes)
-        return total
+        return sum(
+            int(v.numel()) * int(v.element_size()) if isinstance(v, torch.Tensor)
+            else (int(v.nbytes) if hasattr(v, "nbytes") else 0)
+            for v in raw.values()
+        )
 
     def _is_cached(self, l: int) -> bool:
         return (l in self._vram_cache) or (l in self._raw_cache)
@@ -236,28 +211,19 @@ class LayerPrefetcher:
             return
         nb = self._raw_nbytes(raw)
         is_prio = (not self._priority) or (l in self._priority)
-        if (
-            is_prio
-            and self._dev_is_cuda
-            and self._dev is not None
-            and nb > 0
-            and getattr(self.arch, "offload_experts", "auto") != "always"
-        ):
-            if nb <= vram_budget_bytes(self._dev, reserve_gib=self._vram_reserve_gib):
-                try:
-                    self._vram_cache[l] = {
-                        k: (v.to(self._dev) if isinstance(v, torch.Tensor) else v)
-                        for k, v in raw.items()
-                    }
-                    return
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
+        if (is_prio and self._dev_is_cuda and self._dev is not None and nb > 0
+                and getattr(self.arch, "offload_experts", "auto") != "always"
+                and nb <= vram_budget_bytes(self._dev, reserve_gib=self._vram_reserve_gib)):
+            try:
+                self._vram_cache[l] = {k: (v.to(self._dev) if isinstance(v, torch.Tensor) else v) for k, v in raw.items()}
+                return
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
         if nb > self._raw_cap:
             return
         if is_prio and self._raw_bytes + nb > self._raw_cap:
             for k in [k for k in list(self._raw_cache) if k not in self._priority]:
-                evicted = self._raw_cache.pop(k)
-                self._raw_bytes = max(0, self._raw_bytes - self._raw_nbytes(evicted))
+                self._raw_bytes = max(0, self._raw_bytes - self._raw_nbytes(self._raw_cache.pop(k)))
                 if self._raw_bytes + nb <= self._raw_cap:
                     break
         if self._raw_bytes + nb <= self._raw_cap:
@@ -265,13 +231,10 @@ class LayerPrefetcher:
             self._raw_bytes += nb
 
     def _raw_for_build(self, raw: dict) -> dict:
-        out: dict = {}
-        for k, v in raw.items():
-            if isinstance(v, torch.Tensor) and (self._dev is None or same_device(v.device, self._dev)):
-                out[k] = v.clone()
-            else:
-                out[k] = v
-        return out
+        return {
+            k: (v.clone() if isinstance(v, torch.Tensor) and (self._dev is None or same_device(v.device, self._dev)) else v)
+            for k, v in raw.items()
+        }
 
     def prefetch(self, nxt: int | None) -> None:
         if not self.enabled or nxt is None or nxt in self._fut or self._is_cached(nxt):
@@ -287,25 +250,17 @@ class LayerPrefetcher:
             cached = self._raw_cache.get(l)
         if cached is not None:
             raw = self._raw_for_build(cached)
-            for k in list(self._fut):
-                if k != nxt:
-                    self._fut.pop(k).cancel()
-            if nxt is not None:
-                self.prefetch(nxt)
-            return self.arch.build_layer(l, raw)
-        f = self._fut.pop(l, None)
-        if f is not None:
-            raw = f.result()
-        elif self._raw_cap > 0:
-            raw = self.arch.read_layer(l, getattr(self.arch, "read_pool", None))
         else:
-            raw = None
-        if raw is not None:
-            self._maybe_cache(l, raw)
-            if l in self._vram_cache:
-                raw = self._raw_for_build(self._vram_cache[l])
-            elif l in self._raw_cache:
-                raw = self._raw_for_build(raw)
+            f = self._fut.pop(l, None)
+            raw = f.result() if f is not None else (
+                self.arch.read_layer(l, getattr(self.arch, "read_pool", None)) if self._raw_cap > 0 else None
+            )
+            if raw is not None:
+                self._maybe_cache(l, raw)
+                if l in self._vram_cache:
+                    raw = self._raw_for_build(self._vram_cache[l])
+                elif l in self._raw_cache:
+                    raw = self._raw_for_build(raw)
         for k in list(self._fut):
             if k != nxt:
                 self._fut.pop(k).cancel()

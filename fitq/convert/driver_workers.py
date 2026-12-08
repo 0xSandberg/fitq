@@ -46,21 +46,14 @@ class ChunkStore:
     """Resumable per-step part store (``<work>/layers/<name>.parts/<key>.pt`` + encoder counts)."""
 
     def __init__(
-        self,
-        name: str,
-        *,
-        work: Path,
-        budget_min: float | None = None,
-        t0: float = 0.0,
-        log: Callable[[str], None] = print,
-        on_active: Callable[[], None] | None = None,
+        self, name: str, *, work: Path, budget_min: float | None = None,
+        t0: float = 0.0, log: Callable[[str], None] = print, on_active: Callable[[], None] | None = None,
     ):
         self.dir = work / "layers" / f"{name}.parts"
         self.dir.mkdir(exist_ok=True)
         self.budget_min, self.t0, self.log, self._on_active = budget_min, t0, log, on_active
         self.secs: list[float] = []
-        self.t = time.time()
-        self.c0: dict | None = None
+        self.t, self.c0 = time.time(), None
 
     def load(self, key: str):
         p = self.dir / f"{key}.pt"
@@ -337,27 +330,10 @@ class CaptureShardCoordinator:
     """Multi-GPU ``--capture-shards K > 1`` coordinator for forward capture and ``comp_advance`` slices."""
 
     def __init__(
-        self,
-        *,
-        a,
-        arch,
-        dev: str,
-        work: Path,
-        tdir: Path,
-        capd: Path,
-        sig: str,
-        todo: set[int],
-        streams: dict,
-        emb_q: dict,
-        up_on: bool,
-        t0: float,
-        log: Callable[[str], None],
-        worker_active: Callable[[], None],
-        comp_input: Callable,
-        comp_advance_rows: Callable,
-        apply_layer_dense_records: Callable,
-        upstream_report: Callable,
-        resolve_cover_stop_at: Callable,
+        self, *, a, arch, dev: str, work: Path, tdir: Path, capd: Path, sig: str, todo: set[int],
+        streams: dict, emb_q: dict, up_on: bool, t0: float, log: Callable[[str], None],
+        worker_active: Callable[[], None], comp_input: Callable, comp_advance_rows: Callable,
+        apply_layer_dense_records: Callable, upstream_report: Callable, resolve_cover_stop_at: Callable,
     ):
         self.a, self.arch, self.dev = a, arch, dev
         self.work, self.capd, self.sig, self.todo = work, capd, sig, todo
@@ -366,14 +342,17 @@ class CaptureShardCoordinator:
         self.comp_input, self.comp_advance_rows = comp_input, comp_advance_rows
         self.apply_layer_dense_records, self.upstream_report = apply_layer_dense_records, upstream_report
         self.resolve_cover_stop_at = resolve_cover_stop_at
-        self.enabled = a.capture_shards > 1
-        self.shard_root = tdir / "capshard"
+        self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
+
+    @staticmethod
+    def _drop_accum_dir(d: Path) -> None:
+        capshard.cleanup_accum(d)
+        shutil.rmtree(d, ignore_errors=True)
 
     def cleanup_active_accums(self) -> None:
         for ad in list(self._active_accum_dirs):
-            capshard.cleanup_accum(ad)
-            shutil.rmtree(ad, ignore_errors=True)
+            self._drop_accum_dir(ad)
             self._active_accum_dirs.discard(ad)
 
     def card_lock(self):
@@ -693,30 +672,10 @@ class WorkerCoordinator:
     """Owns worker layer caching, ``work_layer``, ``work_dense_shards``, and the ``--worker`` main loop."""
 
     def __init__(
-        self,
-        *,
-        a,
-        arch,
-        st,
-        ctx,
-        hsrc,
-        dev: str,
-        work: Path,
-        tdir: Path,
-        capd: Path,
-        sig: str,
-        todo: set[int],
-        last_app: int,
-        ends_too: bool,
-        mtp_choice,
-        head_choice,
-        clock,
-        t0: float,
-        log: Callable[[str], None],
-        worker_active: Callable[[], None],
-        shared_store_cls: Callable,
-        dense_part_fn: Callable,
-        cap_coord: CaptureShardCoordinator,
+        self, *, a, arch, st, ctx, hsrc, dev: str, work: Path, tdir: Path, capd: Path, sig: str,
+        todo: set[int], last_app: int, ends_too: bool, mtp_choice, head_choice, clock, t0: float,
+        log: Callable[[str], None], worker_active: Callable[[], None], shared_store_cls: Callable,
+        dense_part_fn: Callable, cap_coord: CaptureShardCoordinator,
         lead_gate_fn: Callable[[], bool] | None = None,
     ):
         self.a, self.arch, self.st, self.ctx, self.hsrc = a, arch, st, ctx, hsrc
@@ -727,6 +686,9 @@ class WorkerCoordinator:
         self.shared_store_cls, self.dense_part_fn = shared_store_cls, dense_part_fn
         self.cap_coord, self.lead_gate_fn = cap_coord, lead_gate_fn
         self._cache: dict = {"layer_idx": None, "layer": None}
+
+    def _acquire_layer(self, layer_idx: int):
+        return self.get_layer(layer_idx) if self.a.worker else self.arch.build_layer(layer_idx)
 
     def clear_layer(self) -> None:
         if self._cache["layer"] is not None:

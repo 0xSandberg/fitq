@@ -323,49 +323,44 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         )
 
 
-def _build_hout_waves_plan(
-    *,
-    work_dir: Path,
-    hout_dir: Path,
-    model_dir: Path,
-    effective_text_dir: Path,
-    gpus: list[str],
-    stage_device: str,
-    threads: int,
-    hout_row_chunk: str,
-    hout_rows: int | None,
-    n_est_rows: int,
-    n_apps: int,
-    seq_len: int,
-    hidden_size: int,
-    hc_mult: int,
-    is_looped: bool,
-    model_settings: str | None,
-    has_history: bool = False,
-    carry_mult: int | None = None,
-    segment: int = 1,
-    free_bytes_override: int | None = None,
-    defer_disk_error: bool = False,
-    offload_argv: list[str] | None = None,
-) -> dict | None:
-    """Build disk-bounded sequential multi-wave ``hout`` plan (Live Bug #2).
+def _hout_cmd(
+    model_dir: Path, text_dir: Path, out_dir: Path, device: str, threads: int,
+    hout_row_chunk: str, hout_rows: int | None, model_settings: str | None,
+    offload_argv: list[str] | None = None, extra: list[str] | None = None,
+) -> list[str]:
+    argv = [
+        "--model", str(model_dir), "--text", str(text_dir), "--out", str(out_dir),
+        "--device", device, "--threads", str(threads),
+        "--experts", "off", "--sums", "split", "--row-chunk", hout_row_chunk,
+        "--segment", "auto", "--max-minutes", "0",
+    ]
+    if extra:
+        argv += extra
+    if hout_rows is not None:
+        argv += ["--rows", str(hout_rows)]
+    if model_settings:
+        argv += ["--model-settings", model_settings]
+    if offload_argv:
+        argv += list(offload_argv)
+    return argv
 
-    Whenever ``hout_row_chunk == 'off'`` (always on looped models, or non-looped ``--row-chunk off``)
-    and ``total_scratch > 0.55 * free_disk``, partitions ``n_est_rows`` into sequential waves of
-    parallel shards (each wave bounded to ``<= 0.50 * free_disk``) so transient ``work/`` files are
-    deleted between waves before a single final ``--merge`` over all shard outputs!
-    Returns ``None`` when 1 wave x <=1 GPU suffices (single-process ``hout``).
-    """
+
+def _build_hout_waves_plan(
+    *, work_dir: Path, hout_dir: Path, model_dir: Path, effective_text_dir: Path,
+    gpus: list[str], stage_device: str, threads: int, hout_row_chunk: str,
+    hout_rows: int | None, n_est_rows: int, n_apps: int, seq_len: int, hidden_size: int,
+    hc_mult: int, is_looped: bool, model_settings: str | None, has_history: bool = False,
+    carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
+    defer_disk_error: bool = False, offload_argv: list[str] | None = None,
+) -> dict | None:
+    """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
-    n_waves = 1
-    wave_spans: list[tuple[int, int]] = [(0, n_rows_i)]
-    deferred_err: str | None = None
+    n_waves, wave_spans, deferred_err = 1, [(0, n_rows_i)], None
 
     if hout_row_chunk == "off":
         per_row_b = _hout_scratch_per_row_bytes(
-            n_apps=n_apps, seq_len=seq_len, hidden_size=hidden_size,
-            hc_mult=hc_mult, is_looped=is_looped, has_history=has_history,
-            carry_mult=carry_mult, segment=segment,
+            n_apps=n_apps, seq_len=seq_len, hidden_size=hidden_size, hc_mult=hc_mult,
+            is_looped=is_looped, has_history=has_history, carry_mult=carry_mult, segment=segment,
         )
         free_b = _free_disk_bytes(work_dir) if free_bytes_override is None else int(free_bytes_override)
         if free_b is not None:
@@ -378,26 +373,18 @@ def _build_hout_waves_plan(
                     deferred_err = msg
                 else:
                     raise QuantizeError(msg)
-            else:
-                total_b = per_row_b * n_rows_i
-                if total_b > int(0.55 * free_b):
-                    max_wave_rows = max(1, int(0.50 * free_b) // per_row_b)
-                    n_waves = max(1, int(math.ceil(n_rows_i / float(max_wave_rows))))
-                    wave_spans = compute_row_ranges(n_rows_i, n_waves)
+            elif per_row_b * n_rows_i > int(0.55 * free_b):
+                max_wave_rows = max(1, int(0.50 * free_b) // per_row_b)
+                n_waves = max(1, int(math.ceil(n_rows_i / float(max_wave_rows))))
+                wave_spans = compute_row_ranges(n_rows_i, n_waves)
 
     if deferred_err is not None:
         return {"mode": "deferred_disk_error", "error": deferred_err}
-
     if n_waves == 1 and len(gpus) <= 1:
         return None
 
     n_parallel = max(1, len(gpus))
-    waves: list[list[dict]] = []
-    flat_shards: list[dict] = []
-    shard_dirs: list[str] = []
-    used_gpus_set: list[str] = []
-    global_idx = 0
-
+    waves, flat_shards, shard_dirs, used_gpus_set, global_idx = [], [], [], [], 0
     for w_idx, (wr0, wr1) in enumerate(wave_spans):
         w_count = wr1 - wr0
         sub_spans = compute_row_ranges(w_count, min(n_parallel, w_count))
@@ -410,44 +397,17 @@ def _build_hout_waves_plan(
             sdir = work_dir / f"hout_shard_{global_idx}"
             global_idx += 1
             shard_dirs.append(str(sdir))
-            s_argv = [
-                "--model", str(model_dir),
-                "--text", str(effective_text_dir),
-                "--out", str(sdir),
-                "--device", "cuda:0" if gid is not None else stage_device,
-                "--threads", str(threads),
-                "--experts", "off",
-                "--sums", "split",
-                "--row-chunk", hout_row_chunk,
-                "--segment", "auto",
-                "--max-minutes", "0",
-                "--row-range", f"{r0}:{r1}",
-            ]
-            if hout_row_chunk == "auto":
-                s_argv += ["--mem-divisor", str(len(sub_spans))]
-            if hout_rows is not None:
-                s_argv += ["--rows", str(hout_rows)]
-            if model_settings:
-                s_argv += ["--model-settings", model_settings]
-            if offload_argv:
-                s_argv += list(offload_argv)
-            sh_spec: dict = {
-                "gpu": gid,
-                "row_range": f"{r0}:{r1}",
-                "out": str(sdir),
-                "wave": w_idx,
-                "argv": s_argv,
+            extra = ["--row-range", f"{r0}:{r1}"] + (["--mem-divisor", str(len(sub_spans))] if hout_row_chunk == "auto" else [])
+            sh_spec = {
+                "gpu": gid, "row_range": f"{r0}:{r1}", "out": str(sdir), "wave": w_idx,
+                "argv": _hout_cmd(model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
+                                  threads, hout_row_chunk, hout_rows, model_settings, offload_argv, extra),
             }
             wave_shards.append(sh_spec)
             flat_shards.append(sh_spec)
         waves.append(wave_shards)
 
-    merge_argv = [
-        "--model", str(model_dir),
-        "--text", str(effective_text_dir),
-        "--out", str(hout_dir),
-        "--threads", str(threads),
-    ]
+    merge_argv = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(hout_dir), "--threads", str(threads)]
     if hout_rows is not None:
         merge_argv += ["--rows", str(hout_rows)]
     if model_settings:
@@ -455,31 +415,15 @@ def _build_hout_waves_plan(
     merge_argv += ["--merge", *shard_dirs]
 
     return {
-        "mode": "row_range_merge",
-        "gpus": used_gpus_set,
-        "n_waves": len(waves),
-        "waves": waves,
-        "shards": flat_shards,
-        "merge_argv": merge_argv,
+        "mode": "row_range_merge", "gpus": used_gpus_set, "n_waves": len(waves),
+        "waves": waves, "shards": flat_shards, "merge_argv": merge_argv,
         "wave_plan_params": {
-            "work_dir": str(work_dir),
-            "hout_dir": str(hout_dir),
-            "model_dir": str(model_dir),
-            "effective_text_dir": str(effective_text_dir),
-            "all_gpus": list(gpus),
-            "stage_device": stage_device,
-            "threads": int(threads),
-            "hout_row_chunk": hout_row_chunk,
-            "n_apps": int(n_apps),
-            "seq_len": int(seq_len),
-            "hidden_size": int(hidden_size),
-            "hc_mult": int(hc_mult),
-            "has_history": bool(has_history),
-            "carry_mult": carry_mult,
-            "segment": int(max(1, segment)),
-            "is_looped": bool(is_looped),
-            "model_settings": model_settings,
-            "offload_argv": list(offload_argv or ()),
+            "work_dir": str(work_dir), "hout_dir": str(hout_dir), "model_dir": str(model_dir),
+            "effective_text_dir": str(effective_text_dir), "all_gpus": list(gpus), "stage_device": stage_device,
+            "threads": int(threads), "hout_row_chunk": hout_row_chunk, "n_apps": int(n_apps),
+            "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
+            "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
+            "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
         },
     }
 
@@ -770,108 +714,47 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
-        sens_route_arg = ["--route-rows", "auto"]
-        sens_argv = [
-            "--model", str(model_dir),
-            "--text", str(effective_text_dir),
-            "--out", str(sens_dir),
-            "--device", stage_device,
-            *sens_route_arg,
-        ]
-        if opts["model_settings"]:
-            sens_argv += ["--model-settings", opts["model_settings"]]
-        if offload_argv:
-            sens_argv += offload_argv
-        sens_stage: dict = {
-            "name": "sensitivity",
-            "module": "fitq.budget.auto_sensitivity",
-            "argv": sens_argv,
-        }
+        def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
+            cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
+                   "--device", dev_s, *(extra or ()), "--route-rows", "auto"]
+            if opts["model_settings"]:
+                cmd += ["--model-settings", opts["model_settings"]]
+            return cmd + list(offload_argv)
+
+        sens_stage: dict = {"name": "sensitivity", "module": "fitq.budget.auto_sensitivity", "argv": _sens_cmd(sens_dir, stage_device)}
         if len(gpus) > 1:
             n_g = len(gpus)
             clean_cache_dir = sens_dir / "clean_cache"
-            clean_argv = [
-                "--model", str(model_dir),
-                "--text", str(effective_text_dir),
-                "--out", str(sens_dir),
-                "--device", "cuda:0",
-                "--clean-cache", str(clean_cache_dir),
-                "--clean-only",
-                *sens_route_arg,
-            ]
-            if opts["model_settings"]:
-                clean_argv += ["--model-settings", opts["model_settings"]]
-            if offload_argv:
-                clean_argv += offload_argv
-            shard_specs = []
-            shard_dirs = []
+            shard_specs, shard_dirs = [], []
             for idx_g, gid in enumerate(gpus):
                 sdir = sens_dir / f"shard_{idx_g}"
                 shard_dirs.append(str(sdir))
-                s_argv = [
-                    "--model", str(model_dir),
-                    "--text", str(effective_text_dir),
-                    "--out", str(sdir),
-                    "--device", "cuda:0",
-                    "--shard", f"{idx_g}/{n_g}",
-                    "--clean-cache", str(clean_cache_dir),
-                    *sens_route_arg,
-                ]
-                if opts["model_settings"]:
-                    s_argv += ["--model-settings", opts["model_settings"]]
-                if offload_argv:
-                    s_argv += offload_argv
-                shard_specs.append({"gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}", "argv": s_argv})
+                shard_specs.append({
+                    "gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}",
+                    "argv": _sens_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}", "--clean-cache", str(clean_cache_dir)]),
+                })
             sens_stage["multi_gpu"] = {
-                "mode": "shard_merge",
-                "gpus": list(gpus),
-                "clean_cache_dir": str(clean_cache_dir),
-                "clean_argv": clean_argv,
-                "shards": shard_specs,
-                "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
+                "mode": "shard_merge", "gpus": list(gpus), "clean_cache_dir": str(clean_cache_dir),
+                "clean_argv": _sens_cmd(sens_dir, "cuda:0", ["--clean-cache", str(clean_cache_dir), "--clean-only"]),
+                "shards": shard_specs, "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
             }
         stages.append(sens_stage)
 
         plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
         effective_width_map = str(plan_map_out)
+        pm_bpw = opts["bpw"] if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None) else 4.0
         plan_map_cfg = {
-            "model": str(model_dir),
-            "sensitivity_dir": str(sens_dir),
-            "out_map": str(plan_map_out),
-            "out_result": str(work_dir / "plan_map_result.json"),
-            "bpw": opts["bpw"] if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None) else 4.0,
-            "target_gb": opts["target_gb"],
-            "vram_gib": opts["vram_gib"],
-            "cards": opts["cards"],
-            "context_tokens": opts["context_tokens"],
-            "users": opts["users"],
-            "kv_dtype": opts["kv_dtype"],
-            "reserve_gib": opts["reserve_gib"],
-            "drafter": opts["drafter"],
-            "include_vision_vram": opts["include_vision_vram"],
-            "vision": opts["vision"],
-            "mtp": opts["mtp"],
-            "embedding": opts["embedding"],
-            "prefer_speed": opts["prefer_speed"],
-            "tp_safe": opts["tp_safe"],
-            "model_settings": opts["model_settings"],
-            "quality": quality,
-            "per_expert": per_expert_opt,
-            "allow_lowbit": bool(a.allow_lowbit),
+            **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=bool(a.allow_lowbit)),
+            "model": str(model_dir), "out_map": str(plan_map_out),
+            "out_result": str(work_dir / "plan_map_result.json"), "per_expert": per_expert_opt,
         }
+        plan_map_cfg.pop("alloc", None)
         stages.append({
-            "name": "plan_map",
-            "module": "fitq.budget.automap",
-            "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)],
-            "config": plan_map_cfg,
+            "name": "plan_map", "module": "fitq.budget.automap",
+            "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)], "config": plan_map_cfg,
         })
 
     # Stage 1: H_out statistics (skipped on --quality fast or when precomputed --hout is provided)
-    # P0-1: ALWAYS pass --rows <base_rows> when known so MoE auto-coverage never mismatches driver.py!
-    # R6: Prefer --row-chunk off --segment auto when disk space suffices (avoids segment=1 model-read thrashing);
-    #     under multi-GPU auto chunking pass --mem-divisor len(gpus) so N shards never oversubscribe /dev/shm!
-    # R7: Pass --max-minutes 0 so hout never hits the 45-min default timeout and kills sibling shards!
-    # B3: Use --sums split (exact BF16 hi+lo split tensor cores on CUDA; matched by driver --hout-sums split).
     hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
     hout_built_here = rounding_mode == "twosided" and a.hout is None
     n_est_rows = hout_rows if hout_rows is not None else eff_calib_rows
@@ -882,69 +765,28 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     has_history = bool(info.get("has_history", False))
     carry_mult = info.get("carry_mult")
     if hout_built_here:
+        h_dim_i = int(info.get("hidden_size") or 4096)
         est_hout_seg = _estimate_hout_segment(
-            n_layers=n_layers_i,
-            hidden_size=int(info.get("hidden_size") or 4096),
-            total_params=int(total_params or 0),
-            is_looped=is_looped,
-            has_history=has_history,
-            gpus=gpus,
-            stage_device=stage_device,
+            n_layers=n_layers_i, hidden_size=h_dim_i, total_params=int(total_params or 0),
+            is_looped=is_looped, has_history=has_history, gpus=gpus, stage_device=stage_device,
         )
         hout_row_chunk = _select_hout_row_chunk(
-            work_dir,
-            n_layers=n_layers_i,
-            hidden_size=int(info.get("hidden_size") or 4096),
-            n_rows=n_est_rows,
-            seq_len=eff_seq_len,
-            is_looped=is_looped,
-            has_history=has_history,
-            hc_mult=hc_mult,
-            carry_mult=carry_mult,
-            n_apps=n_apps_i,
-            segment=est_hout_seg,
+            work_dir, n_layers=n_layers_i, hidden_size=h_dim_i, n_rows=n_est_rows, seq_len=eff_seq_len,
+            is_looped=is_looped, has_history=has_history, hc_mult=hc_mult, carry_mult=carry_mult,
+            n_apps=n_apps_i, segment=est_hout_seg,
         )
-        hout_argv = [
-            "--model", str(model_dir),
-            "--text", str(effective_text_dir),
-            "--out", str(hout_dir),
-            "--device", stage_device,
-            "--threads", str(a.threads),
-            "--experts", "off",
-            "--sums", "split",
-            "--row-chunk", hout_row_chunk,
-            "--segment", "auto",
-            "--max-minutes", "0",
-        ]
-        if hout_rows is not None:
-            hout_argv += ["--rows", str(hout_rows)]
-        if opts["model_settings"]:
-            hout_argv += ["--model-settings", opts["model_settings"]]
-        if offload_argv:
-            hout_argv += offload_argv
+        hout_argv = _hout_cmd(
+            model_dir, effective_text_dir, hout_dir, stage_device, int(a.threads),
+            hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
+        )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
-        defer_hout_disk = (not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file()
         mg_hout = _build_hout_waves_plan(
-            work_dir=work_dir,
-            hout_dir=hout_dir,
-            model_dir=model_dir,
-            effective_text_dir=effective_text_dir,
-            gpus=gpus,
-            stage_device=stage_device,
-            threads=int(a.threads),
-            hout_row_chunk=hout_row_chunk,
-            hout_rows=hout_rows,
-            n_est_rows=n_est_rows,
-            n_apps=n_apps_i,
-            seq_len=eff_seq_len,
-            hidden_size=int(info.get("hidden_size") or 4096),
-            hc_mult=hc_mult,
-            is_looped=is_looped,
-            model_settings=opts["model_settings"],
-            has_history=has_history,
-            carry_mult=carry_mult,
-            segment=est_hout_seg,
-            defer_disk_error=defer_hout_disk,
+            work_dir=work_dir, hout_dir=hout_dir, model_dir=model_dir, effective_text_dir=effective_text_dir,
+            gpus=gpus, stage_device=stage_device, threads=int(a.threads), hout_row_chunk=hout_row_chunk,
+            hout_rows=hout_rows, n_est_rows=n_est_rows, n_apps=n_apps_i, seq_len=eff_seq_len,
+            hidden_size=h_dim_i, hc_mult=hc_mult, is_looped=is_looped, model_settings=opts["model_settings"],
+            has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
+            defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
         )
         if mg_hout is not None:
@@ -955,36 +797,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         stages.append(hout_stage)
 
     # Stage 2: FITQ 1.0 conversion
-    # P1-2: ALWAYS pass --keep-work to driver so verify runs BEFORE work_dir cleanup!
-    # R3: Pass --quality-rows 0 whenever no --check-text is provided (avoids redundant safetensors reloads + qbytes_cpu!).
-    # R4: Pass --capture-spill on non-looped MoE models (multi-GB RAM savings + avoids worker stalls!).
-    # R9: Size --calib-bs from seq_len so --seq-len > 4096 never crashes driver.py!
     head_default = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
-    head_width = (
-        str(auto_map_summary.get("head_width") or head_default)
-        if auto_map_summary is not None
-        else head_default
-    )
-    conv_out = out_dir
-    conv_work = work_dir
-    eff_calib_bs = _compute_calib_bs(eff_seq_len)
+    head_width = str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default
+    conv_out, conv_work = out_dir, work_dir
     conv_argv = [
-        "--model", str(model_dir),
-        "--text", str(effective_text_dir),
-        "--bits", str(sizing["bits"]),
-        "--format", "1.0",
-        "--out", str(conv_out),
-        "--work", str(conv_work),
-        "--device", stage_device,
-        "--threads", str(a.threads),
-        "--calib-bs", str(eff_calib_bs),
-        "--rounding", rounding_mode,
-        "--protect", "auto",
-        "--head", head_width,
-        "--vision", _VISION_TO_DRIVER[opts["vision"]],
-        "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
-        "--quality-rows", "0",
-        "--keep-work" if a.keep_work else "--defer-work-cleanup",
+        "--model", str(model_dir), "--text", str(effective_text_dir), "--bits", str(sizing["bits"]),
+        "--format", "1.0", "--out", str(conv_out), "--work", str(conv_work),
+        "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(_compute_calib_bs(eff_seq_len)),
+        "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
+        "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
+        "--quality-rows", "0", "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
     if opts["embedding"] != "int8row":
         conv_argv += ["--embedding", opts["embedding"]]
@@ -1002,40 +824,30 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv += ["--coverage", str(eff_coverage)]
         if is_moe and eff_coverage == "auto":
             if eff_base_rows > 0:
-                eff_cover_cap = 1.0 + float(eff_extra_cov) / float(eff_base_rows)
-                conv_argv += ["--moe-cover-cap", f"{eff_cover_cap:.12g}"]
-            d_in_cov = int(info.get("hidden_size") or 0)
-            if d_in_cov > 0:
+                conv_argv += ["--moe-cover-cap", f"{1.0 + float(eff_extra_cov) / float(eff_base_rows):.12g}"]
+            if (d_in_cov := int(info.get("hidden_size") or 0)) > 0:
                 conv_argv += ["--moe-cover-n", str(max(256, 2 * d_in_cov))]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
             conv_argv += ["--hout-sums", "split", "--hout-internal"]
-        else:
-            # A-P1-1: Auto-detect --hout-sums mode from precomputed --hout DIR's manifest.json
-            man_h = Path(hout_dir) / "manifest.json"
-            if man_h.is_file():
-                try:
-                    h_doc = json.loads(man_h.read_text(encoding="utf-8"))
-                    h_arith = h_doc.get("arith") if isinstance(h_doc, dict) else None
-                    h_sums = h_arith.get("sums") if isinstance(h_arith, dict) else None
-                    if h_sums in ("split", "bf16"):
-                        conv_argv += ["--hout-sums", str(h_sums)]
-                except (OSError, json.JSONDecodeError):
-                    pass
+        elif (man_h := Path(hout_dir) / "manifest.json").is_file():
+            try:
+                h_doc = json.loads(man_h.read_text(encoding="utf-8"))
+                h_sums = (h_doc.get("arith") or {}).get("sums") if isinstance(h_doc, dict) else None
+                if h_sums in ("split", "bf16"):
+                    conv_argv += ["--hout-sums", str(h_sums)]
+            except (OSError, json.JSONDecodeError):
+                pass
     if effective_width_map:
         conv_argv += ["--width-map", str(effective_width_map)]
     has_split_groups = bool(auto_map_summary is not None and auto_map_summary.get("per_expert"))
     if not has_split_groups and a.width_map is not None:
-        # A-P1-3: Inspect explicit --width-map for per-expert split keys -> pass --allow-split-groups
         try:
             wm_doc = json.loads(Path(a.width_map).read_text(encoding="utf-8"))
             wm_groups = wm_doc.get("groups") if isinstance(wm_doc, dict) else None
             if isinstance(wm_groups, dict):
-                has_split_groups = any(
-                    re.search(r"\.experts\.\d+\.(gate_up|down)$", str(k))
-                    for k in wm_groups
-                )
+                has_split_groups = any(re.search(r"\.experts\.\d+\.(gate_up|down)$", str(k)) for k in wm_groups)
         except (OSError, json.JSONDecodeError):
             pass
     if has_split_groups:
@@ -1059,114 +871,41 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_stage["effort_auto"] = True
     if is_looped:
         eff_carry_i = max(1, int(carry_mult)) if carry_mult is not None else max(hc_mult, 9)
-        loop_early_b = max(0, n_apps_i - n_layers_i) * n_est_rows * eff_seq_len * int(info.get("hidden_size") or 4096) * 2
-        loop_stream_b = 2 * eff_carry_i * n_est_rows * eff_seq_len * int(info.get("hidden_size") or 4096) * 2
-        conv_stage["looped_scratch_bytes"] = int(loop_early_b + loop_stream_b)
+        h_dim_l = int(info.get("hidden_size") or 4096)
+        conv_stage["looped_scratch_bytes"] = int(
+            (max(0, n_apps_i - n_layers_i) + 2 * eff_carry_i) * n_est_rows * eff_seq_len * h_dim_l * 2
+        )
     if len(gpus) > 1:
         cap_shards = ["--capture-shards", str(len(gpus))]
-        if is_moe and not is_looped:
-            # R1: Lead owns gpus[0] exclusively -> --lead-claim-idle-min 0 --lead-claim-grace-min 0 so GPU 0 never sits idle!
-            # R8: Size --tap-chunk for multi-GPU MoE load balance (multiple of 16, [16..64]).
-            tap_extra: list[str] = []
-            n_exp = int(info.get("n_experts") or 0)
-            if n_exp > 0:
-                tap_extra = ["--tap-chunk", str(_compute_moe_tap_chunk(n_exp, len(gpus)))]
-            lead_argv = [
-                *conv_argv,
-                *tap_extra,
-                "--expert-workers",
-                *cap_shards,
-                "--pipeline", "2",
-                "--lead-claim-idle-min", "0",
-                "--lead-claim-grace-min", "0",
-            ]
-            workers = [
-                {"gpu": gid, "argv": [*conv_argv, *tap_extra, "--worker", *cap_shards]}
-                for gid in gpus[1:]
-            ]
+        if is_looped and not is_moe:
             conv_stage["multi_gpu"] = {
-                "mode": "moe_lead_workers",
-                "gpus": list(gpus),
-                "work_dir": str(conv_work),
-                "lead": {"gpu": gpus[0], "argv": lead_argv},
-                "workers": workers,
-            }
-        elif not is_looped:
-            # Dense multi-GPU capture + comp_advance + intra-layer linear + lm_head sharding (bit-exact across all dense models).
-            lead_argv = [*conv_argv, "--expert-workers", *cap_shards]
-            workers = [
-                {"gpu": gid, "argv": [*conv_argv, "--worker", *cap_shards]}
-                for gid in gpus[1:]
-            ]
-            conv_stage["multi_gpu"] = {
-                "mode": "dense_lead_workers",
-                "gpus": list(gpus),
-                "work_dir": str(conv_work),
-                "lead": {"gpu": gpus[0], "argv": lead_argv},
-                "workers": workers,
-            }
-        elif is_moe:
-            # T1.5: Looped MoE multi-GPU capture + expert-worker rounding (no --pipeline; spills calls across applications).
-            tap_extra = []
-            n_exp = int(info.get("n_experts") or 0)
-            if n_exp > 0:
-                tap_extra = ["--tap-chunk", str(_compute_moe_tap_chunk(n_exp, len(gpus)))]
-            lead_argv = [
-                *conv_argv,
-                *tap_extra,
-                "--expert-workers",
-                *cap_shards,
-                "--capture-spill",
-            ]
-            workers = [
-                {"gpu": gid, "argv": [*conv_argv, *tap_extra, "--worker", *cap_shards, "--capture-spill"]}
-                for gid in gpus[1:]
-            ]
-            conv_stage["multi_gpu"] = {
-                "mode": "looped_moe_lead_workers",
-                "gpus": list(gpus),
-                "work_dir": str(conv_work),
-                "lead": {"gpu": gpus[0], "argv": lead_argv},
-                "workers": workers,
-            }
-        else:
-            conv_stage["multi_gpu"] = {
-                "mode": "looped_single_gpu",
-                "gpus": [gpus[0]],
-                "all_gpus": list(gpus),
+                "mode": "looped_single_gpu", "gpus": [gpus[0]], "all_gpus": list(gpus),
                 "note": "looped dense conversion runs serially on 1 GPU; H_out and sensitivity use all N GPUs",
             }
+        else:
+            n_exp = int(info.get("n_experts") or 0)
+            tap_extra = ["--tap-chunk", str(_compute_moe_tap_chunk(n_exp, len(gpus)))] if (is_moe and n_exp > 0) else []
+            if is_moe and not is_looped:
+                mg_mode, lead_tail, work_tail = "moe_lead_workers", ["--pipeline", "2", "--lead-claim-idle-min", "0", "--lead-claim-grace-min", "0"], []
+            elif not is_looped:
+                mg_mode, lead_tail, work_tail = "dense_lead_workers", [], []
+            else:
+                mg_mode, lead_tail, work_tail = "looped_moe_lead_workers", ["--capture-spill"], ["--capture-spill"]
+            conv_stage["multi_gpu"] = {
+                "mode": mg_mode, "gpus": list(gpus), "work_dir": str(conv_work),
+                "lead": {"gpu": gpus[0], "argv": [*conv_argv, *tap_extra, "--expert-workers", *cap_shards, *lead_tail]},
+                "workers": [{"gpu": gid, "argv": [*conv_argv, *tap_extra, "--worker", *cap_shards, *work_tail]} for gid in gpus[1:]],
+            }
     stages.append(conv_stage)
-
-    # Final stage: Automatic verification + model.fitq.sha256 receipt
-    stages.append({
-        "name": "verify",
-        "module": "fitq.verify",
-        "argv": [str(out_dir), "--write-sha256"],
-    })
+    stages.append({"name": "verify", "module": "fitq.verify", "argv": [str(out_dir), "--write-sha256"]})
 
     plan = {
-        "format": "fitq-quantize-plan/2",
-        "model": str(model_dir),
-        "model_settings": st.name,
-        "moe": is_moe,
-        "looped": is_looped,
-        "total_params": total_params,
-        "quality": quality,
-        "effort": applied_effort,
-        "prefer_speed": opts["prefer_speed"],
-        "vision": opts["vision"],
-        "mtp": opts["mtp"],
-        "embedding": opts["embedding"],
-        "tp_safe": opts["tp_safe"],
-        "gpus": gpus,
-        "coverage": eff_coverage,
-        "sizing": sizing,
-        "fitq_format": "1.0",
-        "out": str(out_dir),
-        "work": str(work_dir),
-        "keep_work": bool(a.keep_work),
-        "low_disk": bool(getattr(a, "low_disk", False)),
+        "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
+        "moe": is_moe, "looped": is_looped, "total_params": total_params, "quality": quality,
+        "effort": applied_effort, "prefer_speed": opts["prefer_speed"], "vision": opts["vision"],
+        "mtp": opts["mtp"], "embedding": opts["embedding"], "tp_safe": opts["tp_safe"], "gpus": gpus,
+        "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),
+        "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         "stages": stages,
     }
     if auto_map_summary is not None:
@@ -1175,29 +914,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if not opts["quality_explicit"]:
         eff_str = f"{applied_effort} effort" if applied_effort else "1x effort"
         if is_fixed_width:
-            print(
-                f"[fitq quantize] quality=max + {eff_str} (default for fixed --bits/--width-map: "
-                f"two-sided Hessians + {eff_str}, no sensitivity scan; "
-                f"pass --quality standard or --quality fast for quicker runs)",
-                file=sys.stderr,
-                flush=True,
-            )
+            q_hdr = f"quality=max + {eff_str} (default for fixed --bits/--width-map: two-sided Hessians + {eff_str}, no sensitivity scan"
         elif opts["sensitivity"] is not None:
-            print(
-                f"[fitq quantize] quality=max (default — highest quality: reusing --sensitivity + "
-                f"two-sided Hessians + {eff_str}; "
-                f"pass --quality standard or --quality fast for quicker runs)",
-                file=sys.stderr,
-                flush=True,
-            )
+            q_hdr = f"quality=max (default — highest quality: reusing --sensitivity + two-sided Hessians + {eff_str}"
         else:
-            print(
-                f"[fitq quantize] quality=max (default — highest quality: sensitivity allocation + "
-                f"two-sided Hessians + {eff_str}; "
-                f"pass --quality standard or --quality fast for quicker runs)",
-                file=sys.stderr,
-                flush=True,
-            )
+            q_hdr = f"quality=max (default — highest quality: sensitivity allocation + two-sided Hessians + {eff_str}"
+        print(f"[fitq quantize] {q_hdr}; pass --quality standard or --quality fast for quicker runs)", file=sys.stderr, flush=True)
     return plan, auto_map_doc
 
 
@@ -1415,35 +1137,23 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
         wpp = mg.get("wave_plan_params")
         if isinstance(wpp, dict):
             rebuilt = _build_hout_waves_plan(
-                work_dir=Path(wpp["work_dir"]),
-                hout_dir=Path(wpp["hout_dir"]),
-                model_dir=Path(wpp["model_dir"]),
-                effective_text_dir=Path(wpp["effective_text_dir"]),
-                gpus=list(wpp.get("all_gpus") or []),
-                stage_device=str(wpp["stage_device"]),
-                threads=int(wpp["threads"]),
-                hout_row_chunk=str(wpp["hout_row_chunk"]),
-                hout_rows=actual_base,
-                n_est_rows=actual_base,
-                n_apps=int(wpp["n_apps"]),
-                seq_len=int(wpp["seq_len"]),
-                hidden_size=int(wpp["hidden_size"]),
-                hc_mult=int(wpp["hc_mult"]),
-                is_looped=bool(wpp["is_looped"]),
-                model_settings=wpp.get("model_settings"),
-                has_history=bool(wpp.get("has_history", False)),
-                carry_mult=wpp.get("carry_mult"),
-                segment=int(wpp.get("segment", 1)),
+                work_dir=Path(wpp["work_dir"]), hout_dir=Path(wpp["hout_dir"]),
+                model_dir=Path(wpp["model_dir"]), effective_text_dir=Path(wpp["effective_text_dir"]),
+                gpus=list(wpp.get("all_gpus") or []), stage_device=str(wpp["stage_device"]),
+                threads=int(wpp["threads"]), hout_row_chunk=str(wpp["hout_row_chunk"]),
+                hout_rows=actual_base, n_est_rows=actual_base, n_apps=int(wpp["n_apps"]),
+                seq_len=int(wpp["seq_len"]), hidden_size=int(wpp["hidden_size"]),
+                hc_mult=int(wpp["hc_mult"]), is_looped=bool(wpp["is_looped"]),
+                model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
+                carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
                 offload_argv=list(wpp.get("offload_argv") or ()),
             )
             if rebuilt is None:
                 st.pop("multi_gpu", None)
             else:
-                # Preserve any extra trailing flags originally attached after --merge <shard_dirs>
                 old_ma = list(mg.get("merge_argv") or [])
                 if "--merge" in old_ma:
-                    omi = old_ma.index("--merge")
-                    oend = omi + 1
+                    oend = old_ma.index("--merge") + 1
                     while oend < len(old_ma) and not str(old_ma[oend]).startswith("-"):
                         oend += 1
                     if oend < len(old_ma):
@@ -1452,17 +1162,14 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             return st
         all_gpus = list(mg["gpus"])
         ranges = compute_row_ranges(actual_base, len(all_gpus))
-        new_shards = []
-        shard_dirs = []
+        new_shards, shard_dirs = [], []
         for idx_g, (r0, r1) in enumerate(ranges):
-            sh = dict(mg["shards"][idx_g])
-            sa = list(sh["argv"])
+            sh, sa = dict(mg["shards"][idx_g]), list(mg["shards"][idx_g]["argv"])
             if "--rows" in sa:
                 sa[sa.index("--rows") + 1] = str(actual_base)
             if "--row-range" in sa:
                 sa[sa.index("--row-range") + 1] = f"{r0}:{r1}"
-            sh["row_range"] = f"{r0}:{r1}"
-            sh["argv"] = sa
+            sh["row_range"], sh["argv"] = f"{r0}:{r1}", sa
             new_shards.append(sh)
             if "--out" in sa:
                 shard_dirs.append(sa[sa.index("--out") + 1])
@@ -1470,96 +1177,58 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
         if "--rows" in ma:
             ma[ma.index("--rows") + 1] = str(actual_base)
         if "--merge" in ma:
-            # Replace ONLY the shard directory arguments immediately following --merge, preserving all other flags!
             mi = ma.index("--merge")
             end = mi + 1
             while end < len(ma) and not str(ma[end]).startswith("-"):
                 end += 1
             ma = ma[: mi + 1] + shard_dirs + ma[end:]
-        mg["gpus"] = all_gpus[: len(ranges)]
-        mg["shards"] = new_shards
-        mg["merge_argv"] = ma
+        mg.update(gpus=all_gpus[: len(ranges)], shards=new_shards, merge_argv=ma)
         st["multi_gpu"] = mg
     return st
 
 
-def _run_parallel_shard_merge(
-    stage: dict,
-    *,
-    extra_env: dict[str, str] | None = None,
-    keep_work: bool = False,
-) -> int:
+def _run_parallel_shard_merge(stage: dict, *, extra_env: dict[str, str] | None = None, keep_work: bool = False) -> int:
     """Run shard subprocesses in parallel (supporting sequential disk-bounded waves for ``hout``), then run merge."""
     return _orch_run_parallel_shard_merge(
-        stage,
-        extra_env=extra_env,
-        keep_work=keep_work,
-        error_cls=QuantizeError,
-        run_stage_fn=_run_stage_subprocess,
-        spawn_stage_fn=_spawn_stage_subprocess,
-        terminate_procs_fn=_terminate_procs,
+        stage, extra_env=extra_env, keep_work=keep_work, error_cls=QuantizeError,
+        run_stage_fn=_run_stage_subprocess, spawn_stage_fn=_spawn_stage_subprocess, terminate_procs_fn=_terminate_procs,
     )
 
 
 def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, init_timeout_s: float = 3600.0) -> int:
     """Run MoE lead (`--expert-workers --pipeline 2`) on gpus[0] + N-1 workers (`--worker`) on gpus[1:]."""
-    mg = stage["multi_gpu"]
-    mod = stage["module"]
-    lead_argv = list(mg["lead"]["argv"])
+    mg, mod = stage["multi_gpu"], stage["module"]
     effort_auto = bool(stage.get("effort_auto", False))
-    if plan_map_result_path is not None:
-        lead_argv = _patch_convert_argv_from_plan_map(
-            lead_argv, plan_map_result_path, required=True, effort_auto=effort_auto
-        )
-    work_d = Path(mg["work_dir"])
-    lead_ready = work_d / "lead.ready"
-    lead_proc = _spawn_stage_subprocess(mod, lead_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(mg["lead"]["gpu"])})
+    def _maybe_patch(av: list[str]) -> list[str]:
+        return (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto)
+                if plan_map_result_path is not None else list(av))
+    lead_ready = Path(mg["work_dir"]) / "lead.ready"
+    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env={"CUDA_VISIBLE_DEVICES": str(mg["lead"]["gpu"])})
     worker_procs: list[subprocess.Popen] = []
 
     def _is_lead_ready() -> bool:
-        if lead_ready.is_file():
-            try:
-                d = json.loads(lead_ready.read_text(encoding="utf-8"))
-                if int(d.get("pid", -1)) == int(lead_proc.pid):
-                    return True
-            except (OSError, ValueError, TypeError):
-                pass
-        return False
+        try:
+            return lead_ready.is_file() and int(json.loads(lead_ready.read_text(encoding="utf-8")).get("pid", -1)) == int(lead_proc.pid)
+        except (OSError, ValueError, TypeError):
+            return False
 
-    # Wait for this lead process's own lead.ready (never a stale state.json from a prior run!).
     try:
         t_start = time.monotonic()
-        deadline = t_start + float(init_timeout_s)
-        next_log = t_start + 60.0
+        deadline, next_log = t_start + float(init_timeout_s), t_start + 60.0
         while not _is_lead_ready() and lead_proc.poll() is None and time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_log:
-                print(
-                    f"[fitq quantize] waiting for convert lead startup (pid {lead_proc.pid}, "
-                    f"{now - t_start:.0f}s elapsed; hashing checkpoint shards)...",
-                    flush=True,
-                )
+                print(f"[fitq quantize] waiting for convert lead startup (pid {lead_proc.pid}, {now - t_start:.0f}s elapsed; hashing checkpoint shards)...", flush=True)
                 next_log = now + 60.0
             time.sleep(0.25)
         if lead_proc.poll() is not None:
             return int(lead_proc.returncode)
         if not _is_lead_ready():
-            print(
-                f"[fitq quantize] convert lead (pid {lead_proc.pid}) did not signal ready within {init_timeout_s:.0f}s; aborting",
-                file=sys.stderr,
-            )
+            print(f"[fitq quantize] convert lead (pid {lead_proc.pid}) did not signal ready within {init_timeout_s:.0f}s; aborting", file=sys.stderr)
             _terminate_procs([lead_proc])
             return 1
         for wspec in mg["workers"]:
-            w_argv = list(wspec["argv"])
-            if plan_map_result_path is not None:
-                w_argv = _patch_convert_argv_from_plan_map(
-                    w_argv, plan_map_result_path, required=True, effort_auto=effort_auto
-                )
-            worker_procs.append(
-                _spawn_stage_subprocess(mod, w_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(wspec["gpu"])})
-            )
-        # Monitor lead + workers until lead finishes
+            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env={"CUDA_VISIBLE_DEVICES": str(wspec["gpu"])}))
         while lead_proc.poll() is None:
             for wp in worker_procs:
                 wrc = wp.poll()
@@ -1594,23 +1263,24 @@ def main(argv: list[str] | None = None) -> int:
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
-    work_dir = Path(plan["work"])
-    out_dir = Path(plan["out"])
-    gpus = list(plan.get("gpus") or [])
+    work_dir, out_dir, gpus = Path(plan["work"]), Path(plan["out"]), list(plan.get("gpus") or [])
     has_plan_map = any(s["name"] == "plan_map" for s in plan["stages"])
     has_ingest = any(s["name"] == "ingest" for s in plan["stages"])
     if auto_map_doc is not None and "auto_width_map" in plan and not has_plan_map:
         automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
 
-    stages = plan["stages"]
-    plan_map_result_path = work_dir / "plan_map_result.json"
-    # Always pin single-GPU stages (e.g. single-GPU convert) to gpus[0] whenever --gpus is set.
+    stages, plan_map_result_path = plan["stages"], work_dir / "plan_map_result.json"
     single_gpu_env = {"CUDA_VISIBLE_DEVICES": gpus[0]} if gpus else {}
+
+    def _fail_stage(sn: str, msg: str) -> int:
+        state["stages"][sn] = {"state": StageState.FAILED.value, "rc": 2}
+        _write_pipeline_state(state_path, state)
+        print(f"fitq quantize: {msg}", file=sys.stderr)
+        return 2
 
     for idx, stage in enumerate(stages):
         sname = stage["name"]
-        cur = (state.get("stages") or {}).get(sname) or {}
-        if cur.get("state") == StageState.DONE.value:
+        if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
             print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
             continue
         state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
@@ -1624,7 +1294,6 @@ def main(argv: list[str] | None = None) -> int:
         elif sname == "sensitivity" and "multi_gpu" in stage:
             rc = _run_parallel_shard_merge(stage)
         elif sname == "hout":
-            # A1-P0-1 + A-P1-5: Persist resolved hout wave/shard execution plan on first run and reuse verbatim on resume!
             saved_hout = state.get("hout_exec_plan")
             try:
                 if isinstance(saved_hout, dict) and saved_hout.get("name") == "hout":
@@ -1635,78 +1304,52 @@ def main(argv: list[str] | None = None) -> int:
                     eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
                     state["hout_exec_plan"] = eff_stage
                     _write_pipeline_state(state_path, state)
-                hout_env = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env}
                 if "multi_gpu" in eff_stage:
                     rc = _run_parallel_shard_merge(
-                        eff_stage,
-                        extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                        eff_stage, extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
                         keep_work=bool(plan.get("keep_work", False)),
                     )
                 else:
-                    rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"], extra_env=hout_env)
+                    rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
+                                               extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
             except QuantizeError as e:
-                state["stages"][sname] = {"state": StageState.FAILED.value, "rc": 2}
-                _write_pipeline_state(state_path, state)
-                print(f"fitq quantize: {e}", file=sys.stderr)
-                return 2
+                return _fail_stage(sname, str(e))
         elif sname == "convert":
-            # Live-P1 + P1-3: Upfront free-disk check before a FRESH looped convert (skip on resume when state.json exists).
             req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
             if req_loop_b > 0:
                 c_argv_p = stage.get("argv") or []
-                conv_work_p = (
-                    Path(c_argv_p[c_argv_p.index("--work") + 1])
-                    if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p))
-                    else work_dir
-                )
+                conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
+                               if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
                 if not (conv_work_p / "state.json").is_file():
                     free_b = _free_disk_bytes(conv_work_p)
                     if free_b is not None and req_loop_b > 0.95 * free_b:
-                        msg = (
+                        return _fail_stage(
+                            sname,
                             f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
                             f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                            f"Point --work to a larger filesystem or reduce --calib-rows."
+                            f"Point --work to a larger filesystem or reduce --calib-rows.",
                         )
-                        state["stages"][sname] = {"state": StageState.FAILED.value, "rc": 2}
-                        _write_pipeline_state(state_path, state)
-                        print(f"fitq quantize: {msg}", file=sys.stderr)
-                        return 2
             try:
-                if "multi_gpu" in stage:
-                    mg = stage["multi_gpu"]
-                    if mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                        rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None)
-                    else:
-                        kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
-                        print(
-                            f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
-                            f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)",
-                            flush=True,
-                        )
-                        stage_argv = _patch_convert_argv_from_plan_map(
-                            stage["argv"],
-                            plan_map_result_path,
-                            required=True,
-                            effort_auto=bool(stage.get("effort_auto", False)),
-                        ) if has_plan_map else stage["argv"]
-                        rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env={"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])})
+                mg = stage.get("multi_gpu")
+                if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
+                    rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None)
                 else:
-                    stage_argv = _patch_convert_argv_from_plan_map(
-                        stage["argv"],
-                        plan_map_result_path,
-                        required=True,
-                        effort_auto=bool(stage.get("effort_auto", False)),
-                    ) if has_plan_map else stage["argv"]
-                    rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=dict(single_gpu_env) or None)
+                    if mg:
+                        kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
+                        print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
+                              f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
+                    stage_argv = (
+                        _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
+                                                          effort_auto=bool(stage.get("effort_auto", False)))
+                        if has_plan_map else stage["argv"]
+                    )
+                    env_c = {"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None)
+                    rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
             except QuantizeError as e:
-                state["stages"][sname] = {"state": StageState.FAILED.value, "rc": 2}
-                _write_pipeline_state(state_path, state)
-                print(f"fitq quantize: {e}", file=sys.stderr)
-                return 2
+                return _fail_stage(sname, str(e))
         else:
-            stage_argv = stage["argv"]
-            stage_env = dict(single_gpu_env) if sname == "sensitivity" else None
-            rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=stage_env or None)
+            rc = _run_stage_subprocess(stage["module"], stage["argv"],
+                                       extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else None)
 
         if rc == 0:
             state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
@@ -1723,17 +1366,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[fitq quantize] stage {sname} exited with code {rc}", file=sys.stderr)
             return rc
 
-    # P1-2 & P2-1 & A-P2: ONLY clean up work_dir AFTER verify has exited 0, --keep-work was NOT requested,
-    # AND neither --out nor any input (--model/--text/--hout/--sensitivity) equals or lies inside --work!
     if not plan.get("keep_work", False) and work_dir.is_dir():
         protected_inputs: list[Path | str] = [plan["model"]]
         for raw_t in (a.text or ()):
             for _cat, src in text_ingest.parse_text_specs(raw_t):
                 if not text_ingest.is_hf_dataset_spec(src):
                     protected_inputs.append(src)
-        for opt_p in (a.hout, a.sensitivity, a.width_map):
-            if opt_p:
-                protected_inputs.append(opt_p)
+        protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map) if p)
         if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
             protected_inputs.append(a.coverage)
         if a.model_settings and Path(a.model_settings).exists():
@@ -1742,11 +1381,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work_dir)
             print(f"[fitq quantize] cleaned up verified work dir {work_dir} (pass --keep-work to retain)", flush=True)
         else:
-            print(
-                f"[fitq quantize] warning: skipping work dir cleanup because --out or an input path "
-                f"overlaps or lies inside --work ({work_dir})",
-                file=sys.stderr,
-            )
+            print(f"[fitq quantize] warning: skipping work dir cleanup because --out or an input path overlaps or lies inside --work ({work_dir})", file=sys.stderr)
     return 0
 
 
