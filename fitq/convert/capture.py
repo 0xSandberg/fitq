@@ -759,13 +759,19 @@ def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, 
     R = (eres["Rd"] if down else eres["R"])[pos].to(device)
     A = eres["Ad"][pos].to(device) if down else eres["Hall"].to(device).expand(len(pos), -1, -1)
     gbar = eres["gbar"][pos].to(device).view(-1, 1, 1)
-    Rg = torch.where(gbar > 0, R / gbar.clamp_min(1e-30), torch.zeros_like(R))
+    Rg = R / gbar.clamp_min(1e-30)
+    Rg.masked_fill_(~(gbar > 0), 0.0)   # = torch.where(gbar > 0, R / gbar, 0) (also for NaN gbar), no extra temporaries
     if mode == "blend":
         alpha = shrink_alpha(eres["n"][pos], N).to(device).view(-1, 1, 1)
     else:
         alpha = torch.full((len(pos), 1, 1), 1.0 if mode == "routed" else 0.0, device=device)
-    Hq = alpha * Rg + (1 - alpha + eps) * A
-    return Hq, R
+    # in place, same roundings as alpha * Rg + (1 - alpha + eps) * A: Rg is not read after this and the second term is
+    # formed one expert at a time, so no [C, n, n] temporary sits next to Rg, R and A (A may be a view of Hall: read only)
+    beta = 1 - alpha + eps
+    Rg.mul_(alpha)
+    for j in range(Rg.shape[0]):
+        Rg[j].add_(A[j] * beta[j])
+    return Rg, R
 
 
 def cover_summary(n_base: torch.Tensor, n: torch.Tensor, N: int, ntok_base: int, ntok: int) -> dict:
