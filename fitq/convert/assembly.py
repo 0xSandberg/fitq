@@ -718,7 +718,7 @@ def assemble_and_write(
         write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
         write_pool=wstats if a.write_procs > 1 else None,
         paths=dict(model=a.model, text=a.text, text_legacy=a.text_legacy, coverage=a.coverage, hout=a.hout or
-                   (str(work / "hout") if hsrc is not None and not a.hout_legacy else a.hout_legacy), out=str(out),
+                   (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
                    work=str(work), transient=str(tdir)),
         clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
         capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
