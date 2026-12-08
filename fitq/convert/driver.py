@@ -22,7 +22,6 @@ import argparse
 import atexit
 import contextlib
 import dataclasses
-import functools
 import gc
 import hashlib
 import json
@@ -824,8 +823,13 @@ def main(argv=None):
         if registered:
             worker_beat(work, T0)
 
-    ChunkStore = functools.partial(_BaseChunkStore, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active)
-    SharedChunkStore = functools.partial(_BaseSharedChunkStore, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active)
+    class ChunkStore(_BaseChunkStore):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active, **kwargs)
+
+    class SharedChunkStore(_BaseSharedChunkStore):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active, **kwargs)
 
     def embedding_record():
         from fitq.format.records import ExactTensor
