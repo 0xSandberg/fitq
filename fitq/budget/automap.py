@@ -52,6 +52,8 @@ from fitq.format.codes import LOWBIT_GATE_WEIGHTS, VALID_BITS, parse_bits
 from fitq.format.hadamard import (
     TP_COL_SHARDED_SUFFIXES,
     TP_ROW_SHARDED_SUFFIXES,
+    is_tp_col_sharded,
+    is_tp_row_sharded,
     native_tp_compatibility,
     tp_safe_block,
     validate_tp_safe,
@@ -296,77 +298,27 @@ def _depth_multiplier(layer: int, n_layers: int) -> float:
 
 
 def _extract_loop_passes(cfg: dict, st, n_layers: int) -> dict[int, int]:
-    """Return {layer: pass_multiplicity} for looped architectures (e.g. inkling2_loop num_passes=3 on core_start..core_end)."""
-    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
-    lc = tc.get("loop_config") or {}
-    ls = tc.get("loop_layer_index_start")
-    if ls is None:
-        ls = tc.get("core_start", lc.get("core_start"))
-    le = tc.get("loop_layer_index_end")
-    if le is None:
-        le = tc.get("core_end", lc.get("core_end"))
-    passes = tc.get("loop_num_passes")
-    if passes is None:
-        passes = tc.get("num_passes", lc.get("num_passes"))
-    if ls is None or le is None or passes is None:
-        return {}
-    ls_i, le_i, p_i = int(ls), int(le), int(passes)
-    if p_i <= 1 or not (0 <= ls_i < le_i <= n_layers):
-        return {}
-    return {l: p_i for l in range(ls_i, le_i)}
+    """Return {layer: pass_multiplicity} for looped architectures via ``settings.compute_carry_spec``."""
+    from fitq.convert.settings import compute_carry_spec
+
+    return dict(compute_carry_spec(cfg, st, n_layers).loop_passes)
 
 
 def _extract_has_history(cfg: dict, st, loop_passes: dict[int, int]) -> bool:
     """True when the architecture carries block-history states (looped or unlooped AttnRes)."""
     if loop_passes:
         return True
-    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
-    lc = tc.get("loop_config") or {}
-    block = tc.get("n_layers_per_attn_res_block", lc.get("n_layers_per_attn_res_block"))
-    return block is not None and not isinstance(block, bool) and int(block) >= 1
+    from fitq.convert.settings import compute_carry_spec
+
+    return compute_carry_spec(cfg, st, 1).has_history
 
 
 def _extract_loop_carry_mult(cfg: dict, st, n_layers: int, loop_passes: dict[int, int], hc_mult: int) -> int:
-    """Compute exact carried-stream width multiplier W/D for looped or unlooped AttnRes models, else hc_mult."""
-    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
-    lc = tc.get("loop_config") or {}
-    block = tc.get("n_layers_per_attn_res_block", lc.get("n_layers_per_attn_res_block"))
-    if not loop_passes:
-        if block is not None and not isinstance(block, bool) and int(block) >= 1 and n_layers >= 1:
-            blk_i = int(block)
-            final_blocks = (int(n_layers) + blk_i - 1) // blk_i
-            return max(1, 1 + final_blocks)
-        return max(1, int(hc_mult))
-    ls = tc.get("loop_layer_index_start")
-    if ls is None:
-        ls = tc.get("core_start", lc.get("core_start"))
-    le = tc.get("loop_layer_index_end")
-    if le is None:
-        le = tc.get("core_end", lc.get("core_end"))
-    passes = tc.get("loop_num_passes")
-    if passes is None:
-        passes = tc.get("num_passes", lc.get("num_passes"))
-    if ls is not None and le is not None and passes is not None and block is not None:
-        ls_i, le_i, p_i, blk_i = int(ls), int(le), int(passes), int(block)
-        if 0 < ls_i <= le_i <= n_layers and p_i >= 1 and blk_i >= 1:
-            sched = (
-                [(l, 0) for l in range(ls_i)]
-                + [(l, p) for p in range(p_i) for l in range(ls_i, le_i)]
-                + [(l, 0) for l in range(le_i, n_layers)]
-            )
-            counts = []
-            nb = npre = nprev = 0
-            for l, p in sched:
-                if l == ls_i and p == 0:
-                    npre = nb
-                elif l == ls_i:
-                    nprev, nb = nb - npre - 1, npre
-                counts.append((nb, npre, nprev))
-                nb += int(l % blk_i == 0)
-            nbm = max(max((n for n, _, _ in counts), default=0), nb)
-            total_slots = 1 + nbm + ((1 + npre + nprev + 1) if p_i > 1 else 0)
-            return max(1, int(total_slots))
-    return max(int(hc_mult), 9)
+    """Compute exact carried-stream width multiplier W/D via ``settings.compute_carry_spec``."""
+    from fitq.convert.settings import compute_carry_spec
+
+    spec = compute_carry_spec(cfg, st, n_layers)
+    return max(int(hc_mult), spec.carry_mult) if (loop_passes or spec.has_history) else max(1, int(hc_mult))
 
 
 def _extract_moe_params(cfg: dict, st) -> tuple[int, int]:
@@ -578,17 +530,20 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             continue
 
         max_layer = max(max_layer, layer)
-        if st is not None and st.arch.get("code_path") == "ergo" and len(shape) >= 2:
+        if st is not None and st.caps.checkpoint_transposes and len(shape) >= 2:
             rel = name[len(layer_pfx):] if name.startswith(layer_pfx) else name
-            if rel in ("feed_forward.shared_up_proj", "feed_forward.shared_down_proj"):
-                shape = [*shape[:-2], shape[-1], shape[-2]]
-            elif rel in ("feed_forward.up_proj", "feed_forward.down_proj"):
-                has_bfp = (
-                    any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
-                    or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
-                )
-                if not has_bfp:
-                    shape = [*shape[:-2], shape[-1], shape[-2]]
+            for tx_match, tx_when in st.caps.checkpoint_transposes:
+                if rel == tx_match:
+                    if tx_when == "always":
+                        shape = [*shape[:-2], shape[-1], shape[-2]]
+                    elif tx_when == "non_blockfp":
+                        has_bfp = (
+                            any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
+                            or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
+                        )
+                        if not has_bfp:
+                            shape = [*shape[:-2], shape[-1], shape[-2]]
+                    break
         if len(shape) >= 2:
             max_linear_dim = max(max_linear_dim, int(shape[-1]), int(shape[-2]))
 
@@ -697,11 +652,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         numel = sum(m[2] for m in members)
         out_rows = sum(m[3] for m in members)
         in_dim = max(m[5] for m in members)
-        is_col = any(f".{m[4]}".endswith(TP_COL_SHARDED_SUFFIXES) for m in members)
+        tp_spec = st.caps.tp_spec if st is not None else None
+        is_col = any(is_tp_col_sharded(f"L{layer}.in.{m[4]}", tp_spec=tp_spec) for m in members)
         if is_col and in_dim > 0:
             col_sharded_dims.append(in_dim)
         for m in members:
-            if f".{m[4]}".endswith(TP_ROW_SHARDED_SUFFIXES) and m[3] > 0:
+            if is_tp_row_sharded(f"L{layer}.out.{m[4]}", tp_spec=tp_spec) and m[3] > 0:
                 row_sharded_dims.append(m[3])
         dm = _depth_multiplier(layer, n_layers)
         p_mult = loop_passes.get(layer, 1)
@@ -755,12 +711,15 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             is_col_sharded=False,
         )
 
+    from fitq.convert.settings import compute_carry_spec
+
     kv_spec = mem.extract_kv_spec(cfg, st)
     max_layer_p = max(layer_params.values(), default=0)
-    hc_mult = max(1, int(tc.get("hc_count") or tc.get("hc_mult") or 1))
-    n_apps = sum(int(loop_passes.get(l, 1)) for l in range(n_layers))
-    has_history = _extract_has_history(cfg, st, loop_passes)
-    carry_mult = _extract_loop_carry_mult(cfg, st, n_layers, loop_passes, hc_mult)
+    carry = compute_carry_spec(cfg, st, n_layers)
+    hc_mult = carry.hc_mult
+    n_apps = carry.n_apps
+    has_history = carry.has_history
+    carry_mult = carry.carry_mult
 
     return {
         "model_dir": str(model_dir), "model_settings": st.name if st is not None else None,

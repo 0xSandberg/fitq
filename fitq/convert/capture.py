@@ -590,7 +590,8 @@ class ExpertTap:
         self.ex = ex
         self.ids = [int(e) for e in subset]
         E, D = len(self.ids), ex.gate_up_proj.shape[2]
-        I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // 2)
+        gated = getattr(ex, "_experts_gated", True)
+        I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // (2 if gated else 1))
         dev = torch.device(device) if device is not None else ex.gate_up_proj.device
         self.dev = dev
         self.R = torch.zeros(E, D, D, device=dev, dtype=torch.float64)

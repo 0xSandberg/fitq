@@ -309,11 +309,8 @@ def main(argv=None):
     from fitq.convert.protect import plan as protect_plan
     prot = protect_plan(a, arch, choice, role_choice, mtp_choice, head_choice, a.table_choice, a.embedding_choice,
                         log=log)
-    if prot is None:         # --protect auto / off on a model whose settings have no protect constants: no-op
-        if a.protect == "auto":
-            log(f"protect auto: model settings {st.name} define no protect constants; defaulting to off (no-op)")
-        else:
-            log(f"protect off: the model settings {st.name} have no protect constants (no would-protect log)")
+    if prot is None:
+        log(f"protect off: the model settings {st.name} have no protect constants (no would-protect log)")
     else:
         if prot.mode != "off":   # recorded only when on: --protect off keeps the files (and signatures) before the rule
             rec["protect"] = prot.record()
@@ -405,7 +402,7 @@ def main(argv=None):
         cov["rows_cap"] = extra
     elif a.coverage is not None:
         raise SystemExit("--coverage is for MoE models only")
-    rots = Rotations(a.seed, dev, a.rot_in_max, a.rot_out_max, tp_div=getattr(a, "tp_safe", 1))
+    rots = Rotations(a.seed, dev, a.rot_in_max, a.rot_out_max, tp_div=getattr(a, "tp_safe", 1), tp_spec=st.caps.tp_spec)
 
     # ---- signature of everything that determines the result (content hashes only: no machine path, SPEC Q9)
     from fitq.convert.sources import pathfree
@@ -1078,7 +1075,7 @@ def main(argv=None):
             # every part saved: only shapes are needed (round_experts loads the parts, no tap, no rounding)
             I = st.value(arch.tc, "expert_width")
             D = st.value(arch.tc, "hidden_size")
-            I2 = I if st.arch.get("code_path") == "ergo" else I * 2
+            I2 = I * (2 if st.caps.experts_gated else 1)
             ex = types.SimpleNamespace(
                 gate_up_proj=torch.empty(E, I2, D, device="meta"),
                 down_proj=torch.empty(E, D, I, device="meta"),

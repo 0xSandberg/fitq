@@ -230,8 +230,11 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _has_reasoning_trace(msgs: list[dict[str, Any]]) -> bool:
-    """Return True when any assistant turn carries an explicit reasoning trace (``reasoning_content`` or ``<think>``)."""
+def _has_reasoning_trace(msgs: list[dict[str, Any]], *, st: Any = None) -> bool:
+    """Return True when any assistant turn carries an explicit reasoning trace (``reasoning_content`` or think tags)."""
+    from fitq.text.schema import reasoning_tag_pairs
+
+    tags = reasoning_tag_pairs(st)
     for m in msgs:
         if str(m.get("role", "")).strip().lower() != "assistant":
             continue
@@ -240,12 +243,7 @@ def _has_reasoning_trace(msgs: list[dict[str, Any]]) -> bool:
             if isinstance(rc, str) and rc.strip():
                 return True
         content = str(m.get("content", ""))
-        if (
-            "<think>" in content
-            or "</think>" in content
-            or "<|begin_of_thought|>" in content
-            or "<|end_of_thought|>" in content
-        ):
+        if any((s in content or e in content) for s, e in tags):
             return True
     return False
 
@@ -386,18 +384,21 @@ def _render_chat_messages(
     add_generation_prompt: bool = False,
     enable_thinking: bool | None = None,
     tools: list[dict[str, Any]] | None = None,
+    st: Any = None,
 ) -> str:
     """Format normalized chat messages using the model's chat template when available.
 
     Disables thinking mode (``enable_thinking=False``) for records without an explicit reasoning trace
-    (no ``reasoning_content`` and no ``<think>`` tag in assistant turns) so thinking-capable templates do
+    (no ``reasoning_content`` and no reasoning tag in assistant turns) so thinking-capable templates do
     not inject high-effort reasoning system prompts before non-reasoning replies. Passes optional
     ``tools`` definitions natively when supported by the tokenizer's chat template.
     """
+    from fitq.text.schema import reasoning_tag_pairs
+
     if not msgs:
         return ""
     norm = _merge_leading_system_messages(msgs)
-    want_thinking = _has_reasoning_trace(norm) if enable_thinking is None else bool(enable_thinking)
+    want_thinking = _has_reasoning_trace(norm, st=st) if enable_thinking is None else bool(enable_thinking)
     rendered = _apply_chat_template_safe(
         tok,
         norm,
@@ -407,6 +408,7 @@ def _render_chat_messages(
     )
     if rendered is not None:
         return rendered
+    t_start, t_end = reasoning_tag_pairs(st)[0]
     lines: list[str] = []
     if isinstance(tools, list) and tools:
         lines.append(f"tools: {json.dumps(tools, ensure_ascii=False, sort_keys=True)}")
@@ -414,7 +416,7 @@ def _render_chat_messages(
         body = str(m.get("content", ""))
         rc = m.get("reasoning_content")
         if isinstance(rc, str) and rc.strip():
-            body = f"<think>\n{rc.strip()}\n</think>\n{body}" if body.strip() else f"<think>\n{rc.strip()}\n</think>"
+            body = f"{t_start}\n{rc.strip()}\n{t_end}\n{body}" if body.strip() else f"{t_start}\n{rc.strip()}\n{t_end}"
         tc = m.get("tool_calls") or m.get("function_call")
         if tc and not body.strip():
             body = json.dumps(tc, ensure_ascii=False, sort_keys=True)

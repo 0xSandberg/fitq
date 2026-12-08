@@ -39,21 +39,48 @@ def hadamard_matrix(b: int, device, dtype=None) -> torch.Tensor:
     return _HCACHE[key]
 
 
-TP_COL_SHARDED_SUFFIXES = (
-    ".o_proj", ".down_proj", ".out_proj", ".down", ".wo_ud", ".wo",
-    ".shared_down_proj", ".w2", ".wo_b",
+UNIVERSAL_TP_COL_SHARDED_SUFFIXES = (
+    ".o_proj", ".down_proj", ".out_proj", ".down", ".shared_down_proj",
 )
-TP_ROW_SHARDED_SUFFIXES = (
+UNIVERSAL_TP_ROW_SHARDED_SUFFIXES = (
     ".q_proj", ".k_proj", ".v_proj", ".qkv_proj",
     ".q_b_proj", ".kv_b_proj",
     ".gate_proj", ".up_proj", ".gate_up_proj",
     ".in_proj_qkv", ".in_proj_z",
-    ".wq", ".wq_b", ".wk", ".wv", ".wqkv", ".w1", ".w3", ".w13",
-    ".wo_a",
-    ".wq_du", ".wk_dv", ".wv_dv",
-    ".up", ".shared_up_proj", ".gate", ".gate_up",
+    ".wq", ".wk", ".wv",
+    ".gate", ".gate_up",
     ".lm_head",
 )
+
+
+def _load_registered_tp_sharding() -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Aggregate declarative ``tp_sharding`` suffixes from ``fitq/format/models/*.json``."""
+    import json
+    from pathlib import Path
+
+    col = list(UNIVERSAL_TP_COL_SHARDED_SUFFIXES)
+    row = list(UNIVERSAL_TP_ROW_SHARDED_SUFFIXES)
+    strips: list[str] = []
+    models_dir = Path(__file__).resolve().parent / "models"
+    if models_dir.is_dir():
+        for jp in sorted(models_dir.glob("*.json")):
+            try:
+                tp = json.loads(jp.read_text(encoding="utf-8")).get("tp_sharding") or {}
+            except (OSError, ValueError):
+                continue
+            for s in tp.get("col_sharded") or ():
+                if isinstance(s, str) and s and s not in col:
+                    col.append(s)
+            for s in tp.get("row_sharded") or ():
+                if isinstance(s, str) and s and s not in row:
+                    row.append(s)
+            ss = tp.get("strip_suffix")
+            if isinstance(ss, str) and ss and ss not in strips:
+                strips.append(ss)
+    return tuple(col), tuple(row), tuple(strips)
+
+
+TP_COL_SHARDED_SUFFIXES, TP_ROW_SHARDED_SUFFIXES, _REGISTERED_STRIP_SUFFIXES = _load_registered_tp_sharding()
 DEFAULT_TP_CANDIDATES = (1, 2, 3, 4, 6, 8, 12, 16)
 
 
@@ -71,19 +98,37 @@ def pow2_block(n: int, max_block: int | None = None) -> int:
     return b
 
 
-def _strip_linear_wrapper(key: str) -> str:
-    """Strip wrapper submodule suffix (e.g. Inkling's ``self_attn.o_proj.linear``) before TP suffix checks."""
-    return key[:-len(".linear")] if key.endswith(".linear") else key
+def _strip_wrapper_suffix(key: str, tp_spec=None) -> str:
+    """Strip model-declared wrapper submodule suffix (e.g. ``.linear``) before TP suffix checks."""
+    if tp_spec is not None:
+        ss = getattr(tp_spec, "strip_suffix", None) if not isinstance(tp_spec, dict) else tp_spec.get("strip_suffix")
+        return key[: -len(ss)] if (ss and key.endswith(ss)) else key
+    for ss in _REGISTERED_STRIP_SUFFIXES:
+        if key.endswith(ss):
+            return key[: -len(ss)]
+    return key
 
 
-def is_tp_col_sharded(key: str) -> bool:
+def is_tp_col_sharded(key: str, tp_spec=None) -> bool:
     """True when an input rotation key belongs to a column-sharded (row-parallel) projection."""
-    return ".in." in key and _strip_linear_wrapper(key).endswith(TP_COL_SHARDED_SUFFIXES)
+    if ".in." not in key:
+        return False
+    stripped = _strip_wrapper_suffix(key, tp_spec=tp_spec)
+    if tp_spec is not None:
+        extra = getattr(tp_spec, "col_sharded", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("col_sharded") or ())
+        return stripped.endswith(UNIVERSAL_TP_COL_SHARDED_SUFFIXES + tuple(extra))
+    return stripped.endswith(TP_COL_SHARDED_SUFFIXES)
 
 
-def is_tp_row_sharded(key: str) -> bool:
+def is_tp_row_sharded(key: str, tp_spec=None) -> bool:
     """True when an output rotation key belongs to a row-sharded (column-parallel) projection."""
-    return ".out." in key and _strip_linear_wrapper(key).endswith(TP_ROW_SHARDED_SUFFIXES)
+    if ".out." not in key:
+        return False
+    stripped = _strip_wrapper_suffix(key, tp_spec=tp_spec)
+    if tp_spec is not None:
+        extra = getattr(tp_spec, "row_sharded", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("row_sharded") or ())
+        return stripped.endswith(UNIVERSAL_TP_ROW_SHARDED_SUFFIXES + tuple(extra))
+    return stripped.endswith(TP_ROW_SHARDED_SUFFIXES)
 
 
 def tp_safe_block(n: int, tp_div: int = 1, max_block: int | None = None, min_block: int = 16) -> int:
@@ -197,8 +242,9 @@ class Rotations:
     --tp N shards never split a Hadamard block."""
 
     def __init__(self, seed: int, device, max_block_in: int | None = None, max_block_out: int | None = None,
-                 tp_div: int = 1):
+                 tp_div: int = 1, tp_spec=None):
         self.tp_div = validate_tp_safe(tp_div)
+        self.tp_spec = tp_spec
         self.seed, self.device = seed, device
         self.max_in, self.max_out = max_block_in, max_block_out
         self.cache = {}
@@ -206,12 +252,12 @@ class Rotations:
     def get(self, key: str, n: int) -> RHT:
         if key not in self.cache:
             if ".in." in key:
-                if self.tp_div > 1 and is_tp_col_sharded(key):
+                if self.tp_div > 1 and is_tp_col_sharded(key, tp_spec=self.tp_spec):
                     mb = tp_safe_block(n, self.tp_div, self.max_in)
                 else:
                     mb = self.max_in
             elif ".out." in key:
-                if self.tp_div > 1 and is_tp_row_sharded(key):
+                if self.tp_div > 1 and is_tp_row_sharded(key, tp_spec=self.tp_spec):
                     mb = tp_safe_block(n, self.tp_div, self.max_out)
                 else:
                     mb = self.max_out

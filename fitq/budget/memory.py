@@ -369,15 +369,33 @@ def kv_caches_gib(
     return tot / float(GIB), rows
 
 
-def _estimate_recurrent_state_gib_per_seq(tc: dict, n_layers: int, layer_types: list) -> float:
-    """Estimate per-sequence FP32 recurrent + BF16 conv1d state (GiB) for generic HF DeltaNet / Mamba models."""
+def _is_recurrent_layer_type(lt: Any, extra_types: frozenset[str] = frozenset()) -> bool:
+    s = str(lt).lower()
+    if s in extra_types:
+        return True
+    return any(tok in s for tok in ("linear", "recurrent", "ssm", "mamba", "deltanet"))
+
+
+def _estimate_recurrent_state_gib_per_seq(
+    tc: dict,
+    n_layers: int,
+    layer_types: list,
+    *,
+    recurrent_layer_types: tuple[str, ...] = (),
+) -> float:
+    """Estimate per-sequence FP32 recurrent + BF16 conv1d state (GiB) from declarative layer types and structural config keys."""
     if n_layers <= 0:
         return 0.0
-    mtype = str(tc.get("model_type") or "").lower()
-    lin_tokens = ("linear", "mamba", "deltanet", "ssm")
+    extra_lt = frozenset(str(x).lower() for x in recurrent_layer_types)
+    has_linear_attn_keys = any(
+        tc.get(k) is not None for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim")
+    )
+    has_ssm_keys = any(
+        tc.get(k) is not None for k in ("state_size", "ssm_state_size", "d_state", "mamba_d_inner", "ssm_d_inner")
+    )
     if layer_types:
-        n_lin = sum(1 for lt in layer_types if any(tok in str(lt).lower() for tok in lin_tokens))
-    elif any(tok in mtype for tok in ("mamba", "deltanet", "ssm", "rwkv")):
+        n_lin = sum(1 for lt in layer_types if _is_recurrent_layer_type(lt, extra_lt))
+    elif has_linear_attn_keys or has_ssm_keys:
         n_lin = n_layers
     else:
         n_lin = 0
@@ -385,10 +403,11 @@ def _estimate_recurrent_state_gib_per_seq(tc: dict, n_layers: int, layer_types: 
         return 0.0
 
     hidden = int(tc.get("hidden_size") or tc.get("d_model") or 0)
-    has_deltanet_keys = any(
-        tc.get(k) is not None for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim")
-    ) or any("linear" in str(lt).lower() or "deltanet" in str(lt).lower() for lt in layer_types)
-    if has_deltanet_keys and "mamba" not in mtype:
+    use_linear_attn = (
+        has_linear_attn_keys
+        or (not has_ssm_keys and any("linear" in str(lt).lower() for lt in layer_types))
+    )
+    if use_linear_attn and not has_ssm_keys:
         n_v_heads = int(tc.get("linear_num_value_heads") or tc.get("num_attention_heads") or 16)
         n_k_heads = int(tc.get("linear_num_key_heads") or n_v_heads)
         k_dim = int(tc.get("linear_key_head_dim") or tc.get("head_dim") or (hidden // max(1, n_v_heads)) or 128)
@@ -430,7 +449,9 @@ def extract_kv_spec(cfg: dict, st: Any = None) -> dict:
     state_gib_per_seq = float(mem.get("state_gib_per_seq", 0.0) or 0.0)
     state_replicated_cfg = mem.get("state_replicated")
     st_runtime_base: float | None = None
-    if (
+    if mem.get("runtime_base_gib") is not None:
+        st_runtime_base = round(max(0.0, float(mem["runtime_base_gib"])), 4)
+    elif (
         mem.get("card_gib") is not None
         and mem.get("card_after_load_gib") is not None
         and mem.get("load_overhead_gib") is not None
@@ -439,6 +460,8 @@ def extract_kv_spec(cfg: dict, st: Any = None) -> dict:
             max(0.0, float(mem["card_gib"]) - float(mem["card_after_load_gib"])) + float(mem["load_overhead_gib"]),
             4,
         )
+    rec_layer_types = tuple(mem.get("recurrent_layer_types") or ())
+    extra_rec_lt = frozenset(str(x).lower() for x in rec_layer_types)
 
     # 1. Explicit kv_caches metadata on ModelSettings (e.g. Inkling-2-Mini)
     if mem.get("kv_caches"):
@@ -474,7 +497,7 @@ def extract_kv_spec(cfg: dict, st: Any = None) -> dict:
             for idx, lt in enumerate(layer_types):
                 if "sliding" in str(lt).lower():
                     local_layers.append(idx)
-                elif "linear" not in str(lt).lower() and "mamba" not in str(lt).lower():
+                elif not _is_recurrent_layer_type(lt, extra_rec_lt):
                     global_layers.append(idx)
         elif not layer_types:
             mwl = tc.get("max_window_layers")
@@ -548,13 +571,15 @@ def extract_kv_spec(cfg: dict, st: Any = None) -> dict:
             if layer_types:
                 full_layers = sum(
                     1 for lt in layer_types
-                    if "linear" not in str(lt).lower() and "mamba" not in str(lt).lower()
+                    if not _is_recurrent_layer_type(lt, extra_rec_lt)
                 )
             bf16_bpt = max(0, full_layers) * 2 * n_kv * hd * 2
 
-    # Generic HF DeltaNet / Mamba recurrent+conv state estimation when no explicit state_gib_per_seq is set
+    # Generic recurrent+conv state estimation when no explicit state_gib_per_seq is set
     if state_gib_per_seq <= 0.0:
-        state_gib_per_seq = _estimate_recurrent_state_gib_per_seq(tc, n_layers, layer_types)
+        state_gib_per_seq = _estimate_recurrent_state_gib_per_seq(
+            tc, n_layers, layer_types, recurrent_layer_types=rec_layer_types,
+        )
 
     bf16_bpt = int(bf16_bpt or 0)
     # Standard q8/int8 KV ratio: 1.0625/2 of BF16 (or explicit override if settings give one)

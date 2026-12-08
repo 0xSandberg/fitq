@@ -58,7 +58,7 @@ from fitq.budget.probe_math import (
     _sublayer_of_role,
     _sublayer_of_uid,
 )
-from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
+from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
 from fitq.convert.a8 import a8_layer_context, head_a8_rht, quantize_activation_a8_orig_basis
 from fitq.convert.runner import (
     LayerPrefetcher as _LayerPrefetcher,
@@ -88,7 +88,7 @@ CLEAN_CACHE_FORMAT = "fitq-sens-clean-cache/1"
 DEFAULT_MAX_ROWS = 32
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_KL_CHUNK_TOKENS = 512
-HEAD_T6_VS_PLAIN6_RATIO = 0.262  # fitq/budget/presets/codes_fitq10.json["codes"]["6"]["vs_plain6_role"]["head"]
+HEAD_T6_VS_PLAIN6_RATIO = preset_role_ratio("6", "head")
 
 ADAPTIVE_ROUTE_BATCH_ROWS = 64
 ADAPTIVE_ROUTE_MIN_HITS = 10

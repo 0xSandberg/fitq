@@ -1,173 +1,178 @@
 {
- "format": "fitq-model/1",
- "name": "phi3",
- "describes": "Phi-3 / Phi-4-mini dense decoder (microsoft/Phi-4-mini-instruct, model_type phi3): prefix model., grouped attention with the checkpoint's FUSED self_attn.qkv_proj [q; k; v] and FUSED mlp.gate_up_proj [gate; up] (one matrix, one record each), partial rotary, LongRoPE, sliding-window mask function, SwiGLU, tied head",
- "match": {
-  "model_type": [
-   "phi3"
-  ]
- },
- "prefix": "model.",
- "roles": [
-  {
-   "role": "attn",
-   "match": "{layer}self_attn\\.(qkv|o)_proj\\.weight$",
-   "kind": "packed"
+  "format": "fitq-model/1",
+  "name": "phi3",
+  "describes": "Phi-3 / Phi-4-mini dense decoder (microsoft/Phi-4-mini-instruct, model_type phi3): prefix model., grouped attention with the checkpoint's FUSED self_attn.qkv_proj [q; k; v] and FUSED mlp.gate_up_proj [gate; up] (one matrix, one record each), partial rotary, LongRoPE, sliding-window mask function, SwiGLU, tied head",
+  "match": {
+    "model_type": [
+      "phi3"
+    ]
   },
-  {
-   "role": "mlp",
-   "match": "{layer}mlp\\.(gate_up|down)_proj\\.weight$",
-   "kind": "packed"
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(qkv|o)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate_up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.qkv_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.gate_up_proj": "mlp",
+    "mlp.down_proj": "mlp"
   },
-  {
-   "role": "norms",
-   "match": "{layer}(input_layernorm|post_attention_layernorm)\\.weight$",
-   "kind": "exact"
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [],
+    "note": "No linear is one-sided: qkv_proj is fused rather than separate v_proj."
   },
-  {
-   "role": "norms",
-   "match": "{prefix}norm\\.weight$",
-   "kind": "exact"
+  "engine_groups": [],
+  "engine_groups_note": "the engine's stitched projections (q|k|v reading one input, gate|up reading one input) are ALREADY one matrix and one record in this checkpoint (self_attn.qkv_proj, mlp.gate_up_proj): there is no group of separate records that must share a width. The record's width is the group's width. No FITQ engine lane exists for a fused qkv record (F4 does not serve).",
+  "budget": {
+    "groups": {
+      "self_attn.qkv_proj": "attn_in",
+      "self_attn.o_proj": "attn_out",
+      "mlp.gate_up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out"
+    },
+    "group_patterns": []
   },
-  {
-   "role": "embedding",
-   "match": "{prefix}embed_tokens\\.weight$",
-   "kind": "int8row"
+  "architecture": {
+    "code_path": "decoder",
+    "transformers_module": "transformers.models.phi3.modeling_phi3",
+    "classes": {
+      "layer": "Phi3DecoderLayer",
+      "norm": "Phi3RMSNorm",
+      "rotary": "Phi3RotaryEmbedding",
+      "inmemory_model": null
+    },
+    "text_config": null,
+    "layer_types": {
+      "full_attention": "create_sliding_window_causal_mask"
+    },
+    "layer_types_note": "Phi3Model.forward (transformers 5.22.2) builds its mask with create_sliding_window_causal_mask when config.sliding_window is set and create_causal_mask when it is None. Phi-4-mini and Phi-3-mini-128k set it (262,144); that function raises on a config without sliding_window (loud, never a silent full-causal mask): a phi3 model without one needs create_causal_mask here",
+    "default_layer_type": "full_attention",
+    "moe": false,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": null
+    },
+    "routers": {},
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [],
+    "inmemory": false
   },
-  {
-   "role": "head",
-   "match": "^lm_head\\.weight$",
-   "kind": "plain8"
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "mtp_num_hidden_layers"
+    ]
+  },
+  "chat_template": {
+    "file": null,
+    "turn_start": null,
+    "turn_end": "<|end|>",
+    "roles": {
+      "system": "<|system|>",
+      "user": "<|user|>",
+      "assistant": "<|assistant|>",
+      "tool": "<|tool|>"
+    },
+    "roles_note": "a turn is its role token, the text and <|end|> (tokenizer_config.json's chat_template: '<|' + role + '|>' + content + '<|end|>'; the generation prompt is '<|assistant|>'; no BOS is added). A message with role tool would render as <|tool|>...<|end|>, but the card's tool format is different: tool schemas are a JSON list inside the SYSTEM turn, wrapped in <|tool|> ... <|/tool|>",
+    "think_start": null,
+    "think_end": null,
+    "tool_call": {
+      "syntax": null,
+      "start": null,
+      "end": null,
+      "tools_start": "<|tool|>",
+      "tools_end": "<|/tool|>"
+    },
+    "tool_call_note": "the model card and the chat template give only how tools are passed in (system turn, <|tool|>[JSON]<|/tool|>); neither names the syntax of a call the model writes, and the template renders no assistant tool_calls (the tokens <|tool_call|> 200025 and <|/tool_call|> 200026 exist in the vocabulary). No call markers are claimed, so the text tools have no tool-session parser for this model (sampletext chatfmt: syntax null = none). The F4 conversion text is a plain library slice and needs none",
+    "stop": [
+      "<|end|>",
+      "<|endoftext|>"
+    ],
+    "stop_note": "generation_config.json eos_token_id [200020 = <|end|>, 199999 = <|endoftext|>]",
+    "thinking_switch": null,
+    "effort_switch": null
+  },
+  "sampling": {
+    "thinking": null,
+    "plain": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "template_kwargs": {},
+    "source": "model card microsoft/Phi-4-mini-instruct (revision cfbefacb99257ffa30c83adab238a50856ac3083, read 25 Nov 2026): the card gives no recommended sampler; both of its generation examples are greedy (vLLM SamplingParams temperature=0.0; transformers pipeline temperature 0.0, do_sample False); generation_config.json sets no sampler key (only eos / bos / pad ids)",
+    "think_max_new": 16384,
+    "think_max_len": 32768
+  },
+  "memory": {
+    "kv_bytes_per_token": "num_hidden_layers * 2 * num_key_value_heads * (hidden_size // num_attention_heads) * 2",
+    "kv_bytes_per_token_check": null,
+    "host_side": {
+      "contains": [],
+      "prefixes": []
+    },
+    "embedding_on_card": "int8row",
+    "cards": 1,
+    "card_gib": 64,
+    "card_after_load_gib": 62.6,
+    "reserve_gib": 2.0,
+    "load_overhead_gib": 1.0,
+    "scoring_cap_gib": 50.0,
+    "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
+    "kv_replicated": false,
+    "state_gib_per_seq": 0.0
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [],
+    "replicated": []
   }
- ],
- "linear_roles": {
-  "self_attn.qkv_proj": "attn",
-  "self_attn.o_proj": "attn",
-  "mlp.gate_up_proj": "mlp",
-  "mlp.down_proj": "mlp"
- },
- "rounding": {
-  "onesided": [],
-  "shared_expert_inputs": [],
-  "note": "No linear is one-sided: qkv_proj is fused rather than separate v_proj."
- },
- "engine_groups": [],
- "engine_groups_note": "the engine's stitched projections (q|k|v reading one input, gate|up reading one input) are ALREADY one matrix and one record in this checkpoint (self_attn.qkv_proj, mlp.gate_up_proj): there is no group of separate records that must share a width. The record's width is the group's width. No FITQ engine lane exists for a fused qkv record (F4 does not serve).",
- "budget": {
-  "groups": {
-   "self_attn.qkv_proj": "attn_in",
-   "self_attn.o_proj": "attn_out",
-   "mlp.gate_up_proj": "mlp_in",
-   "mlp.down_proj": "mlp_out"
-  },
-  "group_patterns": []
- },
- "architecture": {
-  "code_path": "decoder",
-  "transformers_module": "transformers.models.phi3.modeling_phi3",
-  "classes": {
-   "layer": "Phi3DecoderLayer",
-   "norm": "Phi3RMSNorm",
-   "rotary": "Phi3RotaryEmbedding",
-   "inmemory_model": null
-  },
-  "text_config": null,
-  "layer_types": {
-   "full_attention": "create_sliding_window_causal_mask"
-  },
-  "layer_types_note": "Phi3Model.forward (transformers 5.22.2) builds its mask with create_sliding_window_causal_mask when config.sliding_window is set and create_causal_mask when it is None. Phi-4-mini and Phi-3-mini-128k set it (262,144); that function raises on a config without sliding_window (loud, never a silent full-causal mask): a phi3 model without one needs create_causal_mask here",
-  "default_layer_type": "full_attention",
-  "moe": false,
-  "experts": {
-   "module": "mlp.experts",
-   "router": "mlp.gate",
-   "layout": null
-  },
-  "routers": {},
-  "embedding": "embed_tokens.weight",
-  "final_norm": "norm.weight",
-  "head": "lm_head.weight",
-  "drafting": null,
-  "no_grad_linears": [],
-  "inmemory": false
- },
- "config_keys": {
-  "layers": [
-   "num_hidden_layers"
-  ],
-  "hidden_size": [
-   "hidden_size"
-  ],
-  "num_experts": [
-   "num_experts"
-  ],
-  "experts_per_token": [
-   "num_experts_per_tok"
-  ],
-  "expert_width": [
-   "moe_intermediate_size"
-  ],
-  "drafting_layers": [
-   "mtp_num_hidden_layers"
-  ]
- },
- "chat_template": {
-  "file": null,
-  "turn_start": null,
-  "turn_end": "<|end|>",
-  "roles": {
-   "system": "<|system|>",
-   "user": "<|user|>",
-   "assistant": "<|assistant|>",
-   "tool": "<|tool|>"
-  },
-  "roles_note": "a turn is its role token, the text and <|end|> (tokenizer_config.json's chat_template: '<|' + role + '|>' + content + '<|end|>'; the generation prompt is '<|assistant|>'; no BOS is added). A message with role tool would render as <|tool|>...<|end|>, but the card's tool format is different: tool schemas are a JSON list inside the SYSTEM turn, wrapped in <|tool|> ... <|/tool|>",
-  "think_start": null,
-  "think_end": null,
-  "tool_call": {
-   "syntax": null,
-   "start": null,
-   "end": null,
-   "tools_start": "<|tool|>",
-   "tools_end": "<|/tool|>"
-  },
-  "tool_call_note": "the model card and the chat template give only how tools are passed in (system turn, <|tool|>[JSON]<|/tool|>); neither names the syntax of a call the model writes, and the template renders no assistant tool_calls (the tokens <|tool_call|> 200025 and <|/tool_call|> 200026 exist in the vocabulary). No call markers are claimed, so the text tools have no tool-session parser for this model (sampletext chatfmt: syntax null = none). The F4 conversion text is a plain library slice and needs none",
-  "stop": [
-   "<|end|>",
-   "<|endoftext|>"
-  ],
-  "stop_note": "generation_config.json eos_token_id [200020 = <|end|>, 199999 = <|endoftext|>]",
-  "thinking_switch": null,
-  "effort_switch": null
- },
- "sampling": {
-  "thinking": null,
-  "plain": {
-   "temperature": 0.0,
-   "top_p": 1.0
-  },
-  "template_kwargs": {},
-  "source": "model card microsoft/Phi-4-mini-instruct (revision cfbefacb99257ffa30c83adab238a50856ac3083, read 25 Nov 2026): the card gives no recommended sampler; both of its generation examples are greedy (vLLM SamplingParams temperature=0.0; transformers pipeline temperature 0.0, do_sample False); generation_config.json sets no sampler key (only eos / bos / pad ids)",
-  "think_max_new": 16384,
-  "think_max_len": 32768
- },
- "memory": {
-  "kv_bytes_per_token": "num_hidden_layers * 2 * num_key_value_heads * (hidden_size // num_attention_heads) * 2",
-  "kv_bytes_per_token_check": null,
-  "host_side": {
-   "contains": [],
-   "prefixes": []
-  },
-  "embedding_on_card": "int8row",
-  "cards": 1,
-  "card_gib": 64,
-  "card_after_load_gib": 62.6,
-  "reserve_gib": 2.0,
-  "load_overhead_gib": 1.0,
-  "scoring_cap_gib": 50.0,
-  "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
-  "kv_replicated": false,
-  "state_gib_per_seq": 0.0
- },
- "verified": false
 }

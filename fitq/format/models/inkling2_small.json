@@ -1,314 +1,340 @@
 {
- "format": "fitq-model/1",
- "name": "inkling2_small",
- "describes": "Inkling-2-Small (inkling2; text model inkling2_text under text_config): 48 physical layers (no loop), 384 routed experts top-8, sliding + global attention, 23-layer vision encoder.",
- "match": {
-  "model_type": [
-   "inkling2"
-  ]
- },
- "prefix": "model.llm.",
- "roles": [
-  {
-   "role": "attn",
-   "match": "{layer}attn\\.(wq_du|wk_dv|wv_dv|wo_ud|gate_attn|wr_du)\\.weight$",
-   "kind": "packed"
+  "format": "fitq-model/1",
+  "name": "inkling2_small",
+  "describes": "Inkling-2-Small (inkling2; text model inkling2_text under text_config): 48 physical layers (no loop), 384 routed experts top-8, sliding + global attention, 23-layer vision encoder.",
+  "match": {
+    "model_type": [
+      "inkling2"
+    ]
   },
-  {
-   "role": "linear_gate",
-   "match": "{layer}attn\\.(attn_sink_proj\\.weight|k_sconv\\.weight_proj|v_sconv\\.weight_proj)$",
-   "kind": "exact"
-  },
-  {
-   "role": "exact_misc",
-   "match": "{layer}(attn\\.(k_sconv|v_sconv)\\.(weight|static_w)|attn_sconv\\.weight|mlp_sconv\\.weight|attn\\.(q_l2_clip|rel_l2_clip)\\.scale|attn\\.rel_logits_proj\\.proj)$",
-   "kind": "exact"
-  },
-  {
-   "role": "exact_misc",
-   "match": "{prefix}(attn_res\\.(attn_queries|mlp_queries)\\.\\d+|attn_res\\.output_query)$",
-   "kind": "exact"
-  },
-  {
-   "role": "experts",
-   "match": "{layer}mlp\\.experts\\.w(13|2)_weight$",
-   "kind": "packed"
-  },
-  {
-   "role": "router",
-   "match": "{layer}mlp\\.gate\\.(weight|bias)$",
-   "kind": "exact"
-  },
-  {
-   "role": "norms",
-   "match": "{layer}(attn_norm|mlp_norm|q_input_norm|k_input_norm|v_input_norm)\\.weight$",
-   "kind": "exact"
-  },
-  {
-   "role": "norms",
-   "match": "{prefix}(norm|embed_norm)\\.weight$",
-   "kind": "exact"
-  },
-  {
-   "role": "embedding",
-   "match": "{prefix}embed\\.weight$",
-   "kind": "int8row"
-  },
-  {
-   "role": "head",
-   "match": "{prefix}unembed\\.weight$",
-   "kind": "plain8"
-  },
-  {
-   "role": "vision",
-   "match": "^model\\.visual\\.",
-   "kind": "exact"
-  }
- ],
- "linear_roles": {
-  "self_attn.q_proj.linear": "attn",
-  "self_attn.k_proj.linear": "attn",
-  "self_attn.v_proj.linear": "attn",
-  "self_attn.o_proj.linear": "attn",
-  "self_attn.o_proj.gate_proj": "attn",
-  "self_attn.relative_position_bias.linear": "attn",
-  "self_attn.sink_proj": "linear_gate",
-  "self_attn.k_proj.sconv.weight_proj": "linear_gate",
-  "self_attn.v_proj.sconv.weight_proj": "linear_gate"
- },
- "rounding": {
-  "onesided": [],
-  "shared_expert_inputs": []
- },
- "engine_groups": [],
- "budget": {
-  "groups": {
-   "self_attn.q_proj.linear": "attn_in",
-   "self_attn.k_proj.linear": "attn_in",
-   "self_attn.v_proj.linear": "attn_in",
-   "self_attn.o_proj.gate_proj": "attn_in",
-   "self_attn.relative_position_bias.linear": "attn_in",
-   "self_attn.o_proj.linear": "attn_out"
-  },
-  "group_patterns": []
- },
- "architecture": {
-  "code_path": "inkling2_small",
-  "code_path_note": "fitq.convert.families.inkling2.Inkling2SmallArch: unlooped 48-layer Inkling-2-Small with attention residuals, transformers' inkling2_text conversion mapping, and fp32-kept parameters",
-  "transformers_module": "transformers.models.inkling2.modeling_inkling2",
-  "transformers_min": "5.24.0",
-  "classes": {
-   "norm": "Inkling2RMSNorm",
-   "rotary": null,
-   "inmemory_model": null,
-   "layers": {
-    "sliding": "Inkling2SlidingDecoderLayer",
-    "full": "Inkling2FullDecoderLayer"
-   }
-  },
-  "text_config": "text_config",
-  "layer_types": {
-   "hybrid_sliding": "create_sliding_window_causal_mask",
-   "hybrid": "create_causal_mask"
-  },
-  "sliding_type": "hybrid_sliding",
-  "conv_mask": "create_recurrent_attention_mask",
-  "default_layer_type": null,
-  "moe": true,
-  "experts": {
-   "module": "mlp.experts",
-   "router": "mlp.gate",
-   "fused": {
-    "gate_up": "w13_weight",
-    "down": "w2_weight"
-   },
-   "gate_grad": "module"
-  },
-  "routers": {
-   "Inkling2TopKRouter": "sigmoid_score_bias_topk_scaled"
-  },
-  "conversion_mapping": "inkling2_text",
-  "module_layer_prefix": "model.layers.",
-  "model_names": {
-   "embedding": "model.embed_tokens.weight",
-   "embed_norm": "model.embed_tokens.embed_norm.weight",
-   "final_norm": "model.norm.weight",
-   "final_input": "model.final_input.query"
-  },
-  "checkpoint_local": {
-   "self_attn.q_proj.linear": "attn.wq_du",
-   "self_attn.k_proj.linear": "attn.wk_dv",
-   "self_attn.v_proj.linear": "attn.wv_dv",
-   "self_attn.o_proj.linear": "attn.wo_ud",
-   "self_attn.o_proj.gate_proj": "attn.gate_attn",
-   "self_attn.relative_position_bias.linear": "attn.wr_du"
-  },
-  "embedding": "embed.weight",
-  "final_norm": "norm.weight",
-  "head": "model.llm.unembed.weight",
-  "drafting": null,
-  "no_grad_linears": [],
-  "inmemory": false
- },
- "config_keys": {
-  "layers": [
-   "num_hidden_layers"
+  "prefix": "model.llm.",
+  "roles": [
+    {
+      "role": "attn",
+      "match": "{layer}attn\\.(wq_du|wk_dv|wv_dv|wo_ud|gate_attn|wr_du)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "linear_gate",
+      "match": "{layer}attn\\.(attn_sink_proj\\.weight|k_sconv\\.weight_proj|v_sconv\\.weight_proj)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}(attn\\.(k_sconv|v_sconv)\\.(weight|static_w)|attn_sconv\\.weight|mlp_sconv\\.weight|attn\\.(q_l2_clip|rel_l2_clip)\\.scale|attn\\.rel_logits_proj\\.proj)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{prefix}(attn_res\\.(attn_queries|mlp_queries)\\.\\d+|attn_res\\.output_query)$",
+      "kind": "exact"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.w(13|2)_weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.(weight|bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(attn_norm|mlp_norm|q_input_norm|k_input_norm|v_input_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}(norm|embed_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "{prefix}unembed\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "vision",
+      "match": "^model\\.visual\\.",
+      "kind": "exact"
+    }
   ],
-  "hidden_size": [
-   "hidden_size"
-  ],
-  "num_experts": [
-   "n_routed_experts"
-  ],
-  "experts_per_token": [
-   "num_experts_per_tok"
-  ],
-  "expert_width": [
-   "intermediate_size"
-  ],
-  "drafting_layers": []
- },
- "chat_template": {
-  "file": "chat_template.jinja",
-  "prefix": null,
-  "turn_start": null,
-  "turn_end": "<|end_message|>",
-  "roles": {
-   "system": "<|message_system|>",
-   "user": "<|message_user|>",
-   "assistant": "<|message_model|>",
-   "tool": "<|message_tool|>"
+  "linear_roles": {
+    "self_attn.q_proj.linear": "attn",
+    "self_attn.k_proj.linear": "attn",
+    "self_attn.v_proj.linear": "attn",
+    "self_attn.o_proj.linear": "attn",
+    "self_attn.o_proj.gate_proj": "attn",
+    "self_attn.relative_position_bias.linear": "attn",
+    "self_attn.sink_proj": "linear_gate",
+    "self_attn.k_proj.sconv.weight_proj": "linear_gate",
+    "self_attn.v_proj.sconv.weight_proj": "linear_gate"
   },
-  "think_start": "<|content_thinking|>",
-  "think_end": "<|end_message|>",
-  "tool_call": {
-   "syntax": "inkling_json",
-   "start": "<|content_invoke_tool_json|>",
-   "end": "<|end_message|>",
-   "tools_start": "tool_declare<|content_xml|>",
-   "tools_end": "<|end_message|>"
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": []
   },
-  "stop": [
-   "<|content_model_end_sampling|>"
-  ],
-  "thinking_switch": null,
-  "effort_switch": {
-   "name": "reasoning_effort",
-   "values": [
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max"
-   ],
-   "default": 0.9
-  }
- },
- "sampling": {
-  "thinking": {
-   "temperature": 1.0
+  "engine_groups": [],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj.linear": "attn_in",
+      "self_attn.k_proj.linear": "attn_in",
+      "self_attn.v_proj.linear": "attn_in",
+      "self_attn.o_proj.gate_proj": "attn_in",
+      "self_attn.relative_position_bias.linear": "attn_in",
+      "self_attn.o_proj.linear": "attn_out"
+    },
+    "group_patterns": []
   },
-  "template_kwargs": {},
-  "think_max_new": 16384,
-  "think_max_len": 32768
- },
- "memory": {
-  "kv_bytes_per_token": "8 * 2 * num_key_value_heads * head_dim * 2",
-  "kv_note": "Global attention KV caches (8 global layers per token; 40 sliding layers have fixed window rings).",
-  "host_side": {
-   "contains": [],
-   "prefixes": [
-    "model.visual."
-   ]
+  "architecture": {
+    "code_path": "inkling2_small",
+    "code_path_note": "fitq.convert.families.inkling2.Inkling2SmallArch: unlooped 48-layer Inkling-2-Small with attention residuals, transformers' inkling2_text conversion mapping, and fp32-kept parameters",
+    "transformers_module": "transformers.models.inkling2.modeling_inkling2",
+    "transformers_min": "5.24.0",
+    "classes": {
+      "norm": "Inkling2RMSNorm",
+      "rotary": null,
+      "inmemory_model": null,
+      "layers": {
+        "sliding": "Inkling2SlidingDecoderLayer",
+        "full": "Inkling2FullDecoderLayer"
+      }
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "hybrid_sliding": "create_sliding_window_causal_mask",
+      "hybrid": "create_causal_mask"
+    },
+    "sliding_type": "hybrid_sliding",
+    "conv_mask": "create_recurrent_attention_mask",
+    "default_layer_type": null,
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "fused": {
+        "gate_up": "w13_weight",
+        "down": "w2_weight"
+      },
+      "gate_grad": "module",
+      "gate_up_rows": "interleaved",
+      "dispatch": "f32_loop"
+    },
+    "routers": {
+      "Inkling2TopKRouter": "sigmoid_score_bias_topk_scaled"
+    },
+    "conversion_mapping": "inkling2_text",
+    "module_layer_prefix": "model.layers.",
+    "model_names": {
+      "embedding": "model.embed_tokens.weight",
+      "embed_norm": "model.embed_tokens.embed_norm.weight",
+      "final_norm": "model.norm.weight",
+      "final_input": "model.final_input.query"
+    },
+    "checkpoint_local": {
+      "self_attn.q_proj.linear": "attn.wq_du",
+      "self_attn.k_proj.linear": "attn.wk_dv",
+      "self_attn.v_proj.linear": "attn.wv_dv",
+      "self_attn.o_proj.linear": "attn.wo_ud",
+      "self_attn.o_proj.gate_proj": "attn.gate_attn",
+      "self_attn.relative_position_bias.linear": "attn.wr_du"
+    },
+    "embedding": "embed.weight",
+    "final_norm": "norm.weight",
+    "head": "model.llm.unembed.weight",
+    "drafting": null,
+    "no_grad_linears": [],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "attn_res"
+    },
+    "source_quant": {
+      "supports_asis": true
+    }
   },
-  "embedding_on_card": "int8row",
-  "cards": 4,
-  "card_gib": 80,
-  "card_after_load_gib": 78.5,
-  "reserve_gib": 2.0,
-  "load_overhead_gib": 2.0,
-  "scoring_cap_gib": 275.0,
-  "kv_replicated": false,
-  "state_gib_per_seq": 0.08,
-  "kv_caches": [
-   {
-    "name": "global",
+  "config_keys": {
     "layers": [
-     5,
-     11,
-     17,
-     23,
-     29,
-     35,
-     41,
-     47
+      "num_hidden_layers"
     ],
-    "values_per_token": 2048,
-    "window": null,
-    "caches": 8
-   },
-   {
-    "name": "local",
-    "layers": [
-     0,
-     1,
-     2,
-     3,
-     4,
-     6,
-     7,
-     8,
-     9,
-     10,
-     12,
-     13,
-     14,
-     15,
-     16,
-     18,
-     19,
-     20,
-     21,
-     22,
-     24,
-     25,
-     26,
-     27,
-     28,
-     30,
-     31,
-     32,
-     33,
-     34,
-     36,
-     37,
-     38,
-     39,
-     40,
-     42,
-     43,
-     44,
-     45,
-     46
+    "hidden_size": [
+      "hidden_size"
     ],
-    "values_per_token": 2048,
-    "window": 1024,
-    "caches": 40
-   }
-  ],
-  "kv_value_bytes": {
-   "bf16": 2.0,
-   "q8": 1.0625,
-   "int8": 1.0625
+    "num_experts": [
+      "n_routed_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "intermediate_size"
+    ],
+    "drafting_layers": []
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": null,
+    "turn_end": "<|end_message|>",
+    "roles": {
+      "system": "<|message_system|>",
+      "user": "<|message_user|>",
+      "assistant": "<|message_model|>",
+      "tool": "<|message_tool|>"
+    },
+    "think_start": "<|content_thinking|>",
+    "think_end": "<|end_message|>",
+    "tool_call": {
+      "syntax": "inkling_json",
+      "start": "<|content_invoke_tool_json|>",
+      "end": "<|end_message|>",
+      "tools_start": "tool_declare<|content_xml|>",
+      "tools_end": "<|end_message|>"
+    },
+    "stop": [
+      "<|content_model_end_sampling|>"
+    ],
+    "thinking_switch": null,
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": 0.9
+    }
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0
+    },
+    "template_kwargs": {},
+    "think_max_new": 16384,
+    "think_max_len": 32768
+  },
+  "memory": {
+    "kv_bytes_per_token": "8 * 2 * num_key_value_heads * head_dim * 2",
+    "kv_note": "Global attention KV caches (8 global layers per token; 40 sliding layers have fixed window rings).",
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "model.visual."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "cards": 4,
+    "card_gib": 80,
+    "card_after_load_gib": 78.5,
+    "reserve_gib": 2.0,
+    "load_overhead_gib": 2.0,
+    "scoring_cap_gib": 275.0,
+    "kv_replicated": false,
+    "state_gib_per_seq": 0.08,
+    "kv_caches": [
+      {
+        "name": "global",
+        "layers": [
+          5,
+          11,
+          17,
+          23,
+          29,
+          35,
+          41,
+          47
+        ],
+        "values_per_token": 2048,
+        "window": null,
+        "caches": 8
+      },
+      {
+        "name": "local",
+        "layers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10,
+          12,
+          13,
+          14,
+          15,
+          16,
+          18,
+          19,
+          20,
+          21,
+          22,
+          24,
+          25,
+          26,
+          27,
+          28,
+          30,
+          31,
+          32,
+          33,
+          34,
+          36,
+          37,
+          38,
+          39,
+          40,
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "values_per_token": 2048,
+        "window": 1024,
+        "caches": 40
+      }
+    ],
+    "kv_value_bytes": {
+      "bf16": 2.0,
+      "q8": 1.0625,
+      "int8": 1.0625
+    }
+  },
+  "gaps": [],
+  "protect": {
+    "share_min": 0.99,
+    "floor_bits": 4,
+    "source": "FITQ 1.0 MoE default"
+  },
+  "verified": true,
+  "tp_sharding": {
+    "strip_suffix": ".linear",
+    "col_sharded": [
+      ".wo_ud"
+    ],
+    "row_sharded": [
+      ".wq_du",
+      ".wk_dv",
+      ".wv_dv",
+      ".w13"
+    ],
+    "replicated": [
+      "self_attn.k_proj.sconv.weight_proj",
+      "self_attn.relative_position_bias.linear",
+      "self_attn.sink_proj",
+      "self_attn.v_proj.sconv.weight_proj"
+    ]
   }
- },
- "gaps": [],
- "protect": {
-  "share_min": 0.99,
-  "floor_bits": 4,
-  "source": "FITQ 1.0 MoE default"
- },
- "verified": true
 }

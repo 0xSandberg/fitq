@@ -1,257 +1,301 @@
 {
- "format": "fitq-model/1",
- "name": "deepseek_v41",
- "describes": "DeepSeek-V4.1-Flash (model_type deepseek_v41, text_config deepseek_v41_text): 40 decoder layers with 4-stream Sinkhorn manifold hyper-connections, sliding-window + cross-layer shared compressed latent attention (kv_source_layer_ids=[2,8,14,20], index_source_layer_ids=[2,8,14,20,24,28,32,36]), grouped low-rank wo_a/wo_b, host-side Engram n-gram hash tables at layers 1 and 14, and MoE (384 routed FP4 experts top-6 with clamped SwiGLU limit 10 + 1 shared FP8 expert, sqrtsoftplus noaux_tc router). Includes ViT/aligner vision tower and 3 DSpark MTP draft layers.",
- "match": {
-  "model_type": [
-   "deepseek_v41",
-   "deepseek_v41_text"
-  ]
- },
- "prefix": "",
- "roles": [
-  {
-   "role": "vision",
-   "match": "^(vision\\.|aligner\\.|image_(start|end|newline)$)",
-   "kind": "exact"
+  "format": "fitq-model/1",
+  "name": "deepseek_v41",
+  "describes": "DeepSeek-V4.1-Flash (model_type deepseek_v41, text_config deepseek_v41_text): 40 decoder layers with 4-stream Sinkhorn manifold hyper-connections, sliding-window + cross-layer shared compressed latent attention (kv_source_layer_ids=[2,8,14,20], index_source_layer_ids=[2,8,14,20,24,28,32,36]), grouped low-rank wo_a/wo_b, host-side Engram n-gram hash tables at layers 1 and 14, and MoE (384 routed FP4 experts top-6 with clamped SwiGLU limit 10 + 1 shared FP8 expert, sqrtsoftplus noaux_tc router). Includes ViT/aligner vision tower and 3 DSpark MTP draft layers.",
+  "match": {
+    "model_type": [
+      "deepseek_v41",
+      "deepseek_v41_text"
+    ]
   },
-  {
-   "role": "mtp",
-   "match": "^mtp\\.",
-   "kind": "exact"
+  "prefix": "",
+  "roles": [
+    {
+      "role": "vision",
+      "match": "^(vision\\.|aligner\\.|image_(start|end|newline)$)",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}attn\\.(wq_a|wq_b|wkv|wo_a|wo_b|compressor\\.(wkv|wgate))\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}attn\\.indexer\\.(wq_b|wk)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attn\\.indexer\\.weights_proj\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attn\\.attn_sink$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(attn_norm|ffn_norm|attn\\.(q_norm|kv_norm|compressor\\.norm|indexer\\.k_norm))\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "table",
+      "match": "{layer}engram\\.embed\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "ple_proj",
+      "match": "{layer}engram\\.wkv\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}engram\\.(k_weight|q_weight)$",
+      "kind": "exact"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}ffn\\.shared_experts\\.(w1|w2|w3)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}ffn\\.experts\\.\\d+\\.(w1|w2|w3)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}ffn\\.gate\\.(weight|bias|bias_vl)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}hc_(attn|ffn)_(fn|base|scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "^norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "^embed\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "attn.wq_a": "attn",
+    "attn.wq_b": "attn",
+    "attn.wkv": "attn",
+    "attn.wo_a": "attn",
+    "attn.wo_b": "attn",
+    "attn.compressor.wkv": "attn",
+    "attn.compressor.wgate": "attn",
+    "attn.indexer.wq_b": "indexer",
+    "attn.indexer.wk": "indexer",
+    "attn.indexer.weights_proj": "linear_gate",
+    "engram.wkv": "ple_proj",
+    "ffn.shared_experts.w1": "shared",
+    "ffn.shared_experts.w2": "shared",
+    "ffn.shared_experts.w3": "shared"
   },
-  {
-   "role": "attn",
-   "match": "{layer}attn\\.(wq_a|wq_b|wkv|wo_a|wo_b|compressor\\.(wkv|wgate))\\.weight$",
-   "kind": "packed"
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "ffn.shared_experts.w1",
+      "ffn.shared_experts.w3"
+    ]
   },
-  {
-   "role": "indexer",
-   "match": "{layer}attn\\.indexer\\.(wq_b|wk)\\.weight$",
-   "kind": "packed"
+  "engine_groups": [
+    [
+      "attn.wq_a",
+      "attn.wkv"
+    ],
+    [
+      "attn.compressor.wkv",
+      "attn.compressor.wgate"
+    ],
+    [
+      "ffn.shared_experts.w1",
+      "ffn.shared_experts.w3"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "attn.wq_a": "mla_in",
+      "attn.wkv": "mla_in",
+      "attn.wq_b": "mla_q",
+      "attn.wo_a": "attn_out_a",
+      "attn.wo_b": "attn_out_b",
+      "attn.compressor.wkv": "comp",
+      "attn.compressor.wgate": "comp",
+      "attn.indexer.wq_b": "idx",
+      "attn.indexer.wk": "idx",
+      "engram.wkv": "ple",
+      "ffn.shared_experts.w1": "sh_in",
+      "ffn.shared_experts.w3": "sh_in",
+      "ffn.shared_experts.w2": "sh_out"
+    },
+    "group_patterns": []
   },
-  {
-   "role": "exact_misc",
-   "match": "{layer}attn\\.indexer\\.weights_proj\\.weight$",
-   "kind": "exact"
+  "architecture": {
+    "code_path": "deepseek_v41",
+    "transformers_module": null,
+    "classes": {
+      "layer": "DeepSeekV41Block",
+      "norm": "DeepSeekV41RMSNorm",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "sliding_attention": "create_causal_mask",
+      "compressed_attention": "create_causal_mask"
+    },
+    "default_layer_type": "compressed_attention",
+    "moe": true,
+    "experts": {
+      "module": "ffn.experts",
+      "router": "ffn.gate",
+      "layout": "per_expert_checkpoint",
+      "gate_grad": "module"
+    },
+    "routers": {
+      "DeepSeekV41Gate": "deepseek_v41_sqrtsoftplus"
+    },
+    "embedding": "embed.weight",
+    "final_norm": "norm.weight",
+    "head": "head.weight",
+    "drafting": null,
+    "no_grad_linears": [
+      "attn.indexer.wq_b",
+      "attn.indexer.wk",
+      "attn.indexer.weights_proj"
+    ],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "custom_packed",
+      "hc_mult_keys": [
+        "hc_mult"
+      ]
+    },
+    "host_table": {
+      "has_ple": true,
+      "layer_ids_key": "engram_layer_ids",
+      "skip_prefixes": [
+        "engram.embed.weight"
+      ]
+    },
+    "fp32_params": [
+      "attn.attn_sink",
+      "ffn.gate.bias",
+      "ffn.gate.bias_vl",
+      "hc_attn_fn",
+      "hc_ffn_fn",
+      "hc_attn_base",
+      "hc_ffn_base",
+      "hc_attn_scale",
+      "hc_ffn_scale"
+    ]
   },
-  {
-   "role": "exact_misc",
-   "match": "{layer}attn\\.attn_sink$",
-   "kind": "exact"
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "n_routed_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
   },
-  {
-   "role": "norms",
-   "match": "{layer}(attn_norm|ffn_norm|attn\\.(q_norm|kv_norm|compressor\\.norm|indexer\\.k_norm))\\.weight$",
-   "kind": "exact"
+  "recipe": {
+    "rot_in_max": 1024
   },
-  {
-   "role": "table",
-   "match": "{layer}engram\\.embed\\.weight$",
-   "kind": "int8row"
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": null,
+    "turn_end": null,
+    "roles": {},
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": null,
+    "stop": [],
+    "thinking_switch": null,
+    "effort_switch": null
   },
-  {
-   "role": "ple_proj",
-   "match": "{layer}engram\\.wkv\\.weight$",
-   "kind": "plain8"
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "source": "DeepSeek-V4.1-Flash-1017 reference configuration."
   },
-  {
-   "role": "exact_misc",
-   "match": "{layer}engram\\.(k_weight|q_weight)$",
-   "kind": "exact"
+  "memory": {
+    "kv_bytes_per_token": "len(kv_source_layer_ids) * (head_dim + index_head_dim)",
+    "kv_bytes_per_token_check": {
+      "bytes": 2560,
+      "source": "4 compressed KV source layers (FP4 compressed KV + FP4 index keys; per-layer 128-token sliding window is fixed per user)."
+    },
+    "host_side": {
+      "contains": [
+        "engram.embed.weight"
+      ],
+      "prefixes": [
+        "vision.",
+        "aligner.",
+        "mtp.",
+        "image_"
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0.0
   },
-  {
-   "role": "shared",
-   "match": "{layer}ffn\\.shared_experts\\.(w1|w2|w3)\\.weight$",
-   "kind": "packed"
-  },
-  {
-   "role": "experts",
-   "match": "{layer}ffn\\.experts\\.\\d+\\.(w1|w2|w3)\\.weight$",
-   "kind": "packed"
-  },
-  {
-   "role": "router",
-   "match": "{layer}ffn\\.gate\\.(weight|bias|bias_vl)$",
-   "kind": "exact"
-  },
-  {
-   "role": "exact_misc",
-   "match": "{layer}hc_(attn|ffn)_(fn|base|scale)$",
-   "kind": "exact"
-  },
-  {
-   "role": "norms",
-   "match": "^norm\\.weight$",
-   "kind": "exact"
-  },
-  {
-   "role": "embedding",
-   "match": "^embed\\.weight$",
-   "kind": "int8row"
-  },
-  {
-   "role": "head",
-   "match": "^head\\.weight$",
-   "kind": "plain8"
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [
+      ".wo_b",
+      ".w2"
+    ],
+    "row_sharded": [
+      ".wq_b",
+      ".wo_a",
+      ".w1",
+      ".w3"
+    ],
+    "replicated": [
+      "attn.compressor.wgate",
+      "attn.compressor.wkv",
+      "attn.indexer.weights_proj",
+      "attn.wkv",
+      "attn.wq_a",
+      "engram.wkv"
+    ]
   }
- ],
- "linear_roles": {
-  "attn.wq_a": "attn",
-  "attn.wq_b": "attn",
-  "attn.wkv": "attn",
-  "attn.wo_a": "attn",
-  "attn.wo_b": "attn",
-  "attn.compressor.wkv": "attn",
-  "attn.compressor.wgate": "attn",
-  "attn.indexer.wq_b": "indexer",
-  "attn.indexer.wk": "indexer",
-  "attn.indexer.weights_proj": "linear_gate",
-  "engram.wkv": "ple_proj",
-  "ffn.shared_experts.w1": "shared",
-  "ffn.shared_experts.w2": "shared",
-  "ffn.shared_experts.w3": "shared"
- },
- "rounding": {
-  "onesided": [],
-  "shared_expert_inputs": [
-   "ffn.shared_experts.w1",
-   "ffn.shared_experts.w3"
-  ]
- },
- "engine_groups": [
-  [
-   "attn.wq_a",
-   "attn.wkv"
-  ],
-  [
-   "attn.compressor.wkv",
-   "attn.compressor.wgate"
-  ],
-  [
-   "ffn.shared_experts.w1",
-   "ffn.shared_experts.w3"
-  ]
- ],
- "budget": {
-  "groups": {
-   "attn.wq_a": "mla_in",
-   "attn.wkv": "mla_in",
-   "attn.wq_b": "mla_q",
-   "attn.wo_a": "attn_out_a",
-   "attn.wo_b": "attn_out_b",
-   "attn.compressor.wkv": "comp",
-   "attn.compressor.wgate": "comp",
-   "attn.indexer.wq_b": "idx",
-   "attn.indexer.wk": "idx",
-   "engram.wkv": "ple",
-   "ffn.shared_experts.w1": "sh_in",
-   "ffn.shared_experts.w3": "sh_in",
-   "ffn.shared_experts.w2": "sh_out"
-  },
-  "group_patterns": []
- },
- "architecture": {
-  "code_path": "deepseek_v41",
-  "transformers_module": null,
-  "classes": {
-   "layer": "DeepSeekV41Block",
-   "norm": "DeepSeekV41RMSNorm",
-   "rotary": null,
-   "inmemory_model": null
-  },
-  "text_config": "text_config",
-  "layer_types": {
-   "sliding_attention": "create_causal_mask",
-   "compressed_attention": "create_causal_mask"
-  },
-  "default_layer_type": "compressed_attention",
-  "moe": true,
-  "experts": {
-   "module": "ffn.experts",
-   "router": "ffn.gate",
-   "layout": "per_expert_checkpoint",
-   "gate_grad": "module"
-  },
-  "routers": {
-   "DeepSeekV41Gate": "deepseek_v41_sqrtsoftplus"
-  },
-  "embedding": "embed.weight",
-  "final_norm": "norm.weight",
-  "head": "head.weight",
-  "drafting": null,
-  "no_grad_linears": [
-   "attn.indexer.wq_b",
-   "attn.indexer.wk",
-   "attn.indexer.weights_proj"
-  ],
-  "inmemory": false
- },
- "config_keys": {
-  "layers": [
-   "num_hidden_layers"
-  ],
-  "hidden_size": [
-   "hidden_size"
-  ],
-  "num_experts": [
-   "n_routed_experts"
-  ],
-  "experts_per_token": [
-   "num_experts_per_tok"
-  ],
-  "expert_width": [
-   "moe_intermediate_size"
-  ],
-  "drafting_layers": [
-   "num_nextn_predict_layers"
-  ]
- },
- "recipe": {
-  "rot_in_max": 1024
- },
- "chat_template": {
-  "file": "chat_template.jinja",
-  "prefix": null,
-  "turn_start": null,
-  "turn_end": null,
-  "roles": {},
-  "think_start": "<think>",
-  "think_end": "</think>",
-  "tool_call": null,
-  "stop": [],
-  "thinking_switch": null,
-  "effort_switch": null
- },
- "sampling": {
-  "thinking": {
-   "temperature": 1.0,
-   "top_p": 0.95,
-   "top_k": 0,
-   "presence_penalty": 0.0
-  },
-  "source": "DeepSeek-V4.1-Flash-1017 reference configuration."
- },
- "memory": {
-  "kv_bytes_per_token": "len(kv_source_layer_ids) * (head_dim + index_head_dim)",
-  "kv_bytes_per_token_check": {
-   "bytes": 2560,
-   "source": "4 compressed KV source layers (FP4 compressed KV + FP4 index keys; per-layer 128-token sliding window is fixed per user)."
-  },
-  "host_side": {
-   "contains": [
-    "engram.embed.weight"
-   ],
-   "prefixes": [
-    "vision.",
-    "aligner.",
-    "mtp.",
-    "image_"
-   ]
-  },
-  "embedding_on_card": "int8row",
-  "kv_replicated": true,
-  "state_gib_per_seq": 0.0
- },
- "verified": false
 }

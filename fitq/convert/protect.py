@@ -21,8 +21,9 @@ the largest count of the layer = every token). A routed expert's share is expert
               planner's measured choice) even below floor_bits; the floor applies only to tensors the map does not
               name. Tiny-exact still applies to mapped tensors. The mapped tensors below the floor (and not tiny) are
               listed in meta.recipe.protect.map_below_floor (absent when none: runs without such a map are unchanged).
-share_min and floor_bits are the model family's (settings `protect`; the Qwen files: 0.99 and 4, fit on Qwen MoE). A settings file without them refuses --protect auto / on; --protect off then plans nothing (no would-protect
-log).
+share_min and floor_bits come from the model settings ``protect`` block when declared, or fall back cleanly to
+``fitq.budget.rules.PROTECT_DEFAULTS`` (share_min=0.99, floor_bits=4) so tiny-exact always protects bottlenecks on
+new architectures. ``--protect off`` disables enforcement (still logging would-protect decisions).
 'The file' = an estimate of the output file's bytes from the checkpoint's shapes and the role table (before the rule):
 packed weights at their code's bits, plain8 1 byte, exact as shipped, tables and the embedding by their --table /
 --embedding storage; row scales ignored.

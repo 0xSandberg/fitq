@@ -606,7 +606,7 @@ class _ExpertStats:
         if hasattr(ex, "post_expert_norm"):
             raise NotImplementedError(
                 "two-sided expert output statistics (--moe-experts twosided) are not supported on architectures "
-                "with post_expert_norm (e.g. Ergo); use --moe-experts onesided"
+                "with post_expert_norm; use --moe-experts onesided"
             )
         S, dzf = self.sums, dz.float()
         self.Ad += _blocks(dz if S != "ieee" else dzf, sums=S)
@@ -692,7 +692,14 @@ class _Capture:
         self.ex = arch.experts(moe_layer) if experts_hout else None
         self.rec, self.dz, self._row, self.pend = {}, {}, threading.local(), []
         if self.ex is not None:
-            st_arch = getattr(getattr(arch, "st", None), "arch", None) or {}
+            st_obj = getattr(arch, "st", None)
+            caps = getattr(st_obj, "caps", None)
+            if caps is not None and not caps.supports_twosided_experts:
+                raise NotImplementedError(
+                    "two-sided expert output statistics (--moe-experts twosided) are not supported on architectures "
+                    "with post_expert_norm; use --moe-experts onesided"
+                )
+            st_arch = getattr(st_obj, "arch", None) or {}
             if (st_arch.get("experts") or {}).get("gate_grad") == "module":
                 self.stats = _ExpertStats(self.ex, dev, None, sums, gate=self.ex._apply_gate)
             else:

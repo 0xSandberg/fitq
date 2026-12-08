@@ -8,6 +8,10 @@ table storage, ``protect`` universal defaults, and ``L0``/``L_last`` soft floors
 """
 from __future__ import annotations
 
+import functools
+import json
+from pathlib import Path
+
 # FITQ 1.0 Option-2 width ladder:
 #   (widthmap_spelling, bits_per_weight, canonical_code_name, rel_mse_proxy)
 # Relative MSE values match measured Option-2 trellis/plain8 curves (codes_fitq10.json).
@@ -171,3 +175,16 @@ def allowed_widths_for_unit(
 
     lo_idx = min(hi_idx, max(WIDTH_ORDER.index(role_floor), WIDTH_ORDER.index(end_floor)))
     return WIDTH_ORDER[lo_idx : hi_idx + 1]
+
+
+@functools.lru_cache(maxsize=4)
+def _load_codes_preset(name: str = "codes_fitq10.json") -> dict:
+    p = Path(__file__).resolve().parent / "presets" / name
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def preset_role_ratio(code_key: str, role: str, *, preset: str = "codes_fitq10.json") -> float:
+    """Return ``vs_plain6_role[role]`` for ``code_key`` from ``fitq/budget/presets/codes_fitq10.json``."""
+    data = _load_codes_preset(preset)
+    val = data["codes"][str(code_key)]["vs_plain6_role"][str(role)]
+    return float(val)

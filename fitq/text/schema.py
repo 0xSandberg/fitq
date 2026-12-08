@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -319,3 +320,47 @@ def peek_calib_meta(text_dir: Path) -> tuple[int | None, int | None, int | None]
             except Exception:
                 pass
     return rows, base_rows, seq_len
+
+
+DEFAULT_REASONING_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<think>", "</think>"),
+    ("<|begin_of_thought|>", "<|end_of_thought|>"),
+    ("<thought>", "</thought>"),
+    ("<|channel|>analysis<|message|>", "<|end|>"),
+    ("<|content_thinking|>", "<|end_message|>"),
+    ("<|start|>assistant to=self<|message|>", "<|eom|>"),
+)
+
+
+def reasoning_tag_pairs(st: Any = None) -> tuple[tuple[str, str], ...]:
+    """Return ordered ``(start_tag, end_tag)`` reasoning pairs for ``st`` (model-declared first, then canonical defaults)."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(start: Any, end: Any) -> None:
+        if isinstance(start, str) and isinstance(end, str) and start and end:
+            pair = (start, end)
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+
+    chat = getattr(st, "chat", None) if st is not None else None
+    if isinstance(chat, dict):
+        _add(chat.get("think_start"), chat.get("think_end"))
+        for extra in chat.get("extra_think_tags") or ():
+            if isinstance(extra, (list, tuple)) and len(extra) == 2:
+                _add(extra[0], extra[1])
+    for s, e in DEFAULT_REASONING_TAG_PAIRS:
+        _add(s, e)
+    return tuple(pairs)
+
+
+def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile ``(closed_block_re, unclosed_tail_re)`` matching all reasoning tag pairs for ``st``."""
+    pairs = reasoning_tag_pairs(st)
+    closed_alt = "|".join(f"{re.escape(s)}.*?{re.escape(e)}" for s, e in pairs)
+    open_alt = "|".join(re.escape(s) for s, _ in pairs)
+    return (
+        re.compile(f"(?:{closed_alt})", re.DOTALL),
+        re.compile(f"(?:{open_alt}).*$", re.DOTALL),
+    )

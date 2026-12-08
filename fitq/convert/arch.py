@@ -535,6 +535,7 @@ def _attr(obj, dotted: str):
     return obj
 
 
+@register_family("qwen35")
 class Qwen35Arch:
     """Qwen3.5 dense / MoE text model, one decoder layer at a time (names and classes from the model settings).
     Hooks a subclass (another code path) may replace: layer_types, layer_kwargs / layer_kwargs_for (what a decoder
@@ -690,8 +691,13 @@ class Qwen35Arch:
         if self.model_type not in st.model_types or st.arch["code_path"] != self.CODE_PATH:
             raise ValueError(f"{path}: model_type {self.model_type!r} with settings {st.name} (code path "
                              f"{st.arch['code_path']}) is not a {type(self).__name__} model")
-        from fitq.convert.settings import SettingsError
+        from fitq.convert.settings import SettingsError, discover_hf_classes
         mod_name = st.arch["transformers_module"]
+        c = dict(st.arch.get("classes") or {})
+        if mod_name == "auto":
+            mod_name, disc_c, _ = discover_hf_classes(self.model_type, self.config_json())
+            for rk, rv in disc_c.items():
+                c.setdefault(rk, rv)
         try:
             self.M = M = importlib.import_module(mod_name)
         except ImportError as e:
@@ -699,7 +705,6 @@ class Qwen35Arch:
                 f"{path}: cannot import transformers module {mod_name!r} for model_type={self.model_type!r} ({e}); "
                 f"upgrade transformers or pass --model-settings FILE"
             ) from None
-        c = st.arch["classes"]
 
         def _resolve_cls(role_key: str, suffixes: tuple[str, ...]):
             cname = c.get(role_key)
@@ -1073,6 +1078,7 @@ class Qwen35Arch:
         return json.loads((self.path / "config.json").read_text())
 
 
+@register_family("decoder")
 class DecoderArch(Qwen35Arch):
     """A plain transformers decoder-only text model (code path 'decoder': Llama and the families built like it): the
     settings name its module, layer / norm / rotary classes, prefix, layer types (config layer_types, else
@@ -1197,14 +1203,22 @@ class DecoderArch(Qwen35Arch):
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         out = super().embed(ids)
-        mt = (getattr(self.tc, "model_type", None) or self.model_type or "").lower()
-        if mt.startswith("gemma"):
+        scale = self.st.caps.embed_scale
+        if scale == "sqrt_hidden":
             out = out * math.sqrt(self.D)
+        elif isinstance(scale, (int, float)) and not isinstance(scale, bool):
+            out = out * float(scale)
         return out
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
         out = super().logits(h, W)
-        softcap = getattr(self.tc, "final_logit_softcapping", None)
+        sc_key = self.st.caps.logit_scale_key
+        if sc_key:
+            mult = getattr(self.tc, sc_key, None)
+            if mult is not None:
+                out = out * float(mult)
+        cap_key = self.st.caps.logit_softcap_key
+        softcap = getattr(self.tc, cap_key, None) if cap_key else None
         if softcap:
             out = softcap * torch.tanh(out / softcap)
         return out

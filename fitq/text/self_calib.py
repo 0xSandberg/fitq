@@ -78,14 +78,9 @@ NON_THINK_FLOOR_RATIO = 0.40
 NATURAL_EOS_REASONS = frozenset({"stop", "tool_calls", "function_call", "end_turn", "eos"})
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
 
-_THINK_BLOCK_RE = re.compile(
-    r"(?:<think>.*?</think>|<\|begin_of_thought\|>.*?<\|end_of_thought\|>)",
-    re.DOTALL,
-)
-_UNCLOSED_THINK_RE = re.compile(
-    r"(?:<think>|<\|begin_of_thought\|>).*$",
-    re.DOTALL,
-)
+from fitq.text.schema import compile_think_patterns as _compile_think_patterns
+
+_THINK_BLOCK_RE, _UNCLOSED_THINK_RE = _compile_think_patterns(None)
 
 _MODE_ALIASES = {
     "max": "max",
@@ -521,16 +516,19 @@ def split_think_and_target_chars(
     content: str,
     reasoning_content: str | None = None,
     tool_calls: list[Any] | None = None,
+    *,
+    st: Any = None,
 ) -> tuple[int, int]:
     """Return ``(think_chars, non_think_target_chars)`` for an assistant reply."""
     think_chars = len(reasoning_content.strip()) if isinstance(reasoning_content, str) and reasoning_content.strip() else 0
+    block_re, unclosed_re = _compile_think_patterns(st) if st is not None else (_THINK_BLOCK_RE, _UNCLOSED_THINK_RE)
 
     rem = content or ""
-    for m in _THINK_BLOCK_RE.finditer(rem):
+    for m in block_re.finditer(rem):
         think_chars += len(m.group(0).strip())
-    rem = _THINK_BLOCK_RE.sub("", rem)
+    rem = block_re.sub("", rem)
 
-    unclosed = _UNCLOSED_THINK_RE.search(rem)
+    unclosed = unclosed_re.search(rem)
     if unclosed is not None:
         think_chars += len(unclosed.group(0).strip())
         rem = rem[: unclosed.start()]

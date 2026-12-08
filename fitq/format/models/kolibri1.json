@@ -1,220 +1,225 @@
 {
- "format": "fitq-model/1",
- "name": "kolibri1",
- "describes": "Aleph-Alpha Kolibri-1 (kolibri1): 50 layers, 40 sliding (window 513) + 10 full attention layers, 384 routed experts (6 chosen, sigmoid scores, learned bias) + 1 shared expert per layer, sandwich norms",
- "match": {
-  "model_type": [
-   "kolibri1"
-  ]
- },
- "prefix": "model.",
- "roles": [
-  {
-   "role": "attn",
-   "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
-   "kind": "packed"
+  "format": "fitq-model/1",
+  "name": "kolibri1",
+  "describes": "Aleph-Alpha Kolibri-1 (kolibri1): 50 layers, 40 sliding (window 513) + 10 full attention layers, 384 routed experts (6 chosen, sigmoid scores, learned bias) + 1 shared expert per layer, sandwich norms",
+  "match": {
+    "model_type": [
+      "kolibri1"
+    ]
   },
-  {
-   "role": "experts",
-   "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
-   "kind": "packed"
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "router",
+      "match": "{layer}moe\\.router\\.expert_bias$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm|post_attn_norm|post_ffn_norm|self_attn\\.(q|k)_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_proj": "attn",
+    "self_attn.k_proj": "attn",
+    "self_attn.v_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.shared_experts.gate_proj": "shared",
+    "mlp.shared_experts.up_proj": "shared",
+    "mlp.shared_experts.down_proj": "shared"
   },
-  {
-   "role": "shared",
-   "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
-   "kind": "packed"
+  "rounding": {
+    "onesided": [
+      "self_attn.v_proj"
+    ],
+    "shared_expert_inputs": [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
   },
-  {
-   "role": "router",
-   "match": "{layer}mlp\\.gate\\.weight$",
-   "kind": "exact"
+  "engine_groups": [
+    [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj"
+    ],
+    [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj": "attn_in",
+      "self_attn.k_proj": "attn_in",
+      "self_attn.v_proj": "attn_in",
+      "self_attn.o_proj": "attn_out",
+      "mlp.shared_experts.gate_proj": "sh_in",
+      "mlp.shared_experts.up_proj": "sh_in",
+      "mlp.shared_experts.down_proj": "sh_out"
+    },
+    "group_patterns": []
   },
-  {
-   "role": "router",
-   "match": "{layer}moe\\.router\\.expert_bias$",
-   "kind": "exact"
+  "architecture": {
+    "code_path": "decoder",
+    "transformers_module": "transformers.models.kolibri1.modeling_kolibri1",
+    "classes": {
+      "layer": "Kolibri1DecoderLayer",
+      "norm": "Kolibri1RMSNorm",
+      "rotary": "Kolibri1RotaryEmbedding",
+      "inmemory_model": null
+    },
+    "text_config": null,
+    "layer_types": {
+      "sliding_attention": "create_sliding_window_causal_mask",
+      "full_attention": "create_causal_mask"
+    },
+    "default_layer_type": null,
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": "per_expert_checkpoint"
+    },
+    "routers": {
+      "Kolibri1TopKRouter": "sigmoid_bias_topk"
+    },
+    "checkpoint_renames": {
+      "moe.router.expert_bias": "mlp.gate.e_score_correction_bias",
+      "post_attn_norm": "post_self_attn_layernorm",
+      "post_ffn_norm": "post_mlp_layernorm"
+    },
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [],
+    "inmemory": false
   },
-  {
-   "role": "norms",
-   "match": "{layer}(input_layernorm|post_attention_layernorm|post_attn_norm|post_ffn_norm|self_attn\\.(q|k)_norm)\\.weight$",
-   "kind": "exact"
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": []
   },
-  {
-   "role": "norms",
-   "match": "{prefix}norm\\.weight$",
-   "kind": "exact"
+  "chat_template": {
+    "file": "tokenizer_config.json",
+    "turn_start": "<|im_start|>",
+    "turn_end": "<|im_end|>",
+    "roles": {
+      "system": "system",
+      "user": "user",
+      "assistant": "assistant",
+      "tool": "tool"
+    },
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": {
+      "syntax": "json_in_tags",
+      "start": "<tool_call>",
+      "end": "</tool_call>",
+      "tools_start": null,
+      "tools_end": null
+    },
+    "stop": [
+      "<|im_end|>",
+      "<|endoftext|>"
+    ],
+    "thinking_switch": "enable_thinking",
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default": "high"
+    },
+    "note": "verified by SecondModel.KolibriPrep against rev 38a4e5bc: <think>/</think> = ids 127907/127908 (not special); tool call json_in_tags '<tool_call>\\n{\"name\": .., \"arguments\": ..}\\n</tool_call>', tools in <tools></tools> in the system turn, tool results as a user turn with <tool_response>; the system turn always exists ('# Reasoning effort\\n\\n<sentence>'); reasoning_effort overrides enable_thinking (off = 'none' or enable_thinking=False alone); thinking-on generation prompt does not open <think>, thinking-off writes '<think>\\n\\n</think>\\n\\n'; no BOS"
   },
-  {
-   "role": "embedding",
-   "match": "{prefix}embed_tokens\\.weight$",
-   "kind": "int8row"
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 0.97,
+      "top_k": 128
+    },
+    "template_kwargs": {},
+    "source": "Kolibri-1 model card (Getting started / vLLM) + generation_config.json, rev 38a4e5bc, verified 17 Nov (no presence penalty given)",
+    "think_max_new": 16384,
+    "think_max_len": 32768
   },
-  {
-   "role": "head",
-   "match": "^lm_head\\.weight$",
-   "kind": "plain8"
+  "memory": {
+    "kv_bytes_per_token": "count('full_attention') * 2 * num_key_value_heads * head_dim * 2",
+    "kv_bytes_per_token_check": null,
+    "kv_fixed_note": "plus the sliding layers' cache capped at the window: count('sliding_attention') x 513 x 2 x num_key_value_heads x head_dim x 2 B (not per token)",
+    "host_side": {
+      "contains": [],
+      "prefixes": []
+    },
+    "embedding_on_card": "int8row",
+    "cards": 1,
+    "card_gib": 64,
+    "card_after_load_gib": 62.6,
+    "reserve_gib": 2.0,
+    "load_overhead_gib": 1.0,
+    "scoring_cap_gib": 50.0,
+    "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
+    "kv_replicated": false,
+    "state_gib_per_seq": 0.0
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [],
+    "replicated": []
   }
- ],
- "linear_roles": {
-  "self_attn.q_proj": "attn",
-  "self_attn.k_proj": "attn",
-  "self_attn.v_proj": "attn",
-  "self_attn.o_proj": "attn",
-  "mlp.shared_experts.gate_proj": "shared",
-  "mlp.shared_experts.up_proj": "shared",
-  "mlp.shared_experts.down_proj": "shared"
- },
- "rounding": {
-  "onesided": [
-   "self_attn.v_proj"
-  ],
-  "shared_expert_inputs": [
-   "mlp.shared_experts.gate_proj",
-   "mlp.shared_experts.up_proj"
-  ]
- },
- "engine_groups": [
-  [
-   "self_attn.q_proj",
-   "self_attn.k_proj",
-   "self_attn.v_proj"
-  ],
-  [
-   "mlp.shared_experts.gate_proj",
-   "mlp.shared_experts.up_proj"
-  ]
- ],
- "budget": {
-  "groups": {
-   "self_attn.q_proj": "attn_in",
-   "self_attn.k_proj": "attn_in",
-   "self_attn.v_proj": "attn_in",
-   "self_attn.o_proj": "attn_out",
-   "mlp.shared_experts.gate_proj": "sh_in",
-   "mlp.shared_experts.up_proj": "sh_in",
-   "mlp.shared_experts.down_proj": "sh_out"
-  },
-  "group_patterns": []
- },
- "architecture": {
-  "code_path": "decoder",
-  "transformers_module": "transformers.models.kolibri1.modeling_kolibri1",
-  "classes": {
-   "layer": "Kolibri1DecoderLayer",
-   "norm": "Kolibri1RMSNorm",
-   "rotary": "Kolibri1RotaryEmbedding",
-   "inmemory_model": null
-  },
-  "text_config": null,
-  "layer_types": {
-   "sliding_attention": "create_sliding_window_causal_mask",
-   "full_attention": "create_causal_mask"
-  },
-  "default_layer_type": null,
-  "moe": true,
-  "experts": {
-   "module": "mlp.experts",
-   "router": "mlp.gate",
-   "layout": "per_expert_checkpoint"
-  },
-  "routers": {
-   "Kolibri1TopKRouter": "sigmoid_bias_topk"
-  },
-  "checkpoint_renames": {
-   "moe.router.expert_bias": "mlp.gate.e_score_correction_bias",
-   "post_attn_norm": "post_self_attn_layernorm",
-   "post_ffn_norm": "post_mlp_layernorm"
-  },
-  "embedding": "embed_tokens.weight",
-  "final_norm": "norm.weight",
-  "head": "lm_head.weight",
-  "drafting": null,
-  "no_grad_linears": [],
-  "inmemory": false
- },
- "config_keys": {
-  "layers": [
-   "num_hidden_layers"
-  ],
-  "hidden_size": [
-   "hidden_size"
-  ],
-  "num_experts": [
-   "num_experts"
-  ],
-  "experts_per_token": [
-   "num_experts_per_tok"
-  ],
-  "expert_width": [
-   "moe_intermediate_size"
-  ],
-  "drafting_layers": []
- },
- "chat_template": {
-  "file": "tokenizer_config.json",
-  "turn_start": "<|im_start|>",
-  "turn_end": "<|im_end|>",
-  "roles": {
-   "system": "system",
-   "user": "user",
-   "assistant": "assistant",
-   "tool": "tool"
-  },
-  "think_start": "<think>",
-  "think_end": "</think>",
-  "tool_call": {
-   "syntax": "json_in_tags",
-   "start": "<tool_call>",
-   "end": "</tool_call>",
-   "tools_start": null,
-   "tools_end": null
-  },
-  "stop": [
-   "<|im_end|>",
-   "<|endoftext|>"
-  ],
-  "thinking_switch": "enable_thinking",
-  "effort_switch": {
-   "name": "reasoning_effort",
-   "values": [
-    "none",
-    "low",
-    "medium",
-    "high"
-   ],
-   "default": "high"
-  },
-  "note": "verified by SecondModel.KolibriPrep against rev 38a4e5bc: <think>/</think> = ids 127907/127908 (not special); tool call json_in_tags '<tool_call>\\n{\"name\": .., \"arguments\": ..}\\n</tool_call>', tools in <tools></tools> in the system turn, tool results as a user turn with <tool_response>; the system turn always exists ('# Reasoning effort\\n\\n<sentence>'); reasoning_effort overrides enable_thinking (off = 'none' or enable_thinking=False alone); thinking-on generation prompt does not open <think>, thinking-off writes '<think>\\n\\n</think>\\n\\n'; no BOS"
- },
- "sampling": {
-  "thinking": {
-   "temperature": 1.0,
-   "top_p": 0.97,
-   "top_k": 128
-  },
-  "template_kwargs": {},
-  "source": "Kolibri-1 model card (Getting started / vLLM) + generation_config.json, rev 38a4e5bc, verified 17 Nov (no presence penalty given)",
-  "think_max_new": 16384,
-  "think_max_len": 32768
- },
- "memory": {
-  "kv_bytes_per_token": "count('full_attention') * 2 * num_key_value_heads * head_dim * 2",
-  "kv_bytes_per_token_check": null,
-  "kv_fixed_note": "plus the sliding layers' cache capped at the window: count('sliding_attention') x 513 x 2 x num_key_value_heads x head_dim x 2 B (not per token)",
-  "host_side": {
-   "contains": [],
-   "prefixes": []
-  },
-  "embedding_on_card": "int8row",
-  "cards": 1,
-  "card_gib": 64,
-  "card_after_load_gib": 62.6,
-  "reserve_gib": 2.0,
-  "load_overhead_gib": 1.0,
-  "scoring_cap_gib": 50.0,
-  "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
-  "kv_replicated": false,
-  "state_gib_per_seq": 0.0
- },
- "verified": false
 }
