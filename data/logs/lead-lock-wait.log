@@ -1,0 +1,38 @@
+# lead with FITQ_EXPERT_LOAD_LOCK: layer-1 lock wait
+# driver stdout/stderr, unedited except: paths shortened, a Triton deprecation warning dropped
+# --- process start 2026-12-08T16:47:48Z UTC
+2026-12-08T16:47:48Z e2 ingest start (fresh 1.0.1 calib)
+ingest result keys: ['dir', 'manifest', 'prebuilt', 'resumed']
+2026-12-08T16:47:57Z e2 ingest exit=0
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': 'd7427071d3ca47c65e6571269e53faa90114a085709c7381786647917a32639b', 'allow_split': False}
+====================================================================================================
+[     6.7s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     6.7s] protect auto: file estimate 562.04 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.0477 (auto)
+[     6.9s] width map: 382 keys -> 32512 tensors: plain8 256, t2:1x:constrained 2304, t2p5:1x:constrained 16384, t3:1x:constrained 11264, t4:keep512:constrained 2304
+[     6.9s] 2 / 2.5-bit weights in this run: 627.065e9 (--allow-lowbit)
+[     9.1s] weight files: sha256 of 65 files (0s)
+[     9.9s] [expert-load-lock] layer 0: acquired after 0.0s wait
+[    44.9s]   layers.0.: 1 linears rounded (0 two-sided) 3.9s
+[    69.4s]   layers.0.: 1 linears rounded (0 two-sided) 17.2s
+[    73.3s]   layers.0.: 1 linears rounded (0 two-sided) 3.2s
+[    77.2s]   layers.0.: 1 linears rounded (0 two-sided) 3.2s
+[    79.8s] L000: encoder 0 sequences, 0 truncation re-runs (0.0000 %)
+[    79.9s] layer 0: 70s
+[    79.9s] [expert-load-lock] layer 1: acquired after 0.0s wait
+[    79.9s] [offload-experts] layer 1: keeping 256 routed experts on CPU RAM (32.00 GiB), streaming chunks of 32 experts (4.00 GiB/chunk) [forced (--offload-experts always)]
+[   178.5s]   layer 1: base rows route 1048576 expert-tokens; per expert min 742 median 3591 max 38669, 0 experts without a token
+[   261.7s]   WARNING: layer 1: 242 of 256 experts saw < 16384 tokens (min=1536, zero=0); shrinkage fallback applied
+[   263.5s] layer 1: captured in 184s, open layers [1]
+[   265.7s] layer 1: 186s
+[   384.4s] [expert-load-lock] layer 1: acquired after 118.7s wait
+[   429.8s] [offload-experts] layer 1: keeping 256 routed experts on CPU RAM (32.00 GiB), streaming chunks of 32 experts (4.00 GiB/chunk) [forced (--offload-experts always)]
+[   430.0s] lead: L001, 16 open expert chunks
+[   440.9s]   mem tap 0048: allocated 23.57 GiB

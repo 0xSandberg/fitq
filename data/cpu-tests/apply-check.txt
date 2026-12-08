@@ -1,0 +1,10 @@
+fresh clone of https://github.com/Morrowmake/fitq main: b2f7e38 (2026-12-08T20:09:33Z)
+git apply --check OK  0001-round-experts-release-group.patch
+git apply --check OK  0101-gc-and-mem-log-per-tap-group.patch
+git apply --check OK  0102-ergo-expert-load-lock.patch
+git apply --check OK  0103-expert-hessians-blend-in-place.patch
+stacked in order 0001,0103,0101,0102: 0001 OK
+stacked in order 0001,0103,0101,0102: 0103 OK
+stacked in order 0001,0103,0101,0102: 0101 OK
+stacked in order 0001,0103,0101,0102: 0102 OK
+ 4 files changed, 54 insertions(+), 5 deletions(-)

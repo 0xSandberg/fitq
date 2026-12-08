@@ -1,0 +1,40 @@
+[   353.6s]   mem gc tap 0040: 36 objects collected, allocated 7.06 -> 7.06 GiB
+[   353.6s]   mem tap 0040: peak allocated 10.94 GiB, peak reserved 15.39 GiB, now allocated 7.06 GiB
+[   666.3s]   mem gc tap 0048: 329 objects collected, allocated 10.48 -> 9.73 GiB
+[   666.3s]   mem tap 0048: peak allocated 16.24 GiB, peak reserved 20.86 GiB, now allocated 9.73 GiB
+[   980.7s]   mem gc tap 0056: 257 objects collected, allocated 10.23 -> 9.73 GiB
+[   980.7s]   mem tap 0056: peak allocated 16.49 GiB, peak reserved 21.11 GiB, now allocated 9.73 GiB
+[  1293.1s]   mem gc tap 0064: 246 objects collected, allocated 10.73 -> 9.73 GiB
+[  1293.1s]   mem tap 0064: peak allocated 16.49 GiB, peak reserved 20.86 GiB, now allocated 9.73 GiB
+[  1606.1s]   mem gc tap 0072: 257 objects collected, allocated 10.23 -> 9.73 GiB
+[  1606.1s]   mem tap 0072: peak allocated 16.49 GiB, peak reserved 21.36 GiB, now allocated 9.73 GiB
+[  1921.2s]   mem gc tap 0080: 246 objects collected, allocated 10.73 -> 9.73 GiB
+[  1921.2s]   mem tap 0080: peak allocated 16.49 GiB, peak reserved 21.36 GiB, now allocated 9.73 GiB
+[  2233.9s]   mem gc tap 0088: 257 objects collected, allocated 10.23 -> 9.73 GiB
+[  2233.9s]   mem tap 0088: peak allocated 16.49 GiB, peak reserved 20.86 GiB, now allocated 9.73 GiB
+[  2546.7s]   mem gc tap 0096: 246 objects collected, allocated 10.74 -> 9.73 GiB
+[  2546.7s]   mem tap 0096: peak allocated 16.49 GiB, peak reserved 21.36 GiB, now allocated 9.73 GiB
+[  2859.9s]   mem gc tap 0104: 257 objects collected, allocated 10.23 -> 9.73 GiB
+[  2859.9s]   mem tap 0104: peak allocated 16.49 GiB, peak reserved 21.36 GiB, now allocated 9.73 GiB
+[  3174.7s]   mem gc tap 0112: 246 objects collected, allocated 10.74 -> 9.73 GiB
+[  3174.7s]   mem tap 0112: peak allocated 16.49 GiB, peak reserved 21.36 GiB, now allocated 9.73 GiB
+[  3487.1s]   mem gc tap 0120: 257 objects collected, allocated 10.23 -> 9.73 GiB
+[  3487.1s]   mem tap 0120: peak allocated 16.49 GiB, peak reserved 20.86 GiB, now allocated 9.73 GiB
+[  3799.7s]   mem gc tap 0128: 246 objects collected, allocated 10.74 -> 9.73 GiB
+[  3799.7s]   mem tap 0128: peak allocated 16.49 GiB, peak reserved 21.37 GiB, now allocated 9.73 GiB
+[  4119.1s]   mem gc tap 0136: 257 objects collected, allocated 10.24 -> 9.73 GiB
+[  4119.1s]   mem tap 0136: peak allocated 16.49 GiB, peak reserved 21.37 GiB, now allocated 9.73 GiB
+[  4431.1s]   mem gc tap 0144: 246 objects collected, allocated 10.74 -> 9.73 GiB
+[  4431.1s]   mem tap 0144: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.73 GiB
+[  4743.5s]   mem gc tap 0152: 257 objects collected, allocated 10.24 -> 9.73 GiB
+[  4743.5s]   mem tap 0152: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.73 GiB
+[  5057.4s]   mem gc tap 0160: 246 objects collected, allocated 10.74 -> 9.74 GiB
+[  5057.4s]   mem tap 0160: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.74 GiB
+[  5369.5s]   mem gc tap 0168: 257 objects collected, allocated 10.24 -> 9.74 GiB
+[  5369.5s]   mem tap 0168: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.74 GiB
+[  5681.9s]   mem gc tap 0176: 246 objects collected, allocated 10.74 -> 9.74 GiB
+[  5681.9s]   mem tap 0176: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.74 GiB
+[  5996.2s]   mem gc tap 0184: 257 objects collected, allocated 10.24 -> 9.74 GiB
+[  5996.2s]   mem tap 0184: peak allocated 16.49 GiB, peak reserved 20.87 GiB, now allocated 9.74 GiB
+[  6308.2s]   mem gc tap 0192: 246 objects collected, allocated 10.74 -> 9.74 GiB
+[  6308.2s]   mem tap 0192: peak allocated 16.50 GiB, peak reserved 20.87 GiB, now allocated 9.74 GiB

@@ -1,0 +1,65 @@
+2026-12-08T21:22:46Z all start tree=t-all head=b2f7e38 extra_env=FITQ_GC_EACH_TAP=1 FITQ_MEM_LOG=1
+ fitq/convert/capture.py | 12 +++++++++---
+ fitq/convert/layer.py   | 18 ++++++++++++++++--
+ 2 files changed, 25 insertions(+), 5 deletions(-)
+ M fitq/convert/capture.py
+ M fitq/convert/layer.py
+?? tests/test_round_experts_group_release.py
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': '74f26eab9ba1f6401fcb9004b80ac5a322493bf0f2f2ba56607c0e7548bf4820', 'allow_split': False}
+====================================================================================================
+[     1.3s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     1.3s] protect auto: file estimate 1.16 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.7931 (auto)
+[     1.3s] width map: 22 keys -> 40 tensors: plain8 16, t2:1x:constrained 4, t2p5:1x:constrained 8, t3:1x:constrained 8, t4:keep512:constrained 4
+[     1.3s] 2 / 2.5-bit weights in this run: 0.201e9 (--allow-lowbit)
+[     4.0s] weight files: sha256 of 5 files (3s)
+<venv>/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+[    26.3s]   layers.0.: 4 linears rounded (0 two-sided) 16.0s
+[    27.0s] L000: encoder 0 sequences, 0 truncation re-runs (0.0000 %)
+[    27.1s] layer 0: 22s
+[    27.1s] [offload-experts] layer 1: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[    28.4s]   layer 1: base rows route 8192 expert-tokens; per expert min 1239 median 1641 max 2928, 0 experts without a token
+[    28.8s]   WARNING: layer 1: 4 of 4 experts saw < 8192 tokens (min=2403, zero=0); shrinkage fallback applied
+[    46.4s]   layers.1.: 4 linears rounded (0 two-sided) 15.8s
+[    47.0s]   mem tap 0000: allocated 2.98 GiB
+[   105.6s]   layers.1.: 4 experts rounded (one-sided)
+[   106.9s] L001: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   107.1s] layer 1: 80s
+[   107.1s] [offload-experts] layer 2: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[   108.1s]   layer 2: base rows route 8192 expert-tokens; per expert min 758 median 1644 max 3789, 0 experts without a token
+[   108.5s]   WARNING: layer 2: 4 of 4 experts saw < 8192 tokens (min=1724, zero=0); shrinkage fallback applied
+[   126.2s]   layers.2.: 4 linears rounded (0 two-sided) 15.8s
+[   126.7s]   mem tap 0000: allocated 3.05 GiB
+[   214.6s]   layers.2.: 4 experts rounded (one-sided)
+[   216.4s] L002: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   216.6s] layer 2: 109s
+[   216.6s] [offload-experts] layer 3: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[   217.6s]   layer 3: base rows route 8192 expert-tokens; per expert min 884 median 1691 max 2971, 0 experts without a token
+[   218.0s]   WARNING: layer 3: 4 of 4 experts saw < 8192 tokens (min=1793, zero=0); shrinkage fallback applied
+[   241.6s]   layers.3.: 4 linears rounded (0 two-sided) 21.8s
+[   242.2s]   mem tap 0000: allocated 3.13 GiB
+[   301.4s]   layers.3.: 4 experts rounded (one-sided)
+[   302.8s] L003: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   303.0s] layer 3: 86s
+[   304.1s]   head Hessian kept: <path>/out/all.work/head_hessian.pt (4096 tokens)
+[   319.5s]   output layer: plain 8-bit, LDLQ on the head Hessian, proxy 1.459e-05
+[   319.5s]   embedding: exact
+[   319.6s] pre-assembly cleanup: reclaimed 0.134 GB of finished scratch (streams)
+[   319.6s] WARNING: <path>/src/tiny-src has no LICENSE file: the output folder will carry none (check the model license requirements for redistribution)
+[   319.8s] protect: role         why   from                   to                     tensors      +GB
+[   319.8s] protect: total                                                                  0    0.000
+[   321.9s] writing: 116 tensors planned (2s, 12 processes x 2 threads)
+[   321.9s] write pool plan: pid 2638725: 4 sources 0s cpu/wall 1.00 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2
+[   324.4s] write pool put: pid 2638721: 1 sources 1s cpu/wall 0.89 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 2638724: 1 sources 1s cpu/wall 0.85 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 2638725: 1 sources 1s cpu/wall 0.96 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 2638726: 1 sources 1s cpu/wall 0.84 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2
+[   327.9s] wrote <path>/out/all: model.fitq (1.385 GB) + 7 model files
+[   327.9s] clock (card-s over 1 jobs): statistics 0, capture 9, rounding 105, packing 198, writing 8, other 7; total 328; 0.973e9 weights packed
+[cardcheck] torch.cuda.max_memory_allocated=6342860288 bytes (5.907 GiB)
+2026-12-08T21:28:17Z all exit=0 peak_vram_MiB=7614

@@ -1,0 +1,43 @@
+# worker 1 alone, --offload-experts never: OOM in expert_hessians at layer 1
+# driver stdout/stderr, unedited except: paths shortened, a Triton deprecation warning dropped
+# --- process start 2026-12-08T15:02:54Z UTC
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': 'd7427071d3ca47c65e6571269e53faa90114a085709c7381786647917a32639b', 'allow_split': False}
+====================================================================================================
+[     6.6s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     6.6s] protect auto: file estimate 562.04 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.0477 (auto)
+[     6.8s] width map: 382 keys -> 32512 tensors: plain8 256, t2:1x:constrained 2304, t2p5:1x:constrained 16384, t3:1x:constrained 11264, t4:keep512:constrained 2304
+[     6.8s] 2 / 2.5-bit weights in this run: 627.065e9 (--allow-lowbit)
+[     9.0s] weight files: sha256 of 65 files (0s)
+[     9.7s] resuming at layer 2 (phase trunk)
+[    59.2s] worker: L001, 16 open expert chunks
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "fitq/convert/driver.py", line 2818, in <module>
+    main()
+  File "fitq/convert/driver.py", line 2199, in main
+    did = work_layer(name) or did
+          ^^^^^^^^^^^^^^^^
+  File "fitq/convert/driver.py", line 1701, in work_layer
+    round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store,
+  File "site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/layer.py", line 1116, in round_experts
+    (pos_sub, es_sub, got_sub, [prep_sub(False, pos_sub, es_sub, got_sub), prep_sub(True, pos_sub, es_sub, got_sub)])
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/layer.py", line 978, in prep_sub
+    Hq, R = expert_hessians(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/capture.py", line 767, in expert_hessians
+    Hq = alpha * Rg + (1 - alpha + eps) * A
+         ~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB. GPU 0 has a total capacity of 63.40 GiB of which 1.93 GiB is free. Including non-PyTorch memory, this process has 61.46 GiB memory in use. Of the allocated memory 59.05 GiB is allocated by PyTorch, and 2.01 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)

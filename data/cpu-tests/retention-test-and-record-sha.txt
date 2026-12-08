@@ -1,0 +1,13 @@
+== retention test, test file on main (fails) then fix/release-group (passes)
+E       AssertionError: 36 Hessian/Item objects of tap group 0 still alive at tap group 1
+E       AssertionError: 18 Hessian/Item objects of tap group 0 still alive at tap group 1
+2 failed in 1.43s
+2 passed in 1.35s
+== records sha256 on fix/release-group
+together=True: 145 records
+together=False: 145 records
+sha256 cc77e9d06c8c90acd56de436d2ca4832eba9cea38c1232f3161d1445b851d176
+== records sha256 on main
+together=True: 145 records
+together=False: 145 records
+sha256 cc77e9d06c8c90acd56de436d2ca4832eba9cea38c1232f3161d1445b851d176

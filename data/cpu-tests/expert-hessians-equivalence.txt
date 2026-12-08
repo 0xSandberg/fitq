@@ -1,0 +1,8 @@
+== fix/0103 d24f46d: expert_hessians old vs new (incl. gbar = 0 and gbar = NaN experts)
+mode=blend  down=False bit-equal=True elements-differing=0/1048576 max-rel-diff=0.000e+00
+mode=blend  down=True  bit-equal=True elements-differing=0/262144 max-rel-diff=0.000e+00
+mode=routed down=False bit-equal=True elements-differing=0/1048576 max-rel-diff=0.000e+00
+mode=routed down=True  bit-equal=True elements-differing=0/262144 max-rel-diff=0.000e+00
+mode=all    down=False bit-equal=True elements-differing=0/1048576 max-rel-diff=0.000e+00
+mode=all    down=True  bit-equal=True elements-differing=0/262144 max-rel-diff=0.000e+00
+== retention test, test file on main (fails) then fix/release-group (passes)

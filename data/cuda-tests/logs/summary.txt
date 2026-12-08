@@ -1,0 +1,6 @@
+main exit=0 verify rc=0
+ret exit=0 verify rc=0
+p0103 exit=0 verify rc=0
+p0101 exit=0 verify rc=0
+all exit=0 verify rc=0
+ALLDONE

@@ -1,0 +1,16 @@
+Card-side check of the round_experts release-group change (0001)
+
+Card: CMP 170HX 64 GB (PyTorch 63.40 GiB), sm_80. Ergo, layer 1, lead process.
+Same config before and after; the only difference is the 0001 change.
+
+Tree: fitq v1.0.1 (b2f7e38) plus other local patches: an expert-tap host
+handoff, the in-place blend (0103) and the gc / mem-log patch (0101). It is not
+main + 0001 alone. The delta below comes from adding 0001 alone to that stack.
+
+Allocated after tap.result() (FITQ_MEM_LOG line; tap ids are claim offsets):
+  before 0001:  first group 11.57 GiB -> second group 36.15 GiB  (+24.58)
+  after 0001:   first group 11.57 GiB -> second group 11.15 GiB
+
+Peak around expert_hessians (down kind):
+  before 0001:  57.15 GiB
+  after 0001:   32.15 GiB

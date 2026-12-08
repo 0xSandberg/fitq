@@ -1,0 +1,26 @@
+CPU only (torch 2.15.0+cpu, no CUDA toolkit), WSL2 Ubuntu 24.04; full tests/ directory
+== main b2f7e38
+9 failed, 236 passed, 17 skipped, 56 warnings in 82.82s (0:01:22)
+== fix/release-group ed54ef4
+9 failed, 238 passed, 17 skipped, 56 warnings in 81.20s (0:01:21)
+== fix/0103 d24f46d
+9 failed, 236 passed, 17 skipped, 56 warnings in 81.00s (0:01:21)
+== fix/0101 64fdf86
+9 failed, 236 passed, 17 skipped, 56 warnings in 80.97s (0:01:20)
+== opt/0102 6556af5
+9 failed, 236 passed, 17 skipped, 56 warnings in 81.34s (0:01:21)
+== failing test ids identical to main on every branch?
+fix_release-group: same failing set as main
+fix_0103: same failing set as main
+fix_0101: same failing set as main
+opt_0102: same failing set as main
+== failing on main:
+FAILED tests/test_asymmetric_effort_and_batching.py::test_codechoice_value_equality_grouping_and_planted_fault_red
+FAILED tests/test_asymmetric_effort_and_batching.py::test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact
+FAILED tests/test_asymmetric_effort_and_batching.py::test_scale_floor_amp_guard_planted_fault_still_red
+FAILED tests/test_disk_wins.py::test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault
+FAILED tests/test_disk_wins.py::test_pre_table_stream_reclaim_and_mid_table_crash_resume
+FAILED tests/test_down_hout_and_guards.py::test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes
+FAILED tests/test_down_hout_and_guards.py::test_round_experts_shared_down_hout_composes_with_offload_and_batching
+FAILED tests/test_expert_offload.py::test_recorder_tap_hout_stats_and_round_experts_bit_exact
+FAILED tests/test_expert_offload.py::test_end_to_end_hout_and_driver_conversion_bit_exact

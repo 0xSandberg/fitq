@@ -1,0 +1,116 @@
+# lead, --offload-experts auto (default): no offload line, OOM in expert_hessians at layer 1
+# note: a second lead process was started on the same card by our job runner at the same time; it died at startup
+#   (capture.py:101 OOM, 'Process ... has 54.76 GiB' = the other lead). The surviving process ran layers 0-1 alone and is
+#   the one that OOMs at capture.py:767 with 61.53 GiB in its own process. Its output is interleaved below.
+# driver stdout/stderr, unedited except: paths shortened, a Triton deprecation warning dropped
+# --- process start 2026-12-08T14:24:13Z UTC
+[    61.6s]   layers.0.: 1 linears rounded (0 two-sided) 3.9s
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': 'd7427071d3ca47c65e6571269e53faa90114a085709c7381786647917a32639b', 'allow_split': False}
+====================================================================================================
+[     7.0s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     7.0s] protect auto: file estimate 562.04 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.0477 (auto)
+[     7.2s] width map: 382 keys -> 32512 tensors: plain8 256, t2:1x:constrained 2304, t2p5:1x:constrained 16384, t3:1x:constrained 11264, t4:keep512:constrained 2304
+[     7.3s] 2 / 2.5-bit weights in this run: 627.065e9 (--allow-lowbit)
+[     9.7s] weight files: sha256 of 65 files (0s)
+[    10.4s] resuming at layer 0 (phase trunk)
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "fitq/convert/driver.py", line 2818, in <module>
+    main()
+  File "fitq/convert/driver.py", line 2472, in main
+    run(streams["base"], a.calib_bs, with_up=fuse_up)
+  File "fitq/convert/driver.py", line 2429, in run
+    y = arch.run_layer(layer, l, x, st.ids[rows], **app_kw)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/arch.py", line 945, in run_layer
+    y = layer(x, **self.layer_kwargs_for(l, B, S))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1798, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/families/ergo.py", line 298, in forward
+    h = self.attention(h, position_embeddings=position_embeddings, attention_mask=attention_mask)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1798, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/families/ergo.py", line 123, in forward
+    qkv = self.wqkv(hidden_states).view(bsz, seqlen, self.num_heads + 2 * self.num_kv_heads, self.head_dim)
+          ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1893, in _call_impl
+    return inner()
+           ^^^^^^^
+  File "site-packages/torch/nn/modules/module.py", line 1854, in inner
+    hook_result = hook(self, args, result)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/capture.py", line 101, in f
+    h = syrk_gram(X)
+        ^^^^^^^^^^^^
+  File "fitq/convert/syrk.py", line 446, in syrk_gram
+    if out_dtype is None and not is_gram_psd(H32, psd_tol):
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/syrk.py", line 378, in is_gram_psd
+    Hc = (Hc + Hc.T).mul_(0.5)
+          ~~~^~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 256.00 MiB. GPU 0 has a total capacity of 63.40 GiB of which 138.56 MiB is free. Process 66848 has 54.76 GiB memory in use. Including non-PyTorch memory, this process has 8.48 GiB memory in use. Of the allocated memory 7.86 GiB is allocated by PyTorch, and 213.77 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+[    89.1s]   layers.0.: 1 linears rounded (0 two-sided) 19.9s
+[    93.1s]   layers.0.: 1 linears rounded (0 two-sided) 3.3s
+[    97.1s]   layers.0.: 1 linears rounded (0 two-sided) 3.2s
+[    99.7s] L000: encoder 0 sequences, 0 truncation re-runs (0.0000 %)
+[    99.8s] layer 0: 85s
+[   119.2s]   layer 1: base rows route 1048576 expert-tokens; per expert min 0 median 0 max 131072, 248 experts without a token
+[   126.4s]   WARNING: layer 1: 247 of 256 experts saw < 16384 tokens (min=766, zero=0); shrinkage fallback applied
+[   128.2s] layer 1: captured in 28s, open layers [1]
+[   128.3s] layer 1: 29s
+[   189.4s]   layers.1.: 1 linears rounded (0 two-sided) 3.2s
+[   193.2s]   layers.1.: 1 linears rounded (0 two-sided) 3.2s
+[   196.8s]   layers.1.: 1 linears rounded (0 two-sided) 3.2s
+[   200.5s]   layers.1.: 1 linears rounded (0 two-sided) 3.2s
+[   200.7s] lead: L001 dense task 72s
+[   200.8s] lead: L001, 16 open expert chunks
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "fitq/convert/driver.py", line 2818, in <module>
+    main()
+  File "fitq/convert/driver.py", line 2341, in main
+    pipeline_wait(pending, a.pipeline, lead_work, lead_assemble, lead_idle)
+  File "fitq/convert/runtime/workers.py", line 459, in pipeline_wait
+    did = work(j)
+          ^^^^^^^
+  File "fitq/convert/driver.py", line 2281, in lead_work
+    return work_layer(name, who="lead")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/driver.py", line 1701, in work_layer
+    round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store,
+  File "site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/layer.py", line 1116, in round_experts
+    (pos_sub, es_sub, got_sub, [prep_sub(False, pos_sub, es_sub, got_sub), prep_sub(True, pos_sub, es_sub, got_sub)])
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/layer.py", line 978, in prep_sub
+    Hq, R = expert_hessians(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/capture.py", line 767, in expert_hessians
+    Hq = alpha * Rg + (1 - alpha + eps) * A
+         ~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB. GPU 0 has a total capacity of 63.40 GiB of which 1.86 GiB is free. Including non-PyTorch memory, this process has 61.53 GiB memory in use. Of the allocated memory 59.07 GiB is allocated by PyTorch, and 2.02 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)

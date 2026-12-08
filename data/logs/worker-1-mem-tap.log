@@ -1,0 +1,66 @@
+# worker 1: runs that reached a second tap group (tap ids are expert offsets claimed by this process)
+# driver stdout/stderr, unedited except: paths shortened, a Triton deprecation warning dropped
+# --- process start 2026-12-08T16:47:50Z UTC
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': 'd7427071d3ca47c65e6571269e53faa90114a085709c7381786647917a32639b', 'allow_split': False}
+====================================================================================================
+[     6.9s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     6.9s] protect auto: file estimate 562.04 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.0477 (auto)
+[     7.2s] width map: 382 keys -> 32512 tensors: plain8 256, t2:1x:constrained 2304, t2p5:1x:constrained 16384, t3:1x:constrained 11264, t4:keep512:constrained 2304
+[     7.3s] 2 / 2.5-bit weights in this run: 627.065e9 (--allow-lowbit)
+[     9.7s] weight files: sha256 of 65 files (0s)
+[    10.5s] resuming at layer 0 (phase trunk)
+[   278.1s] [expert-load-lock] layer 1: acquired after 36.8s wait
+[   318.5s] [offload-experts] layer 1: keeping 256 routed experts on CPU RAM (32.00 GiB), streaming chunks of 32 experts (4.00 GiB/chunk) [forced (--offload-experts always)]
+[   323.7s]   layers.1.: 1 linears rounded (0 two-sided) 3.9s
+[   328.0s]   layers.1.: 1 linears rounded (0 two-sided) 3.6s
+[   332.2s]   layers.1.: 1 linears rounded (0 two-sided) 3.4s
+[   336.4s]   layers.1.: 1 linears rounded (0 two-sided) 3.5s
+[   336.7s] worker: L001 dense task 95s
+[   336.8s] worker: L001, 15 open expert chunks
+[   353.4s]   mem tap 0016: allocated 23.56 GiB
+[   864.3s]   mem tap 0096: allocated 48.14 GiB
+  [hinv_chol] layers.1.feed_forward.experts.99.gate_up: input Hessian: FP64 Cholesky (8192, 8192) (need ~1.75 GiB) exceeds free GPU VRAM (1.67 GiB); running exact FP64 CPU Cholesky
+  [hinv_chol] layers.1.feed_forward.experts.100.gate_up: input Hessian: FP64 Cholesky (8192, 8192) (need ~1.75 GiB) exceeds free GPU VRAM (1.16 GiB); running exact FP64 CPU Cholesky
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "fitq/convert/driver.py", line 2818, in <module>
+    main()
+  File "fitq/convert/driver.py", line 2199, in main
+    did = work_layer(name) or did
+          ^^^^^^^^^^^^^^^^
+  File "fitq/convert/driver.py", line 1701, in work_layer
+    round_experts(exb, *args[:4], calls, hx, args[4], log, tap_chunk=a.tap_chunk, chunks=store,
+  File "site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/layer.py", line 1131, in round_experts
+    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/twosided.py", line 625, in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/twosided.py", line 694, in _round_storage_order
+    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/rounding.py", line 263, in ldlq_multi
+    live = {i: next(g) for i, g in enumerate(steps)}   # i -> (wb, col) awaiting its quantised block
+               ^^^^^^^
+  File "fitq/convert/rounding.py", line 306, in _ldlq_steps
+    U64 = hinv_chol(Hd, f"{what}: input Hessian")
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "fitq/convert/rounding.py", line 189, in hinv_chol
+    if not bool(torch.isfinite(U).all()):
+                ^^^^^^^^^^^^^^^^^
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 512.00 MiB. GPU 0 has a total capacity of 63.40 GiB of which 161.38 MiB is free. Including non-PyTorch memory, this process has 63.23 GiB memory in use. Of the allocated memory 62.28 GiB is allocated by PyTorch, and 517.30 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)

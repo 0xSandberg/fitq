@@ -1,0 +1,4 @@
+== fix/0101 64fdf86, FITQ_GC_EACH_TAP=1 FITQ_MEM_LOG=1: synthetic round_experts records
+together=True: 145 records
+together=False: 145 records
+sha256 cc77e9d06c8c90acd56de436d2ca4832eba9cea38c1232f3161d1445b851d176

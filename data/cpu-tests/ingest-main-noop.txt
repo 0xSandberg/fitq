@@ -1,0 +1,3 @@
+$ python -m fitq.text.ingest --json-config '{}'; echo "exit=$?"   # fitq main b2f7e38, CPU venv
+exit=0
+(no output, no files written)
