@@ -37,58 +37,6 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "fitq" / "format" / "models"
 FAMILIES_DIR = ROOT / "fitq" / "convert" / "families"
 
-# Explicit allowlist of genuinely TP-replicated (unsharded) linear_roles across all fitq/format/models/*.json.
-KNOWN_TP_REPLICATED_LINEAR_ROLES = frozenset({
-    # MLA / latent down-projections & single-head KV/indexer keys
-    "attn.wq_a",
-    "attn.wkv",
-    "attn.compressor.wkv",
-    "attn.compressor.wgate",
-    "self_attn.q_a_proj",
-    "self_attn.kv_a_proj_with_mqa",
-    "self_attn.indexer.index_qk_proj",
-    # Small linear_gate / router / sink / conv-weight projections (exact or replicated)
-    "attn.indexer.weights_proj",
-    "self_attn.indexer.weights_proj",
-    "self_attn.b_proj",
-    "self_attn.forget_gate.f_a_proj",
-    "self_attn.forget_gate.f_b_proj",
-    "self_attn.g_a_proj",
-    "self_attn.g_b_proj",
-    "self_attn.relative_position_bias.linear",
-    "self_attn.sink_proj",
-    "self_attn.k_proj.sconv.weight_proj",
-    "self_attn.v_proj.sconv.weight_proj",
-    "q_message_gate.forget_gate_proj",
-    "q_message_gate.message_gate_proj",
-    "k_message_gate.forget_gate_proj",
-    "k_message_gate.message_gate_proj",
-    "v_message_gate.forget_gate_proj",
-    "v_message_gate.message_gate_proj",
-    "mlp_message_gate.forget_gate_proj",
-    "mlp_message_gate.message_gate_proj",
-    "linear_attn.in_proj_a",
-    "linear_attn.in_proj_b",
-    "mlp.shared_expert_gate",
-    # Host-side PLE / Engram projections & hyper-connection mixers
-    "engram.wkv",
-    "ple.key_proj",
-    "ple.value_proj",
-    "attn_hyper_connection.input_mix_weight_down",
-    "attn_hyper_connection.input_mix_weight_up",
-    "mlp_hyper_connection.input_mix_weight_down",
-    "mlp_hyper_connection.input_mix_weight_up",
-    "attn_hyper_connection.block_inject_weight",
-    "mlp_hyper_connection.block_inject_weight",
-    "hyper_connection_mixer.input_mix_weight_down",
-    "hyper_connection_mixer.input_mix_weight_up",
-    # MTP fusion projections
-    "eh_proj",
-    "fc",
-    "fc_embedding",
-    "fc_hidden",
-})
-
 
 def _test_device() -> torch.device:
     return torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
@@ -108,7 +56,8 @@ def _all_family_modules() -> list[str]:
 
 # ---------------------------------------------------------------------------------------------------- 1. TP-sharding
 def test_tp_sharding_completeness_across_all_models_and_families():
-    """Every linear_roles entry in all 15 models/*.json is classified in hadamard.py and all 6 family modules register."""
+    """Every linear_roles entry in all models/*.json is classified via declarative tp_sharding / hadamard.py."""
+    from fitq.convert import settings
     from fitq.convert.arch import _FAMILY_CLASSES
     from fitq.convert.settings import CODE_PATHS, discover_family_code_paths
     from fitq.format.hadamard import Rotations, is_tp_col_sharded, is_tp_row_sharded
@@ -123,21 +72,25 @@ def test_tp_sharding_completeness_across_all_models_and_families():
     unclassified: list[tuple[str, str]] = []
     seen_code_paths: set[str] = set()
     checked_roles = 0
+    all_replicated: set[str] = set()
 
     for jf in json_files:
-        doc = json.loads(jf.read_text(encoding="utf-8"))
-        cp = (doc.get("architecture") or {}).get("code_path")
+        st = settings.load(jf)
+        cp = st.arch.get("code_path")
         assert isinstance(cp, str) and cp in registered, f"{jf.name}: unregistered code_path {cp!r}"
         seen_code_paths.add(cp)
-        for lin_name in (doc.get("linear_roles") or {}):
+        tp_spec = st.caps.tp_spec
+        rep_roles = st.caps.tp_replicated
+        all_replicated |= set(rep_roles)
+        for lin_name in st.linear_roles:
             checked_roles += 1
-            is_col = is_tp_col_sharded(f"L0.in.{lin_name}")
-            is_row = is_tp_row_sharded(f"L0.out.{lin_name}")
-            is_rep = lin_name in KNOWN_TP_REPLICATED_LINEAR_ROLES
+            is_col = is_tp_col_sharded(f"L0.in.{lin_name}", tp_spec=tp_spec)
+            is_row = is_tp_row_sharded(f"L0.out.{lin_name}", tp_spec=tp_spec)
+            is_rep = lin_name in rep_roles
             if not (is_col or is_row or is_rep):
                 unclassified.append((jf.name, lin_name))
             assert not (is_rep and (is_col or is_row)), (
-                f"{jf.name}: {lin_name!r} is both sharded in hadamard.py and in replicated allowlist"
+                f"{jf.name}: {lin_name!r} is both sharded in hadamard.py and declared replicated in {jf.name}"
             )
 
     assert checked_roles > 0
@@ -157,7 +110,7 @@ def test_tp_sharding_completeness_across_all_models_and_families():
     assert not (
         is_tp_col_sharded(f"L0.in.{planted}")
         or is_tp_row_sharded(f"L0.out.{planted}")
-        or planted in KNOWN_TP_REPLICATED_LINEAR_ROLES
+        or planted in all_replicated
     )
 
 

@@ -307,9 +307,11 @@ def is_looped_arch(arch) -> bool:
 
 
 def has_history_arch(arch) -> bool:
+    if not all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out")):
+        return False
     if hasattr(arch, "has_history"):
         return bool(arch.has_history)
-    return all(callable(getattr(arch, fn, None)) for fn in ("history_refs", "history_pack", "history_out"))
+    return True
 
 
 def arch_schedule_info(arch, *, n_layers: int | None = None) -> ArchScheduleInfo:

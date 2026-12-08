@@ -29,12 +29,13 @@ When a newly released model introduces custom tensor names, a new MoE routing fo
 
 ### Case A — Standard `transformers` layers with custom names (1 file)
 1. Copy the closest profile in `fitq/format/models/*.json` to `fitq/format/models/<family>.json`.
-2. Update `match.model_type`, `prefix`, `roles`, `linear_roles`, `budget.groups`, `architecture`, and `memory`.
+2. Update `match.model_type`, `prefix`, `roles`, `linear_roles`, `tp_sharding`, `budget.groups`, `architecture`, `chat_template`, and `memory`.
+   - Declarative `ModelCapabilities` fields in `architecture` and `tp_sharding` (such as `experts.{gated,post_norm,dispatch}`, `fp32_params`, `checkpoint_transposes`, `embed_norm`, `carry_stream`, `host_table`, `tp_sharding.{col_sharded,row_sharded,replicated,strip_suffix}`, and `chat_template.{think_start,think_end}`) let every core stage adapt without hardcoding family names.
 3. Test with `fitq plan --model <MODEL>` to confirm every checkpoint tensor classifies cleanly (`0` unknown tensors).
 
 ### Case B — Novel layer math, router, or cross-layer state (2 files)
-1. Add `fitq/format/models/<family>.json` with `"code_path": "<family>"`.
-2. Add `fitq/convert/families/<family>.py` using `@register_family` and (if needed) `@register_router`:
+1. Add `fitq/format/models/<family>.json` with `"code_path": "<family>"` and declarative `ModelCapabilities` / `tp_sharding`.
+2. Add `fitq/convert/families/<family>.py` subclassing `FamilyAdapter` (or `DecoderArch`) using `@register_family`, `@register_router`, and shared helpers from `fitq/convert/families/_common.py` (`fill_module`, `dispatch_grouped_experts`, `apply_expert_gate`, `read_layer_tensors`, `stack_per_expert_tensors`, `apply_checkpoint_transforms`, `HostTableCache`, `ThreadLocalSlot`, `CarryStreamLayout`, `RMSNormFP32`, `topk_lowest`):
 
 ```python
 from fitq.convert.families import DecoderArch, register_family, register_router, topk_lowest
@@ -49,13 +50,15 @@ class MyFamilyArch(DecoderArch):
     ...
 ```
 
-FITQ discovers `@register_family(...)` modules in `fitq/convert/families/*.py` automatically (via AST scan for CPU-only `fitq plan` and dynamic import on GPU). External packages can also expose adapters via the `fitq.families` Python entry-point group.
+FITQ discovers `@register_family(...)` modules in `fitq/convert/families/*.py` automatically via zero-torch AST scanning in `fitq/convert/families/registry.py` (for CPU-only `fitq plan`) and lazy import at conversion/eval time. External packages can also expose adapters via the `fitq.families` Python entry-point group.
 
 **Reference examples in this repo:**
-- Minimal subclass (`~30` lines): [`fitq/convert/families/glimmer.py`](fitq/convert/families/glimmer.py)
+- Minimal alias (`~15` lines): [`fitq/convert/families/glimmer.py`](fitq/convert/families/glimmer.py)
 - Standalone layer math + ungated ReLU² MoE + MXFP4/BF16: [`fitq/convert/families/ergo.py`](fitq/convert/families/ergo.py)
-- Multi-stream Sinkhorn hyper-connections + cross-layer shared KV/indexer packed into carry width `W` + host-RAM n-gram lookup tables (`ple_cache`): [`fitq/convert/families/deepseek_v41.py`](fitq/convert/families/deepseek_v41.py)
+- Multi-stream Sinkhorn hyper-connections + cross-layer shared KV/indexer packed into carry width `W` + host-RAM n-gram lookup tables (`HostTableCache`): [`fitq/convert/families/deepseek_v41.py`](fitq/convert/families/deepseek_v41.py)
 - Looped layer schedules (`schedule` + multi-slot carry width `W`): [`fitq/convert/families/inkling2.py`](fitq/convert/families/inkling2.py)
+
+**Automated plugin contract test:** Run `CUDA_VISIBLE_DEVICES="" pytest tests/test_arch_plugin_contract.py -v` to verify zero hardcoded family names in core modules, all-profile contract compliance, and end-to-end synthetic plugin execution across `settings`, `memory`, `automap`, `auto_sensitivity`, `hout`, `convert`, `eval`, and `verify`.
 
 ---
 

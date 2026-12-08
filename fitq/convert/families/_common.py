@@ -311,7 +311,10 @@ class HostTableCache:
             idx_t = torch.from_numpy(safe_pos.astype(np.int64)).to(self.values.device)
             return self.values.index_select(0, idx_t).reshape(*indices.shape, self.values.shape[-1])
         if fetch_miss is None:
-            raise KeyError(f"HostTableCache miss on {int((~hit).sum())} rows with no fetch_miss handler")
+            raise KeyError(
+                f"{int((~hit).sum())} rows missing from preloaded ple_cache "
+                "(HostTableCache miss with no fetch_miss handler)"
+            )
         out = torch.empty((flat.size, self.values.shape[-1]), dtype=self.values.dtype, device=self.values.device)
         if bool(hit.any()):
             hit_i = np.nonzero(hit)[0]

@@ -105,11 +105,11 @@ def load_arch(
 ) -> Any:
     """Instantiate the model source for ``path`` using ``settings.architecture.code_path``."""
     import torch
-    from fitq.convert.settings import for_model
+    from fitq.convert.settings import ModelSettings, for_model
 
     if dtype is None:
         dtype = torch.bfloat16
-    st = settings or for_model(path)
+    st = settings if isinstance(settings, ModelSettings) else for_model(path, settings)
     cp = st.arch["code_path"]
     discover_family_code_paths()
     _load_external_family_entrypoints()

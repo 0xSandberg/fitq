@@ -115,10 +115,22 @@ class HoutError(RuntimeError):
 
 
 def code_sha256(st) -> dict:
+    import importlib.util
+    from fitq.convert.families.registry import CODE_PATHS
     out = {}
     for f in dict.fromkeys(CODE_FILES + (st.code_file,)):
         p = PKG / f
-        out[f] = file_sha256(p if p.exists() else PKG / "families" / f)
+        if not p.exists():
+            p_fam = PKG / "families" / f
+            if p_fam.exists():
+                p = p_fam
+            else:
+                cp = st.arch.get("code_path")
+                mod_name = CODE_PATHS.get(cp, (None, None))[0] if cp else None
+                spec = importlib.util.find_spec(mod_name) if mod_name else None
+                if spec is not None and spec.origin:
+                    p = Path(spec.origin)
+        out[f] = file_sha256(p)
     return out
 
 

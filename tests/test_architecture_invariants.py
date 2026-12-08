@@ -25,6 +25,12 @@ ORCHESTRATION_FILES = (
 )
 
 MAX_ORCH_LINES = 2050
+MAX_FAMILY_CORE_LINES = 1500
+FAMILY_CORE_FILES = (
+    FITQ_DIR / "convert" / "settings.py",
+    FITQ_DIR / "convert" / "hf_generic.py",
+    FITQ_DIR / "convert" / "arch.py",
+)
 
 
 def _imported_modules(path: Path) -> set[str]:
@@ -70,6 +76,17 @@ def test_file_size_ceiling_enforced():
         if n_lines > MAX_ORCH_LINES:
             oversized.append((str(p.relative_to(ROOT)), n_lines))
     assert not oversized, f"fitq/ files exceeding {MAX_ORCH_LINES}-line ceiling: {oversized}"
+
+    family_oversized = []
+    family_targets = list(FAMILY_CORE_FILES) + sorted((FITQ_DIR / "convert" / "families").glob("*.py"))
+    for p in family_targets:
+        assert p.is_file(), f"missing family/settings core file: {p}"
+        n_lines = len(p.read_text(encoding="utf-8").splitlines())
+        if n_lines > MAX_FAMILY_CORE_LINES:
+            family_oversized.append((str(p.relative_to(ROOT)), n_lines))
+    assert not family_oversized, (
+        f"settings/arch/families files exceeding {MAX_FAMILY_CORE_LINES}-line ceiling: {family_oversized}"
+    )
 
 
 def test_a8_module_has_clean_boundaries():

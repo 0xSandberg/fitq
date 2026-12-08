@@ -40,6 +40,8 @@ from fitq.convert.hf_generic import (
     discover_hf_classes,
     generic_dense_settings,
     generic_hf_settings,
+    peek_safetensors_names as _peek_safetensors_names,
+    peek_safetensors_shapes as _peek_safetensors_shapes,
 )
 from fitq.convert.roles import PACKED_ROLES, ROLES, UnknownRole
 
