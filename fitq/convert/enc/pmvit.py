@@ -37,7 +37,8 @@ _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 def clear_workspaces() -> int:
     """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
-    (``hx_pmfast32``, ``hx_pmsplit``). Guarded with ``hasattr``; never builds or imports new extensions."""
+    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_sm12x``). Guarded with ``hasattr``; never builds or imports new
+    extensions."""
     from fitq.convert.runtime import build as _build
 
     cleared = 0
@@ -189,6 +190,10 @@ def deferred_status(every: int = 32, *, allow_split_microbatch: bool = False, no
 # Optional fast-path flags for widened-end and SyAv kernels (reserved for kernel A/B testing).
 PRUNE_RAW = True
 PRUNE_SY = False
+# Blackwell sm_120 / sm_121 only: constrained tail-biting encodes of the Q3 split codes (t4 / t5 / t6) run on
+# pmsplit_sm12x.cu (bit-identical states; tiles it hands back go through pmsplit). False = pmsplit everywhere.
+SM12X_KERNEL = True
+SM12X_ARCHS = ((12, 0), (12, 1))
 # Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
 # re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
 SPOT_CALLS = 512
@@ -485,6 +490,36 @@ class PMCode:
         p1 = self.pass_kernel()
         return {"pass1": p1, "pass2": p1 if self.end == "constrained" else self.widen_kernel()}
 
+    def sm12x_ok(self, X, K=None) -> bool:
+        """pmsplit_sm12x.cu runs this encode: an sm_120 / sm_121 card, a Q3 split code (L 32, kS_c 8) on the fast
+        plan with the constrained end, keep <= 2048, 8..64 steps in a multiple of 8. The plan (`kernel_plan`) stays
+        'pmsplit': same states, and the tiles the kernel hands back are encoded by pmsplit."""
+        K = K or self.keep
+        n = X.shape[1]
+        return (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
+                and not self.is_q2 and self.L == 32 and self.kS_c == 8 and K <= 2048 and 8 <= n <= 64 and n % 8 == 0
+                and X.is_cuda and tuple(torch.cuda.get_device_capability(X.device)) in SM12X_ARCHS)
+
+    def _encode_sm12x(self, X, K):
+        """Both tail-biting passes on pmsplit_sm12x.cu -> (states, pass-1 status, pass-2 status). The tiles the
+        kernel hands back (non-finite or huge targets, no converged threshold) run the two pmsplit passes of
+        `_encode`, which also sets their status."""
+        X = self._x4(X)
+        B, h = X.shape[0], X.shape[1] // 2
+        st, retry = load("hx_pmsplit_sm12x").encode_tiles(X, self.f_bits, self.sc, self.delta, K, self.fv,
+                                                          self.centre, self.unit)
+        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        if retry.numel():
+            i = retry.long()
+            Xr = X[i].contiguous()
+            z = torch.zeros(i.numel(), dtype=torch.int32, device=X.device)
+            st1, e1 = self.forward(torch.roll(Xr, h, dims=1), z, keep=K)
+            o = (((st1[:, h] & M32) >> self.kS_c) & self.maskG).to(torch.int32)
+            st2, e2 = self.forward(Xr, o, o, keep=K)
+            st[i], s1[i], s2[i] = st2, e1, e2
+        return st, s1, s2
+
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
         X = self._x4(X)
@@ -751,9 +786,11 @@ class PMCode:
         if h % self.phases:
             raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
         ks_step = self.kS_c if self.is_split else self.kS
+        if info is None and self.is_split and self.sm12x_ok(X, keep):
+            st, s1, s2 = self._encode_sm12x(X, keep or self.keep)
         # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
         # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!
-        if (
+        elif (
             self.is_split
             and X.is_cuda
             and X.shape[0] >= 256

@@ -13,7 +13,7 @@ Thank you for contributing to **FITQ**! This repository contains the open FITQ c
 | [`reader2/`](reader2/) | Independent Python + NumPy reader written strictly from `FORMAT.md` |
 | [`fitq/format/`](fitq/format/) | Container I/O (`header.py`, `writer.py`, `reader.py`, facade `container.py`), Hadamard rotations, trellis code specs (`t2`–`t6`), source-format decoders (`blockfp.py`), and model profiles (`models/*.json`) |
 | [`fitq/convert/families/`](fitq/convert/families/) | **Model-family plugins** (`@register_family`, `@register_router`) — auto-discovered with zero core edits |
-| [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch CUDA trellis Viterbi search kernels (`pmfast32.cu`, `pmsplit.cu`, `pm_viterbi.cu`) |
+| [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch CUDA trellis Viterbi search kernels (`pmfast32.cu`, `pmsplit.cu`, `pm_viterbi.cu`; `pmsplit_sm12x.cu` runs beside `pmsplit.cu` on `sm_120` / `sm_121` only) |
 | [`fitq/convert/`](fitq/convert/) | Streaming layer-by-layer driver (`driver.py`), CLI/recipe parsing (`cli_args.py`), container assembly (`assembly.py`), worker/stream runtime (`runtime/workers.py`), backward output-sensitivity statistics (`hout.py`, `H_out`), block error-feedback LDLQ rounding (`rounding.py`, `layer.py`), and checkpoint loader (`ckpt.py`) |
 | [`fitq/budget/`](fitq/budget/) | Unified mixed-width allocator (`automap.py`, `solve.py`, `rules.py`, `memory.py`, `auto_sensitivity.py`, `tools/perexpert.py`) |
 | [`fitq/eval.py`](fitq/eval.py) | Streaming held-out evaluation (forward KL, top-1/top-5 agreement, high-confidence token flips, perplexity) |
