@@ -7,7 +7,9 @@ Missing output statistics, uncalibrated linears, and unknown linears are all har
 """
 from __future__ import annotations
 
+import gc
 import math
+import os
 import time
 from dataclasses import dataclass, field
 
@@ -28,6 +30,8 @@ BLK = 128   # expert output-statistic block = output rotation block
 # the two kinds' wavefronts share the encoder calls and the concurrent lockstep groups (twosided.PIPE_GROUPS),
 # keeping the GPU busy through each kind's short first and last wavefronts. False: one call per kind.
 ROUND_KINDS_TOGETHER = True
+_GC_EACH_TAP = os.environ.get("FITQ_GC_EACH_TAP", "") not in ("", "0")
+_MEM_LOG = os.environ.get("FITQ_MEM_LOG", "") not in ("", "0")
 
 
 class StatsError(RuntimeError):
@@ -917,6 +921,12 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             for x, idx, w, *pw in calls_on(rec_calls, dev):   # pw: --position-weights (4-element calls)
                 tap.feed(x, idx.long(), w, pw[0] if pw else None)
             eres = tap.result()
+            if _GC_EACH_TAP:
+                # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
+                # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)
+                gc.collect()
+            if _MEM_LOG and torch.cuda.is_available():
+                log(f"  mem tap {c0:04d}: allocated {torch.cuda.memory_allocated(dev) / 2 ** 30:.2f} GiB")
             if cached_hall is None:
                 cached_hall = eres["Hall"]
             del tap
