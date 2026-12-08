@@ -104,12 +104,14 @@ from fitq.convert.runner import (
     is_looped_arch as _is_looped,
 )
 from fitq.convert.sources import file_sha256, ids_sha256, pathfree
+from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.streamio import (
     CACHE_SHARE as _STREAMIO_CACHE_SHARE,
     RowReader,
     RowWriter,
     _mem_available as _streamio_mem_available,
 )
+from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.runtime.version import version
 
 BUILDER = "fitq.convert.hout"
@@ -219,9 +221,7 @@ def converter_commit() -> str:
 
 
 def _atomic_json(p: Path, obj) -> None:
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=1))
-    os.replace(tmp, p)
+    atomic_write_json(p, obj, indent=1)
 
 
 def _finite(t: torch.Tensor) -> bool:
@@ -1469,30 +1469,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         # a dropped layer's modules sit in reference cycles (patched forwards = bound methods of their own module)
         free_cuda_mem(torch.device(dev))
 
-    def _hash_torch_save(obj, tmp_path: Path) -> str:
-        """Write ``torch.save`` while hashing bytes in-memory (eliminates re-reading the file from disk to SHA-256 it)."""
-        h = hashlib.sha256()
-
-        class _HashWriter:
-            def __init__(self, fh):
-                self._f = fh
-            def write(self, b):
-                h.update(b)
-                return self._f.write(b)
-            def flush(self):
-                return self._f.flush()
-            def tell(self):
-                return self._f.tell()
-
-        with open(tmp_path, "wb") as fh:
-            torch.save(obj, _HashWriter(fh))
-        return h.hexdigest()
-
     def save(name: str, res: dict) -> Path:
         p = out / name
-        tmp = p.with_name(p.name + ".tmp")
-        st["files"][name] = _hash_torch_save(res, tmp)
-        os.replace(tmp, p)
+        st["files"][name] = atomic_hash_torch_save(res, p)
         return p
 
     def store(name: str, res: dict, k: int) -> Path:
@@ -2099,25 +2078,7 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
 
 
 def _save_merged(out: Path, n: str, acc: dict) -> str:
-    tmp = out / (n + ".tmp")
-    h = hashlib.sha256()
-
-    class _HashWriter:
-        def __init__(self, fh):
-            self._f = fh
-        def write(self, b):
-            h.update(b)
-            return self._f.write(b)
-        def flush(self):
-            return self._f.flush()
-        def tell(self):
-            return self._f.tell()
-
-    with open(tmp, "wb") as fh:
-        torch.save(acc, _HashWriter(fh))
-    sha = h.hexdigest()
-    os.replace(tmp, out / n)
-    return sha
+    return atomic_hash_torch_save(acc, out / n)
 
 
 def _merge_one(job: tuple) -> tuple:

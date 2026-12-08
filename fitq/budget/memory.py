@@ -945,7 +945,9 @@ def estimate_hout_segment(
     free_vram = free_vram_bytes_override
     if free_vram is None:
         want_cuda = bool(gpus) or str(stage_device).startswith("cuda") or str(stage_device) == "auto"
-        if want_cuda and query_gpus_fn is not None:
+        if want_cuda:
+            if query_gpus_fn is None:
+                from fitq.convert.runtime.subprocess_orch import query_nvidia_smi_gpus as query_gpus_fn
             smi = query_gpus_fn()
             if smi:
                 sel: list[str] = [str(g) for g in (gpus or ()) if str(g) in smi]
@@ -1030,7 +1032,9 @@ def select_hout_row_chunk(
         safety_margin=1.0,
     )
     est_bytes = max(1, per_row * int(n_rows))
-    free_bytes = free_disk_fn(work_dir) if free_disk_fn is not None else None
+    if free_disk_fn is None:
+        from fitq.convert.runtime.subprocess_orch import free_disk_bytes as free_disk_fn
+    free_bytes = free_disk_fn(work_dir)
     if free_bytes is None:
         return "off"
     return "off" if free_bytes >= 2 * est_bytes else "auto"

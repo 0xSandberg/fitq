@@ -40,6 +40,7 @@ import torch
 from fitq.convert.runner import LayerPrefetcher, arch_schedule_info, free_cuda_mem
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
+from fitq.convert.runtime.subprocess_orch import run_stage as _run_stage_subprocess
 from fitq.format.codes import canonical_value
 from fitq.convert.runtime.streamio import stream_reader, stream_writer
 from fitq import __version__ as fitq_version
@@ -593,11 +594,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 (work / "hout_in").mkdir(exist_ok=True)
                 atomic_torch_save(base.clone(), work / "hout_in" / "ids.pt")
                 atomic_write_json(work / "hout_in" / "text.json", rows_text)
-                # this tree first; the caller's other entries kept after it (e.g. a newer transformers for a model type the
-                # venv lacks: inkling2_loop needs >= 5.24)
-                pp = [str(ROOT)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(ROOT)]
-                env = dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8", PYTHONPATH=os.pathsep.join(pp))
-                cmd = [sys.executable, "-m", "fitq.convert.hout_run", "--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
+                hout_argv = ["--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
@@ -605,9 +602,13 @@ def main(argv=None, *, hout_legacy: str | None = None):
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
                        ["--model-settings", a.model_settings] if a.model_settings else [])
                 if a.budget_min is not None:
-                    cmd += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
+                    hout_argv += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
                 with clock.phase("statistics"):
-                    rc = subprocess.run(cmd, env=env).returncode
+                    rc = _run_stage_subprocess(
+                        "fitq.convert.hout_run",
+                        hout_argv,
+                        extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                    )
                 if rc == 3:
                     log("budget reached while building the output statistics: rerun to resume")
                     sys.exit(3)
