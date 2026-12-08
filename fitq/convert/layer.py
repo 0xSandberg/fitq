@@ -1125,7 +1125,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 for pos_sub, _es_sub, got_sub, kinds in prepped:
                     for k in kinds:
                         post_sub(*k, res, pos_sub, got_sub)
-                del prepped, res
+                # the loop targets still reference the last sub-chunk's Hessians, items and weights: drop them so
+                # they are not carried into the next tap group
+                del prepped, res, its
+                kinds = k = it = None
             else:
                 for down in (False, True):
                     defer_hop = bool(down and slim_shared_down)
@@ -1149,7 +1152,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     prof.stop(_ps)
                     for pos_sub, got_sub, k in prepped:
                         post_sub(*k, res, pos_sub, got_sub)
-                    del prepped, res
+                    del prepped, res, its
+                    k = it = merged_aux = None   # as above: nothing of this kind's batch outlives it
             prof.stop(_pc)
             if chunks is not None:
                 batch_items = [(f"e{es_sub[0]:04d}", got_sub) for _pos_sub, es_sub, got_sub in sub_entries]
