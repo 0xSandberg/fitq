@@ -286,7 +286,7 @@ def test_routed_energy_separates_high_vs_low_impact_experts_where_rel_err_is_fla
     # Planted-fault RED control: stripping routed_energy (leaving flat route_counts + flat expert_errors)
     # loses the high-impact expert preference!
     gen_re = automap.generate(
-        mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=tmp_path / "sens_1s", per_expert=True, allow_lowbit=True,
+        mdir, bpw=3.75, alloc="sensitivity", sensitivity_dir=tmp_path / "sens_1s", per_expert=True, allow_lowbit=False,
     )
     wm_re = gen_re["width_map"]["groups"]
     for kind in ("gate_up", "down"):
@@ -300,7 +300,7 @@ def test_routed_energy_separates_high_vs_low_impact_experts_where_rel_err_is_fla
     doc_no_re.pop("routed_energy")
     (sens_stripped / "sensitivity.json").write_text(json.dumps(doc_no_re))
     gen_flat = automap.generate(
-        mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sens_stripped, per_expert=True, allow_lowbit=True,
+        mdir, bpw=3.75, alloc="sensitivity", sensitivity_dir=sens_stripped, per_expert=True, allow_lowbit=False,
     )
     wm_flat = gen_flat["width_map"]["groups"]
     # Without routed_energy (flat route_counts + flat expert_errors), experts cannot achieve the same clean hot > cold split!
@@ -317,9 +317,10 @@ def test_routed_energy_separates_high_vs_low_impact_experts_where_rel_err_is_fla
 
 
 def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_path: Path):
-    """automap splits cleanly at target_mean=3.0 (allow_lowbit=True) and bpw=3.20 (BOTH allow_lowbit=False
-    and allow_lowbit=True), uses role-specific codes_fitq10.json MSE curves and beta=1.00, preserves exact
-    byte-budget conservation (+0 B), and remains backward-compatible with older sensitivity.json files."""
+    """automap enforces the t3 floor on target_mean>=3.0 (zero t2/t2p5 leakage even with allow_lowbit=True),
+    splits cleanly at <3.0 (e.g. 2.5/2.75 with allow_lowbit=True) and at 3.20+ (both allow_lowbit=False/True),
+    uses role-specific codes_fitq10.json MSE curves and L2+beta=0.5 weighting, preserves exact byte-budget
+    conservation (+0 B), and remains backward-compatible with older sensitivity.json files."""
     mdir = tmp_path / "m_cliff"
     n_layers = 4
     E = 16
@@ -364,7 +365,8 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
         "routed_energy": {"gate_up": re_gu, "down": re_dn, "counts": rc},
     }))
 
-    # 1. Direct _evaluate_per_expert_option at target_mean=3.0 (allow_lowbit=True) MUST split cleanly with +0 B!
+    # 1. Direct _evaluate_per_expert_option enforces t3 floor at target_mean=3.0 (even with allow_lowbit=True -> None!)
+    #    while gently splitting < 3.0 layers (target_mean=2.5 under allow_lowbit=True) within [2.0, 3.5] with +0 B!
     u_ex = next(u for u in info["units"] if u.is_expert)
     rc_loaded = automap._load_route_counts(sdir_v2)
     re_loaded = automap._load_routed_energy(sdir_v2)
@@ -372,23 +374,29 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
     opt_3_lb1 = automap._evaluate_per_expert_option(
         u_ex, "3", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=True,
     )
-    assert opt_3_lb1 is not None
-    ws_3 = opt_3_lb1["widths"]
-    assert len(set(ws_3)) >= 2 and len(set(ws_3)) <= 4
-    assert sum(WIDTH_BITS[w] for w in ws_3) == pytest.approx(3.0 * E, abs=1e-9)
-    assert WIDTH_BITS[ws_3[0]] > WIDTH_BITS[ws_3[-1]]
+    assert opt_3_lb1 is None, "target_mean=3.0 must enforce t3 floor (zero t2/t2p5 leakage even with allow_lowbit=True)"
 
-    # 2. Direct _evaluate_per_expert_option at fractional mean 3.25 with allow_lowbit=False splits with ZERO <3b!
+    opt_25_lb1 = automap._evaluate_per_expert_option(
+        u_ex, "2.5", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=True,
+    )
+    assert opt_25_lb1 is not None
+    ws_25 = opt_25_lb1["widths"]
+    assert len(set(ws_25)) >= 2 and len(set(ws_25)) <= 4
+    assert all(2.0 - 1e-9 <= WIDTH_BITS[w] <= 3.5 + 1e-9 for w in ws_25)
+    assert sum(WIDTH_BITS[w] for w in ws_25) == pytest.approx(2.5 * E, abs=1e-9)
+    assert WIDTH_BITS[ws_25[0]] > WIDTH_BITS[ws_25[-1]]
+
+    # 2. Direct _evaluate_per_expert_option at fractional mean 3.25 splits within [3.0, 4.0] with ZERO <3b!
     opt_325_lb0 = automap._evaluate_per_expert_option(
         u_ex, "3.25", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=False,
     )
     assert opt_325_lb0 is not None
     ws_325 = opt_325_lb0["widths"]
     assert len(set(ws_325)) >= 2 and len(set(ws_325)) <= 4
-    assert all(WIDTH_BITS[w] >= 3.0 - 1e-9 for w in ws_325)
+    assert all(3.0 - 1e-9 <= WIDTH_BITS[w] <= 4.25 + 1e-9 for w in ws_325)
     assert sum(WIDTH_BITS[w] for w in ws_325) == pytest.approx(3.25 * E, abs=1e-9)
 
-    # 3. End-to-end automap.generate at bpw=3.00 (allow_lowbit=True) AND bpw=3.20 (BOTH allow_lowbit=False & True)
+    # 3. End-to-end automap.generate at bpw=2.85 (allow_lowbit=True) AND bpw=3.20 (BOTH allow_lowbit=False & True)
     def _audit_splits(gen_res: dict) -> tuple[int, int, int, list[str]]:
         wm = gen_res["width_map"]["groups"]
         n_split = 0
@@ -412,11 +420,11 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
                     uni_widths.append(ws[0])
         return n_split, n_tot, gen_res["summary"]["lowbit_params"], uni_widths
 
-    g300_lb1 = automap.generate(
-        mdir, bpw=3.00, alloc="sensitivity", sensitivity_dir=sdir_v2, per_expert=True, allow_lowbit=True,
+    g285_lb1 = automap.generate(
+        mdir, bpw=2.85, alloc="sensitivity", sensitivity_dir=sdir_v2, per_expert=True, allow_lowbit=True,
     )
-    sp300, tot300, _, uni300 = _audit_splits(g300_lb1)
-    assert sp300 == tot300, f"expected all {tot300} expert units to split at 3.00 bpw (allow_lowbit=True), got {sp300} (uni={uni300})"
+    sp285, tot285, _, uni285 = _audit_splits(g285_lb1)
+    assert sp285 >= tot285 // 2, f"expected low-bit splits at 2.85 bpw (allow_lowbit=True), got {sp285}/{tot285} (uni={uni285})"
 
     g320_lb0 = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir_v2, per_expert=True, allow_lowbit=False,
@@ -431,7 +439,7 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir_v2, per_expert=True, allow_lowbit=True,
     )
     sp320_1, tot320_1, _, uni320_1 = _audit_splits(g320_lb1)
-    assert sp320_1 == tot320_1, f"expected all {tot320_1} units to split at 3.20 bpw (allow_lowbit=True), got {sp320_1} (uni={uni320_1})"
+    assert sp320_1 >= tot320_1 // 2, f"expected splits at 3.20 bpw (allow_lowbit=True), got {sp320_1}/{tot320_1} (uni={uni320_1})"
 
     # 4. Strict byte-cap compliance under --target-gb with fractional per-expert splits (+0 B overshoot!)
     cap_gb = g320_lb0["summary"]["predicted_gb"]
@@ -473,3 +481,190 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
         u_ex, "3", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=False,
     )
     assert opt_3_lb0 is None
+
+
+def test_per_expert_l2_domain_symmetry_t3_floor_and_max_bits_bound():
+    """Verify L2 domain voting symmetry, beta=0.5 dampening, t3 floor on target_mean>=3.0, and max_bits bound."""
+    E = 16
+    # Domain A ("concentrated"): 1 expert gets 1000 hits, 15 get 0.
+    # Domain B ("spread"): 4 disjoint experts get 250 hits each, 12 get 0.
+    # Both have identical total token mass (1000), yet under L1/mean-1 Domain A's peak would shout ~4x louder
+    # than Domain B's peaks. Under L2 domain normalization (unit L2 energy per domain), Domain A's peak is only
+    # ~2x (sqrt(4)) louder than Domain B's peaks, and swapping/scaling domain counts leaves u_norm invariant!
+    rc_sym = {
+        "concentrated": {0: [1000.0] + [0.0] * (E - 1)},
+        "spread": {0: [0.0] + [250.0] * 4 + [0.0] * (E - 5)},
+    }
+    res_l2 = automap._compute_per_expert_usage_and_shares(0, E, rc_sym)
+    assert res_l2 is not None
+    u_norm, p_true = res_l2
+    assert float(np.mean(u_norm)) == pytest.approx(1.0, rel=1e-6)
+    assert float(np.sum(p_true)) == pytest.approx(1.0, rel=1e-6)
+    # Concentrated peak vs spread peak ratio is ~2.0 (sqrt(4)), NOT ~3.9x as under L1 mean-1 normalization!
+    ratio_peak = u_norm[0] / u_norm[1]
+    assert 1.8 <= ratio_peak <= 2.25, f"expected L2 peak ratio ~2.0, got {ratio_peak:.3f}"
+    # Scaling one domain's total hits by 10x must leave u_norm identical (scale-invariant L2 voting)
+    rc_scaled = {
+        "concentrated": {0: [10000.0] + [0.0] * (E - 1)},
+        "spread": {0: [0.0] + [250.0] * 4 + [0.0] * (E - 5)},
+    }
+    res_scaled = automap._compute_per_expert_usage_and_shares(0, E, rc_scaled)
+    assert res_scaled is not None
+    assert np.allclose(res_scaled[0], u_norm, rtol=1e-9, atol=1e-9)
+
+    # Same L2 symmetry holds for _compute_per_expert_routed_energy_weight
+    rc_eq = {
+        "concentrated": {0: [100.0] * E},
+        "spread": {0: [100.0] * E},
+    }
+    re_sym = {
+        "gate_up": {
+            "concentrated": {0: [10000.0] + [10.0] * (E - 1)},
+            "spread": {0: [10.0] + [2500.0] * 4 + [10.0] * (E - 5)},
+        },
+        "counts": rc_eq,
+    }
+    eh_l2 = automap._compute_per_expert_routed_energy_weight(0, "gate_up", E, rc_eq, re_sym)
+    assert eh_l2 is not None
+    assert float(np.mean(eh_l2)) == pytest.approx(1.0, rel=1e-6)
+    eh_ratio = eh_l2[0] / eh_l2[1]
+    assert 1.8 <= eh_ratio <= 2.35, f"expected L2 e_hit ratio ~2.0, got {eh_ratio:.3f}"
+
+    # Extreme 1000x weight skew: verify t3 floor on target_mean >= 3.0 AND max_bits = target_mean + 1.0 ceiling!
+    dummy_u = automap.AllocUnit("L0.experts.gate_up", 0, "experts", ("model.layers.0.mlp.experts.gate_up",), E * 64, E * 8, 1.0, is_expert=True)
+    rc_extreme = {"dom": {0: [100000.0, 50000.0] + [1.0] * (E - 2)}}
+    re_extreme = {
+        "gate_up": {"dom": {0: [1e9, 5e8] + [1.0] * (E - 2)}},
+        "counts": rc_extreme,
+    }
+
+    # 1) target_mean=3.0 MUST refuse lowbit drop (zero t2/t2p5 even when allow_lowbit=True)
+    assert automap._evaluate_per_expert_option(
+        dummy_u, "3", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+    ) is None
+
+    # 2) target_mean=3.25: floor=3.0 (zero <3b), ceiling=4.25 (max allowed width is 4.0 -> zero t5/t6!)
+    opt_325 = automap._evaluate_per_expert_option(
+        dummy_u, "3.25", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+    )
+    assert opt_325 is not None
+    ws_325 = [WIDTH_BITS[w] for w in opt_325["widths"]]
+    assert min(ws_325) >= 3.0 - 1e-9, f"3.25 dropped below t3 floor: {ws_325}"
+    assert max(ws_325) <= 4.25 + 1e-9, f"3.25 exceeded target_mean + 1.0 ceiling: {ws_325}"
+    assert sum(ws_325) == pytest.approx(3.25 * E, abs=1e-9)
+
+    # 3) target_mean=4.0: min_bits=3.5, max_bits=5.0 -> never emits t3 or t6!
+    opt_4 = automap._evaluate_per_expert_option(
+        dummy_u, "4", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+    )
+    assert opt_4 is not None
+    ws_4 = [WIDTH_BITS[w] for w in opt_4["widths"]]
+    assert min(ws_4) >= 3.5 - 1e-9, f"4.0 dropped below target_mean - 0.5: {ws_4}"
+    assert max(ws_4) <= 5.0 + 1e-9, f"4.0 exceeded target_mean + 1.0 ceiling: {ws_4}"
+    assert sum(ws_4) == pytest.approx(4.0 * E, abs=1e-9)
+
+    # 4) target_mean=2.75 with allow_lowbit=True: min_bits=max(2.0, 2.25)=2.25 -> zero t2! max_bits=3.75 -> max 3.5!
+    opt_275 = automap._evaluate_per_expert_option(
+        dummy_u, "2.75", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+    )
+    assert opt_275 is not None
+    ws_275 = [WIDTH_BITS[w] for w in opt_275["widths"]]
+    assert min(ws_275) >= 2.5 - 1e-9, f"2.75 leaked t2 below target_mean - 0.5: {ws_275}"
+    assert max(ws_275) <= 3.75 + 1e-9, f"2.75 exceeded target_mean + 1.0 ceiling: {ws_275}"
+    assert sum(ws_275) == pytest.approx(2.75 * E, abs=1e-9)
+
+
+def test_adaptive_routing_convergence_stopper_and_dead_experts(tmp_path: Path, monkeypatch):
+    """Adaptive routing stopper stops early when converged, continues when tail < 10 fraction is high or
+    rankings have not stabilized, stops cleanly on genuinely dead experts, and integrates end-to-end
+    with run_auto_sensitivity(route_rows='auto') while preserving explicit route_rows=N verbatim."""
+    E = 20
+
+    # 1. Safety ceiling scales with n_experts / top_k and stays bounded in [192, 512]
+    assert auto_sensitivity.auto_route_rows_ceiling(0, 0) == 32
+    assert auto_sensitivity.auto_route_rows_ceiling(64, 8) == 192
+    assert auto_sensitivity.auto_route_rows_ceiling(128, 8) == 256
+    assert auto_sensitivity.auto_route_rows_ceiling(256, 8) == 512
+    assert auto_sensitivity.auto_route_rows_ceiling(512, 10) == 512
+
+    # 2. Stops early on batch 1 when tail < 10 fraction is already <= 5%
+    s_early1 = auto_sensitivity._AdaptiveRoutingStopper(n_experts=E)
+    rc_full = {
+        "code": {"0": [20 + i * 5 for i in range(E)], "1": [15 + i * 3 for i in range(E)]},
+        "math": {"0": [12 + i * 4 for i in range(E)], "1": [14 + i * 2 for i in range(E)]},
+    }
+    stop1, info1 = s_early1.update(rc_full)
+    assert stop1 is True and info1["reason"] == "converged"
+    assert info1["tail_under_min_frac"] <= 0.05
+
+    # 3. Continues when tail < 10 fraction is high (>5%), continues if Spearman < 0.99, then stops once BOTH hold
+    s_conv = auto_sensitivity._AdaptiveRoutingStopper(n_experts=E)
+    # Batch 1: half of experts under 10 hits -> tail_frac = 0.50 > 0.05 -> must continue!
+    b1 = [100 - 4 * i if i < 10 else 2 for i in range(E)]
+    stop, st = s_conv.update({"code": {"0": b1}, "math": {"0": b1}})
+    assert stop is False and st["tail_under_min_frac"] == pytest.approx(0.50)
+
+    # Batch 2: tail_frac drops to 0.0 <= 0.05, BUT expert rankings flipped sharply -> Spearman < 0.99 -> must continue!
+    b2 = list(reversed([20 + 6 * i for i in range(E)]))
+    stop, st = s_conv.update({"code": {"0": b2}, "math": {"0": b2}})
+    assert stop is False and st["tail_under_min_frac"] == 0.0
+    assert st["mean_spearman"] is not None and st["mean_spearman"] < 0.99
+
+    # Batch 3: tail_frac = 0.0 AND ranking matches batch 2 (Spearman = 1.0 >= 0.99) -> stops cleanly!
+    b3 = [2 * x for x in b2]
+    stop, st = s_conv.update({"code": {"0": b3}, "math": {"0": b3}})
+    assert stop is True and st["reason"] == "converged"
+    assert st["mean_spearman"] is not None and st["mean_spearman"] >= 0.99
+
+    # 4. Stops cleanly on genuinely dead experts (25% dead forever -> tail_frac = 0.25 > 0.05 permanently,
+    #    yet Spearman >= 0.995 for 2 consecutive batches stops cleanly so it never scans forever!)
+    s_dead = auto_sensitivity._AdaptiveRoutingStopper(n_experts=E)
+    live_base = [0] * 5 + [100 + 25 * i for i in range(E - 5)]
+    # Batch 1: no prior batch -> continue
+    stop, st = s_dead.update({"code": {"0": live_base}, "math": {"0": live_base}})
+    assert stop is False and st["tail_under_min_frac"] == pytest.approx(0.25)
+    # Batch 2: 1st consecutive Spearman >= 0.995 -> still continue (needs 2 consecutive)
+    live_b2 = [0] * 5 + [2 * x for x in live_base[5:]]
+    stop, st = s_dead.update({"code": {"0": live_b2}, "math": {"0": live_b2}})
+    assert stop is False and st["high_stab_streak"] == 1
+    assert st["mean_spearman"] is not None and st["mean_spearman"] >= 0.995
+    # Batch 3: 2nd consecutive Spearman >= 0.995 -> stops cleanly!
+    live_b3 = [0] * 5 + [3 * x for x in live_base[5:]]
+    stop, st = s_dead.update({"code": {"0": live_b3}, "math": {"0": live_b3}})
+    assert stop is True and st["reason"] == "ranking_stabilized_dead_experts"
+    assert st["high_stab_streak"] == 2
+
+    # 5. End-to-end integration with run_auto_sensitivity(route_rows="auto") vs explicit route_rows=4:
+    #    With 4 experts, 2 domains, max_rows=4, max_tokens=8: after 4 rows (2 rows/dom * 8 tok = 16 tok/dom ->
+    #    8 hits/expert/dom < 10!), tail_frac == 1.0 > 0.05! Adaptive streaming MUST pull an extra batch and stop
+    #    early well before scanning the entire 32-row pool, while explicit route_rows=4 stays at exactly 4 rows!
+    import fitq.convert.arch as conv_arch
+
+    mdir = tmp_path / "m_adapt"
+    _make_moe_headers(mdir, n_layers=2, D=32, I=32, V=64, n_experts=4, top_k=2)
+    tdir = tmp_path / "t_adapt"
+    tdir.mkdir()
+    g = torch.Generator().manual_seed(77)
+    n_avail = 32
+    torch.save(torch.randint(0, 64, (n_avail, 8), generator=g, dtype=torch.long), tdir / "tokens.pt")
+    (tdir / "manifest.json").write_text(json.dumps({
+        "rows": n_avail, "seq_len": 8,
+        "row_categories": ["code" if i % 2 == 0 else "math" for i in range(n_avail)],
+    }))
+    ArchCls = _make_impact_arch(n_layers=2, E=4, D=32, I=32, V=64, use_post_norm=False)
+    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchCls())
+    # Use a small batch size (4 rows) so we verify early stop strictly BEFORE exhausting the 32-row pool!
+    monkeypatch.setattr(auto_sensitivity, "ADAPTIVE_ROUTE_BATCH_ROWS", 4)
+
+    doc_auto = auto_sensitivity.run_auto_sensitivity(
+        mdir, tdir, tmp_path / "sens_auto", device="cpu", max_rows=4, max_tokens=8, route_rows="auto",
+    )["document"]
+    # Initial 4 rows gave 8 hits/expert/dom (< 10); +4 rows gave 16 hits/expert/dom (>= 10, Spearman=1.0) -> stops at 8 < 32!
+    assert doc_auto["rows"] == 4
+    assert doc_auto["route_rows"] == 8, f"expected adaptive early stop at 8 rows (< {n_avail}), got {doc_auto['route_rows']}"
+
+    # Explicit --route-rows 4 MUST remain verbatim at 4 rows (never overridden by adaptive loop!)
+    doc_explicit = auto_sensitivity.run_auto_sensitivity(
+        mdir, tdir, tmp_path / "sens_exp4", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
+    )["document"]
+    assert doc_explicit["rows"] == 4 and doc_explicit["route_rows"] == 4

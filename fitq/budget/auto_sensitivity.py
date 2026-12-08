@@ -62,6 +62,14 @@ class AutoSensitivityError(ValueError):
     """Hard refusal for invalid auto-sensitivity inputs, unmatched units, or non-finite measurements."""
 
 
+ADAPTIVE_ROUTE_BATCH_ROWS = 64
+ADAPTIVE_ROUTE_MIN_HITS = 10
+ADAPTIVE_ROUTE_TAIL_FRAC = 0.05
+ADAPTIVE_ROUTE_SPEARMAN_TARGET = 0.99
+ADAPTIVE_ROUTE_DEAD_EXPERT_SPEARMAN = 0.995
+ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE = 2
+
+
 def auto_route_rows(
     n_experts: int,
     top_k: int,
@@ -69,7 +77,7 @@ def auto_route_rows(
     base_rows: int = DEFAULT_MAX_ROWS,
     cap: int = 256,
 ) -> int:
-    """Compute clean routing-pass row count for MoE expert coverage.
+    """Compute initial clean routing-pass row count for MoE expert coverage.
 
     Targets >= 2,048 mean routed tokens/expert at 1,024 tokens/row
     (``ceil(2.0 * n_experts / max(1, top_k))``), clamped to ``[base_rows, cap]``.
@@ -81,6 +89,24 @@ def auto_route_rows(
     return min(int(cap), max(int(base_rows), need))
 
 
+def auto_route_rows_ceiling(
+    n_experts: int,
+    top_k: int,
+    *,
+    base_rows: int = DEFAULT_MAX_ROWS,
+) -> int:
+    """Compute safety ceiling on total adaptive MoE routing rows (never scans unboundedly)."""
+    if int(n_experts) <= 1:
+        return int(base_rows)
+    init_r = auto_route_rows(n_experts, top_k, base_rows=base_rows)
+    ceil_r = max(192, min(512, (16 * int(n_experts)) // max(1, int(top_k))))
+    return max(int(base_rows), init_r, ceil_r)
+
+
+def _is_auto_route_rows(route_rows: int | str | None) -> bool:
+    return route_rows is None or (isinstance(route_rows, str) and route_rows.strip().lower() == "auto")
+
+
 def _resolve_route_rows(
     route_rows: int | str | None,
     *,
@@ -88,8 +114,8 @@ def _resolve_route_rows(
     n_experts: int,
     top_k: int,
 ) -> int:
-    """Resolve ``route_rows`` (``'auto'`` | ``None`` | positive int) into an effective row count."""
-    if route_rows is None or (isinstance(route_rows, str) and route_rows.strip().lower() == "auto"):
+    """Resolve ``route_rows`` (``'auto'`` | ``None`` | positive int) into an initial/effective row count."""
+    if _is_auto_route_rows(route_rows):
         return max(int(base_rows), auto_route_rows(n_experts, top_k, base_rows=int(base_rows)))
     if isinstance(route_rows, bool):
         raise AutoSensitivityError(f"--route-rows must be 'auto' or a positive integer, got {route_rows!r}")
@@ -100,6 +126,185 @@ def _resolve_route_rows(
     if val < 1:
         raise AutoSensitivityError(f"--route-rows must be >= 1, got {val}")
     return val
+
+
+def _average_ranks(vals: list[float]) -> list[float]:
+    """Compute average tie-aware ranks (1-based) for a 1D numeric sequence."""
+    n = len(vals)
+    order = sorted(range(n), key=lambda i: vals[i])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and vals[order[j]] == vals[order[i]]:
+            j += 1
+        avg_r = 0.5 * (i + j - 1) + 1.0
+        for k in range(i, j):
+            ranks[order[k]] = avg_r
+        i = j
+    return ranks
+
+
+def _spearman_rank_corr(a: list[float], b: list[float]) -> float:
+    """Compute tie-aware Spearman rank correlation between two equal-length vectors."""
+    n = len(a)
+    if n != len(b) or n < 2:
+        return 1.0
+    ra = _average_ranks([float(x) for x in a])
+    rb = _average_ranks([float(x) for x in b])
+    ma = sum(ra) / float(n)
+    mb = sum(rb) / float(n)
+    da = [x - ma for x in ra]
+    db = [x - mb for x in rb]
+    na = math.sqrt(sum(x * x for x in da))
+    nb = math.sqrt(sum(x * x for x in db))
+    if na <= 1e-12 or nb <= 1e-12:
+        return 1.0 if (na <= 1e-12 and nb <= 1e-12) else 0.0
+    corr = sum(x * y for x, y in zip(da, db)) / (na * nb)
+    return max(-1.0, min(1.0, float(corr)))
+
+
+def _routing_tail_under_hits_median(
+    route_counts: dict[str, dict[Any, list[int | float]]],
+    n_experts: int,
+    *,
+    min_hits: int = ADAPTIVE_ROUTE_MIN_HITS,
+) -> float:
+    """Median across MoE layers of the fraction of ``(domain, expert)`` cells with ``< min_hits`` hits."""
+    if n_experts <= 0 or not route_counts:
+        return 1.0
+    layers: set[Any] = set()
+    for by_l in route_counts.values():
+        if isinstance(by_l, dict):
+            layers.update(by_l.keys())
+    if not layers:
+        return 1.0
+    fracs: list[float] = []
+    for lk in sorted(layers, key=lambda x: int(x)):
+        cells = 0
+        under = 0
+        for by_l in route_counts.values():
+            vec = by_l.get(lk)
+            if vec is None or len(vec) < n_experts:
+                continue
+            cells += n_experts
+            under += sum(1 for c in vec[:n_experts] if float(c) < float(min_hits))
+        if cells > 0:
+            fracs.append(float(under) / float(cells))
+    if not fracs:
+        return 1.0
+    fracs.sort()
+    m = len(fracs) // 2
+    return fracs[m] if len(fracs) % 2 == 1 else 0.5 * (fracs[m - 1] + fracs[m])
+
+
+def _routing_usage_weights_by_layer(
+    route_counts: dict[str, dict[Any, list[int | float]]],
+    n_experts: int,
+) -> dict[int, list[float]]:
+    """Compute per-layer per-expert usage vectors using automap's exact L2-balanced usage formula."""
+    if n_experts <= 0 or not route_counts:
+        return {}
+    rc_int: dict[str, dict[int, list[float]]] = {}
+    layers: set[int] = set()
+    for dom, by_l in route_counts.items():
+        if not isinstance(by_l, dict):
+            continue
+        d_map: dict[int, list[float]] = {}
+        for lk, vec in by_l.items():
+            if not isinstance(vec, list) or len(vec) != n_experts:
+                continue
+            li = int(lk)
+            d_map[li] = [float(x) for x in vec]
+            layers.add(li)
+        if d_map:
+            rc_int[str(dom)] = d_map
+    out: dict[int, list[float]] = {}
+    for li in sorted(layers):
+        res = automap._compute_per_expert_usage_and_shares(li, n_experts, rc_int)
+        if res is not None:
+            out[li] = res[0]
+    return out
+
+
+class _AdaptiveRoutingStopper:
+    """Convergence checker for adaptive streaming MoE routing coverage.
+
+    Stops as soon as:
+      1. Tail coverage holds (median per-layer fraction of ``(domain, expert)`` cells with ``< min_hits``
+         is ``<= tail_frac_target``) AND ranking stability holds (mean Spearman rank correlation of per-expert
+         usage weights vs previous batch ``>= spearman_target``, whenever ``>= 2`` batches have run); OR
+      2. Ranking stability reaches ``>= dead_expert_spearman_target`` for ``dead_expert_consecutive``
+         consecutive batches, so models with genuinely dead experts never scan endlessly.
+    """
+
+    def __init__(
+        self,
+        n_experts: int,
+        *,
+        min_hits: int = ADAPTIVE_ROUTE_MIN_HITS,
+        tail_frac_target: float = ADAPTIVE_ROUTE_TAIL_FRAC,
+        spearman_target: float = ADAPTIVE_ROUTE_SPEARMAN_TARGET,
+        dead_expert_spearman_target: float = ADAPTIVE_ROUTE_DEAD_EXPERT_SPEARMAN,
+        dead_expert_consecutive: int = ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE,
+    ):
+        self.n_experts = int(n_experts)
+        self.min_hits = int(min_hits)
+        self.tail_frac_target = float(tail_frac_target)
+        self.spearman_target = float(spearman_target)
+        self.dead_expert_spearman_target = float(dead_expert_spearman_target)
+        self.dead_expert_consecutive = max(1, int(dead_expert_consecutive))
+        self.batches_seen = 0
+        self.prev_weights: dict[int, list[float]] | None = None
+        self.high_stab_streak = 0
+        self.last_tail_frac = 1.0
+        self.last_mean_spearman: float | None = None
+        self.stop_reason: str | None = None
+
+    def update(self, route_counts: dict[str, dict[Any, list[int | float]]]) -> tuple[bool, dict[str, Any]]:
+        self.batches_seen += 1
+        tail_frac = _routing_tail_under_hits_median(route_counts, self.n_experts, min_hits=self.min_hits)
+        cur_weights = _routing_usage_weights_by_layer(route_counts, self.n_experts)
+
+        mean_spearman: float | None = None
+        if self.prev_weights is not None and cur_weights:
+            common = sorted(set(self.prev_weights.keys()) & set(cur_weights.keys()))
+            if common:
+                mean_spearman = sum(
+                    _spearman_rank_corr(self.prev_weights[li], cur_weights[li]) for li in common
+                ) / float(len(common))
+
+        self.prev_weights = cur_weights
+        self.last_tail_frac = tail_frac
+        self.last_mean_spearman = mean_spearman
+
+        if mean_spearman is not None and mean_spearman >= self.dead_expert_spearman_target:
+            self.high_stab_streak += 1
+        else:
+            self.high_stab_streak = 0
+
+        tail_ok = tail_frac <= self.tail_frac_target + 1e-12
+        rank_ok = (self.batches_seen < 2) or (
+            mean_spearman is not None and mean_spearman >= self.spearman_target - 1e-12
+        )
+        dead_ok = self.high_stab_streak >= self.dead_expert_consecutive
+
+        should_stop = False
+        reason: str | None = None
+        if tail_ok and rank_ok:
+            should_stop = True
+            reason = "converged"
+        elif dead_ok:
+            should_stop = True
+            reason = "ranking_stabilized_dead_experts"
+        self.stop_reason = reason
+        return should_stop, {
+            "batches_seen": self.batches_seen,
+            "tail_under_min_frac": tail_frac,
+            "mean_spearman": mean_spearman,
+            "high_stab_streak": self.high_stab_streak,
+            "reason": reason,
+        }
 
 
 def _median_pos(vals: list[float]) -> float:
@@ -1791,18 +1996,25 @@ def _clean_cache_sig(
     is_moe: bool,
     n_experts: int,
     *,
-    route_rows: int | None = None,
+    route_rows: int | str | None = None,
 ) -> dict[str, Any]:
     cfg_p = model_path / "config.json"
     cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else ""
     ids_c = ids.detach().cpu().contiguous()
     ids_sha = hashlib.sha256(ids_c.view(torch.uint8).numpy().tobytes()).hexdigest()
+    rr_val: int | str
+    if route_rows is None:
+        rr_val = int(ids_c.shape[0])
+    elif isinstance(route_rows, str):
+        rr_val = str(route_rows)
+    else:
+        rr_val = int(route_rows)
     return {
         "format": CLEAN_CACHE_FORMAT,
         "config_sha256": cfg_sha,
         "ids_sha256": ids_sha,
         "rows": int(ids_c.shape[0]),
-        "route_rows": int(ids_c.shape[0] if route_rows is None else route_rows),
+        "route_rows": rr_val,
         "seq_len": int(ids_c.shape[1]),
         "domains": list(domains),
         "n_layers": int(n_layers),
@@ -1861,6 +2073,8 @@ class _ReadOnlyCleanStore:
             raise AutoSensitivityError(f"--clean-cache {cache_dir}: missing final_norm entry")
         self._final_norm = self._parse_entry(fn_ent)
         self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
+        raw_rru = meta.get("route_rows_used")
+        self.route_rows_used: int | None = int(raw_rru) if raw_rru is not None else None
 
     def _parse_entry(self, ent: dict[str, Any]) -> tuple[Path, tuple[int, ...], torch.dtype, int]:
         fp = self.cache_dir / str(ent["file"])
@@ -2335,20 +2549,37 @@ def run_auto_sensitivity(
     loop_passes: dict[int, int] = dict(info.get("loop_passes") or {})
     st = info.get("settings")
 
+    is_adaptive_route = bool(is_moe and n_experts > 0 and _is_auto_route_rows(route_rows))
     resolved_route_rows = _resolve_route_rows(
         route_rows,
         base_rows=int(max_rows),
         n_experts=(n_experts if is_moe else 0),
         top_k=top_k,
     )
-    ids, row_domains, _kl_idxs, extra_route_ids, extra_route_domains, _extra_idxs = _load_calib_tokens_stratified_plan(
+    route_ceiling = (
+        auto_route_rows_ceiling(n_experts, top_k, base_rows=int(max_rows))
+        if is_adaptive_route
+        else resolved_route_rows
+    )
+    ids, row_domains, _kl_idxs, all_extra_ids, all_extra_domains, _extra_idxs = _load_calib_tokens_stratified_plan(
         text_path,
         max_rows=max_rows,
         max_tokens=max_tokens,
-        route_rows=(resolved_route_rows if (is_moe and n_experts > 0) else None),
+        route_rows=(route_ceiling if (is_moe and n_experts > 0) else None),
     )
     B, S = int(ids.shape[0]), int(ids.shape[1])
-    eff_route_rows = B + (int(extra_route_ids.shape[0]) if extra_route_ids is not None else 0)
+    init_extra_n = min(len(all_extra_domains), max(0, resolved_route_rows - B)) if all_extra_ids is not None else 0
+    extra_route_ids: torch.Tensor | None = all_extra_ids[:init_extra_n] if (all_extra_ids is not None and init_extra_n > 0) else None
+    extra_route_domains: list[str] = all_extra_domains[:init_extra_n] if init_extra_n > 0 else []
+    adapt_extra_ids: torch.Tensor | None = (
+        all_extra_ids[init_extra_n:]
+        if (is_adaptive_route and all_extra_ids is not None and len(all_extra_domains) > init_extra_n)
+        else None
+    )
+    adapt_extra_domains: list[str] = all_extra_domains[init_extra_n:] if adapt_extra_ids is not None else []
+    del all_extra_ids
+    eff_route_rows = B + init_extra_n
+    sig_route_rows: int | str = f"auto:{route_ceiling}" if is_adaptive_route else eff_route_rows
     dom_rows = _group_rows_by_domain(row_domains)
     domains = sorted(dom_rows.keys())
 
@@ -2411,13 +2642,15 @@ def run_auto_sensitivity(
             raise AutoSensitivityError("--clean-only requires --clean-cache DIR")
         clean_sig = _clean_cache_sig(
             model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts,
-            route_rows=eff_route_rows,
+            route_rows=sig_route_rows,
         )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
         if cache_path is not None:
             if (cache_path / "clean_meta.json").is_file():
                 clean_reader = _ReadOnlyCleanStore(cache_path, clean_sig)
+                if clean_reader.route_rows_used is not None:
+                    eff_route_rows = int(clean_reader.route_rows_used)
                 if clean_only:
                     return {"path": str(cache_path / "clean_meta.json"), "clean_only": True}
             else:
@@ -2428,6 +2661,8 @@ def run_auto_sensitivity(
         if not need_clean_routes or clean_reader is not None:
             extra_route_ids = None
             extra_route_domains = []
+            adapt_extra_ids = None
+            adapt_extra_domains = []
         expert_errors: dict[str, list[float]] = {}
         dom_to_idx: dict[str, int] = {d: i for i, d in enumerate(domains)}
         n_doms = len(domains)
@@ -2682,6 +2917,33 @@ def run_auto_sensitivity(
                             _free_mem(dev)
                     finally:
                         h_c = None
+
+        def _run_adaptive_routing_batches() -> None:
+            """Stream disjoint balanced routing batches until tail coverage & Spearman stability converge."""
+            nonlocal eff_route_rows
+            if not (is_adaptive_route and need_clean_routes):
+                return
+            stopper = _AdaptiveRoutingStopper(n_experts=n_experts)
+            should_stop, st_info = stopper.update(route_counts)
+            if should_stop or adapt_extra_ids is None or int(adapt_extra_ids.shape[0]) <= 0:
+                return
+            n_pool = int(adapt_extra_ids.shape[0])
+            cursor = 0
+            batch_sz = max(1, ADAPTIVE_ROUTE_BATCH_ROWS)
+            while not should_stop and cursor < n_pool:
+                c1 = min(n_pool, cursor + batch_sz)
+                _run_extra_routing_pass(adapt_extra_ids[cursor:c1], adapt_extra_domains[cursor:c1])
+                eff_route_rows += (c1 - cursor)
+                cursor = c1
+                should_stop, st_info = stopper.update(route_counts)
+            sp_str = f"{st_info['mean_spearman']:.4f}" if st_info["mean_spearman"] is not None else "n/a"
+            reason = st_info["reason"] or "ceiling_or_pool_reached"
+            print(
+                f"[fitq auto_sensitivity] adaptive routing stopped ({reason}): "
+                f"{eff_route_rows} rows, tail<10={st_info['tail_under_min_frac']:.1%}, spearman={sp_str}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         def _final_norm_from_hist(hist_map: Any) -> torch.Tensor:
             chunks: list[torch.Tensor] = []
@@ -3147,6 +3409,7 @@ def run_auto_sensitivity(
             else:
                 if defer_extra_routes and extra_route_ids is not None:
                     _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+                _run_adaptive_routing_batches()
                 if need_clean_routes:
                     total_routed = sum(sum(cnts) for dom_map in route_counts.values() for cnts in dom_map.values())
                     if total_routed <= 0:
@@ -3165,6 +3428,7 @@ def run_auto_sensitivity(
                             "entries": clean_entries_written,
                             "final_norm": fn_meta,
                             "route_counts": route_counts if (is_moe and n_experts > 0) else None,
+                            "route_rows_used": int(eff_route_rows),
                         },
                         indent=2,
                         sort_keys=True,
@@ -3223,6 +3487,7 @@ def run_auto_sensitivity(
 
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+                _run_adaptive_routing_batches()
 
                 if need_clean_routes:
                     total_routed = sum(sum(cnts) for dom_map in route_counts.values() for cnts in dom_map.values())
@@ -3242,6 +3507,7 @@ def run_auto_sensitivity(
                             "entries": clean_entries_written,
                             "final_norm": fn_meta,
                             "route_counts": route_counts if (is_moe and n_experts > 0) else None,
+                            "route_rows_used": int(eff_route_rows),
                         },
                         indent=2,
                         sort_keys=True,
@@ -3756,7 +4022,7 @@ def parser() -> argparse.ArgumentParser:
         "--route-rows",
         default="auto",
         metavar="auto|N",
-        help="Clean MoE routing rows: 'auto' (scales with n_experts/top_k up to 256 while KL stays at --max-rows) or positive integer (default: auto)",
+        help="Clean MoE routing rows: 'auto' (adaptive streaming convergence with tail<10<=5%% & Spearman>=0.99 while KL stays at --max-rows) or positive integer (default: auto)",
     )
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")

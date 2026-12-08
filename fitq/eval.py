@@ -777,6 +777,8 @@ def quantize_activation_a8(x: torch.Tensor, U: RHT) -> tuple[torch.Tensor, torch
     Returns ``(a_fp32, scale_fp32)`` where ``a_fp32`` holds exact integer values in ``[-127, 127]``
     and ``scale_fp32 = amax / 127`` has shape ``[..., 1]``.
     """
+    if U.signs.device != x.device:
+        U.to(x.device)
     x_rot = U.fwd(x.float())
     amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
     s_inv = 127.0 / amax
@@ -870,13 +872,16 @@ def _bind_a8_experts(
         ex_mod.register_buffer("_fitq_dn_lo", dn_lo, persistent=False)
 
     def _fwd(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
+        dev = hidden_states.device
         T, K = top_k_index.shape
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
         counts = torch.bincount(flat, minlength=self.num_experts).tolist()
         tok = order // K
         wts = top_k_weights.reshape(-1)[order].float()
-        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=dev)
+        if shared_u_gu is not None and shared_u_gu.signs.device != dev:
+            shared_u_gu.to(dev)
         shared_a, shared_s = (
             quantize_activation_a8(hidden_states, shared_u_gu) if shared_u_gu is not None else (None, None)
         )
@@ -889,30 +894,42 @@ def _bind_a8_experts(
             if not c:
                 continue
             t = tok[a0 : a0 + c]
+            w_gu = self.gate_up_proj[e]
+            if w_gu.device != dev:
+                w_gu = w_gu.to(dev)
             u_gu = u_gu_list[e]
             if u_gu is not None:
                 if shared_a is not None:
                     a_gu, s_gu = shared_a[t], shared_s[t]
                 else:
+                    if u_gu.signs.device != dev:
+                        u_gu.to(dev)
                     a_gu, s_gu = quantize_activation_a8(hidden_states[t], u_gu)
-                gu = _a8_matmul_hilo(
-                    a_gu, self.gate_up_proj[e], gu_lo_buf[e] if gu_lo_buf is not None else None, s_gu
-                ).to(hidden_states.dtype)
+                w_gu_lo = gu_lo_buf[e] if gu_lo_buf is not None else None
+                if w_gu_lo is not None and w_gu_lo.device != dev:
+                    w_gu_lo = w_gu_lo.to(dev)
+                gu = _a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu).to(hidden_states.dtype)
             else:
-                gu = F.linear(hidden_states[t], self.gate_up_proj[e])
+                gu = F.linear(hidden_states[t], w_gu)
             if has_gate:
                 h = self._apply_gate(gu)
             else:
                 g, u = gu.chunk(2, -1)
                 h = self.act_fn(g) * u
+            w_dn = self.down_proj[e]
+            if w_dn.device != dev:
+                w_dn = w_dn.to(dev)
             u_dn = u_dn_list[e]
             if u_dn is not None:
+                if u_dn.signs.device != dev:
+                    u_dn.to(dev)
                 a_dn, s_dn = quantize_activation_a8(h, u_dn)
-                y = _a8_matmul_hilo(
-                    a_dn, self.down_proj[e], dn_lo_buf[e] if dn_lo_buf is not None else None, s_dn
-                ).to(hidden_states.dtype)
+                w_dn_lo = dn_lo_buf[e] if dn_lo_buf is not None else None
+                if w_dn_lo is not None and w_dn_lo.device != dev:
+                    w_dn_lo = w_dn_lo.to(dev)
+                y = _a8_matmul_hilo(a_dn, w_dn, w_dn_lo, s_dn).to(hidden_states.dtype)
             else:
-                y = F.linear(h, self.down_proj[e])
+                y = F.linear(h, w_dn)
             if has_post_norm:
                 y = self.post_expert_norm(y, e)
             out.index_add_(0, t, y.float() * wts[a0 : a0 + c, None])
@@ -1044,25 +1061,30 @@ def _apply_hx_layer(
         E = len(ex_map)
         p_gu = ex_mod.gate_up_proj
         p_dn = ex_mod.down_proj
+        # When experts are CPU-offloaded (--offload-experts), p_gu/p_dn live on CPU while hidden_states run on arch.dev.
+        # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) on the execution device, not p_all.device!
+        raw_exec_dev = getattr(arch, "dev", None)
+        exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else p_gu.device
         gu_lo = torch.zeros_like(p_gu.data) if (use_a8 and p_gu.dtype == torch.bfloat16) else None
         dn_lo = torch.zeros_like(p_dn.data) if (use_a8 and p_dn.dtype == torch.bfloat16) else None
         u_gu_list: list[RHT | None] = [None] * E
         u_dn_list: list[RHT | None] = [None] * E
-        u_cache: dict[tuple[str, int], RHT] = {}
-        u_id_cache: dict[int, RHT] = {}
-        gu_keys: set[tuple[str, int] | None] = set()
+        u_cache: dict[tuple[str, int, str], RHT] = {}
+        u_id_cache: dict[tuple[int, str], RHT] = {}
+        gu_keys: set[tuple[str, int, str] | None] = set()
         any_ex_a8 = False
 
         def _get_u_id(k_dim: int, dev_: torch.device) -> RHT:
-            u0 = u_id_cache.get(k_dim)
+            id_key = (k_dim, str(dev_))
+            u0 = u_id_cache.get(id_key)
             if u0 is None:
                 u0 = rht_from_signs(k_dim, 1, None, dev_)
-                u_id_cache[k_dim] = u0
+                u_id_cache[id_key] = u0
             return u0
 
-        def _get_u_in(ent_: dict, dev_: torch.device) -> tuple[tuple[str, int], RHT]:
+        def _get_u_in(ent_: dict, dev_: torch.device) -> tuple[tuple[str, int, str], RHT]:
             rot_in_ = int(ent_["rot_in"])
-            ckey_ = (str(ent_["sign_in"]), rot_in_)
+            ckey_ = (str(ent_["sign_in"]), rot_in_, str(dev_))
             u_obj_ = u_cache.get(ckey_)
             if u_obj_ is None:
                 u_obj_ = RHT.from_signs(hx.signs(ent_["sign_in"]), rot_in_, device=dev_)
@@ -1116,7 +1138,7 @@ def _apply_hx_layer(
                     neg = unpack_signs(hx._raw(tn, "out_signs"), N_e, tn) if rot_out > 1 else None
                     V = rht_from_signs(N_e, rot_out, neg, p_all.device)
                     if use_a8 and rot_in > 1:
-                        ckey, u_obj = _get_u_in(ent, p_all.device)
+                        ckey, u_obj = _get_u_in(ent, exec_dev)
                         w_e = unrotate_weight(Wr, _get_u_id(K_e, p_all.device), V)
                         u_list[e] = u_obj
                         if is_gu:
@@ -1139,7 +1161,7 @@ def _apply_hx_layer(
                 ent = hx.entry(tn)
                 rot_in = int(ent.get("rot_in", 1))
                 if use_a8 and ent["kind"] in MATRIX_KINDS and rot_in > 1:
-                    ckey, u_obj = _get_u_in(ent, p_all.device)
+                    ckey, u_obj = _get_u_in(ent, exec_dev)
                     w_e = _weight_in_rotated(hx, tn)
                     u_list[e] = u_obj
                     if is_gu:
@@ -1791,8 +1813,15 @@ def evaluate_checkpoint(
                         noise_h = _run_batched_layer(
                             arch, layer, phys_l, noise_h, noise_ids, 1, app=step_idx, takes_app=takes_app
                         )
-                    lbytes = _module_bytes(layer) if keep_after and max_cache_bytes > 0 else 0
-                    will_cache = keep_after and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
+                    ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
+                    has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
+                    lbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
+                    will_cache = (
+                        keep_after
+                        and not has_offload
+                        and max_cache_bytes > 0
+                        and (cached_bytes + 2 * lbytes <= max_cache_bytes)
+                    )
                     if will_cache:
                         orig_cpu = copy.deepcopy(layer).to("cpu")
                         orig_cache[phys_l] = orig_cpu

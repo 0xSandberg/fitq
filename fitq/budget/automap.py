@@ -1275,7 +1275,7 @@ def _load_routed_energy(
 def _combine_domain_vectors(
     dom_vecs: list,
     *,
-    combine: str = "blend",
+    combine: str = "max",
     max_weight: float = 0.7,
 ):
     import numpy as np
@@ -1299,14 +1299,15 @@ def _compute_per_expert_usage_and_shares(
     n_experts: int,
     route_counts: dict[str, dict[int, list[float]]],
     *,
-    combine: str = "blend",
+    combine: str = "max",
     max_weight: float = 0.7,
 ) -> tuple[list[float], list[float]] | None:
-    """Compute smooth monotone per-expert importance ``u_norm`` (M3 Dirichlet pseudocount) and true routing share ``p_true``.
+    """Compute smooth monotone per-expert importance ``u_norm`` (M3 Dirichlet pseudocount + L2 domain voting) and true routing share ``p_true``.
 
     For each domain ``d`` with routing counts ``c_e``:
-      - ``c_smooth_e = c_e + 0.15 * mean(c)`` (strictly monotone in ``c_e``, zero cliff between 0 and 1 token!)
-      - ``u_d = (c_smooth / sum(c_smooth)) / mean(...)``
+      - ``c_smooth_e = c_e + 0.15 * mean(c)`` (strictly monotone in ``c_e``, zero cliff between 0 and 1 token)
+      - ``u_d = c_smooth / ||c_smooth||_2`` (equal L2 voting energy across concentrated and spread-out domains)
+      - Combine across domains (default ``combine='max'``) and rescale the combined vector to mean 1.
       - True serving share ``p_true_e = mean_d(c_d / sum(c_d))`` for exact routing-weighted read calculation.
     """
     import numpy as np
@@ -1324,8 +1325,10 @@ def _compute_per_expert_usage_and_shares(
         dom_p.append(arr / tot)
         mean_c = tot / float(n_experts)
         arr_smooth = np.maximum(arr, 0.0) + _DIRICHLET_PSEUDOCOUNT_FRAC * mean_c
-        p_s = arr_smooth / float(arr_smooth.sum())
-        dom_u.append(p_s / max(1e-12, float(p_s.mean())))
+        l2_s = float(np.linalg.norm(arr_smooth))
+        if l2_s <= 1e-12:
+            continue
+        dom_u.append(arr_smooth / l2_s)
     if not dom_u:
         return None
 
@@ -1342,13 +1345,13 @@ def _compute_per_expert_routed_energy_weight(
     route_counts: dict[str, dict[int, list[float]]],
     routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None,
     *,
-    combine: str = "blend",
+    combine: str = "max",
     max_weight: float = 0.7,
 ) -> list[float] | None:
     """Compute domain-balanced per-hit routed output-perturbation energy ``e_hit``.
 
-    Uses empirical-Bayes shrinkage (``16`` pseudo-hits toward the layer median per-hit energy) so low-hit
-    experts never spike from single-token noise while preserving true residual-stream output-perturbation spread.
+    Uses empirical-Bayes shrinkage (``16`` pseudo-hits toward the layer median per-hit energy) and
+    per-domain L2 normalization so concentrated domains cannot overwhelm spread-out domains.
     """
     if not routed_energy:
         return None
@@ -1383,10 +1386,10 @@ def _compute_per_expert_routed_energy_weight(
         if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
             continue
         hit_sm = (ene_arr + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
-        mean_sm = float(hit_sm.mean())
-        if mean_sm <= 1e-30:
+        l2_sm = float(np.linalg.norm(hit_sm))
+        if l2_sm <= 1e-30:
             continue
-        dom_ehit.append(hit_sm / mean_sm)
+        dom_ehit.append(hit_sm / l2_sm)
     if not dom_ehit:
         return None
 
@@ -1407,21 +1410,22 @@ def _evaluate_per_expert_option(
     unit_damage_curve: dict[str, float] | None = None,
     prefer_speed: bool = False,
     allow_lowbit: bool = True,
-    combine: str = "blend",
+    combine: str = "max",
     max_weight: float = 0.7,
-    beta: float = 1.0,
+    beta: float = 0.5,
     usage_res: tuple[list[float], list[float]] | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``.
 
     Uses:
-      - Smooth Dirichlet-smoothed multi-domain ``u_norm`` (M3)
-      - True per-hit routed output-perturbation energy ``e_hit`` when present (falling back cleanly to
-        legacy ``expert_err_vec`` on older sensitivity tables lacking ``routed_energy``)
+      - Smooth Dirichlet-smoothed L2-balanced multi-domain ``u_norm`` (default ``combine='max'``)
+      - Square-root dampened (``beta=0.5``) per-hit routed output-perturbation energy ``e_hit`` when present
+        (falling back cleanly to legacy ``expert_err_vec`` on older sensitivity tables lacking ``routed_energy``)
       - Role-specific FITQ MSE curves from ``codes_fitq10.json`` (``experts_gate_up`` / ``experts_down``)
       - ``pe.solve_capped(..., max_codes=3 if prefer_speed else 4)``
-      - Cliff-free ``min_bits`` floor (always permits at least 1 step below ``target_mean`` down to the
-        active floor ``2.0`` when ``allow_lowbit=True`` or ``3.0`` when ``allow_lowbit=False``)
+      - Bounded width window ``[max(floor_bits, target_mean - 0.5), target_mean + 1.0]`` where
+        ``floor_bits = 3.0`` for ``target_mean >= 3.0`` (never dropping ``3.0+`` layers below ``t3``) and
+        ``2.0`` for ``target_mean < 3.0`` under ``allow_lowbit=True``
       - Exact byte-budget conservation (``sum_e WIDTH_BITS[w_e] == target_mean * n_experts``)
       - ``pe.w_equiv`` + ``pe.d_at`` effective per-expert damage and routing-weighted serving reads.
     """
@@ -1460,21 +1464,24 @@ def _evaluate_per_expert_option(
         eh = np.asarray(e_hit_list, dtype=float)
         eh_mean = float(eh.mean())
         if eh_mean > 1e-12:
-            weights_e = (np.maximum(eh, 1e-12) / eh_mean) * weights_e
+            weights_e = ((np.maximum(eh, 1e-12) / eh_mean) ** float(beta)) * weights_e
             weights_e = weights_e / max(1e-12, float(weights_e.mean()))
     elif expert_err_vec is not None and len(expert_err_vec) == n_experts:
         ee = np.asarray(expert_err_vec, dtype=float)
         ee_mean = float(ee.mean())
         if ee_mean > 1e-12:
-            weights_e = weights_e * (np.maximum(ee, 1e-12) / ee_mean)
+            weights_e = weights_e * ((np.maximum(ee, 1e-12) / ee_mean) ** float(beta))
             weights_e = weights_e / max(1e-12, float(weights_e.mean()))
 
-    # Cliff-free min-width policy: always permit at least 1 step below target_mean down to the active floor
-    # (2.0 when allow_lowbit=True, 3.0 when allow_lowbit=False and target_mean >= 3.0).
-    floor_bits = 3.0 if (not allow_lowbit and target_mean >= 3.0 - 1e-9) else 2.0
-    auto_min = float(pe.wnum(pe.auto_min_width(target_mean)))
-    min_bits = max(floor_bits, min(target_mean - 0.5, auto_min))
-    cands = [w for w in _PEREXPERT_CAND_WIDTHS if WIDTH_BITS[w] >= min_bits - 1e-9]
+    # Bounded width window: 3.0+ layers never drop below t3; <3.0 layers under allow_lowbit may gently
+    # split down to max(2.0, target_mean - 0.5); ceiling capped at target_mean + 1.0 to avoid extreme skew.
+    floor_bits = 3.0 if target_mean >= 3.0 - 1e-9 else (2.0 if allow_lowbit else 3.0)
+    min_bits = max(floor_bits, target_mean - 0.5)
+    max_bits = target_mean + 1.0
+    cands = [
+        w for w in _PEREXPERT_CAND_WIDTHS
+        if min_bits - 1e-9 <= WIDTH_BITS[w] <= max_bits + 1e-9
+    ]
     if (
         len(cands) <= 1
         or target_mean <= WIDTH_BITS[cands[0]] + 1e-9
@@ -1545,9 +1552,9 @@ def _allocate_per_expert_widths(
     kind: str = "gate_up",
     prefer_speed: bool = False,
     allow_lowbit: bool = True,
-    combine: str = "blend",
+    combine: str = "max",
     max_weight: float = 0.7,
-    beta: float = 1.0,
+    beta: float = 0.5,
 ) -> list[str] | None:
     """Allocate per-expert widths around a layer's width using smooth Dirichlet usage, true routed energy
     when available (else optional ``err_e``), role MSEs, ``perexpert.solve_capped``, and ``allow_lowbit`` floor."""
@@ -1883,9 +1890,9 @@ def generate(
     model_settings: str | None = None,
     quality: str = "max",
     per_expert: bool | None = None,
-    per_expert_beta: float = 1.0,
+    per_expert_beta: float = 0.5,
     per_expert_max_weight: float = 0.7,
-    per_expert_combine: str = "blend",
+    per_expert_combine: str = "max",
     allow_lowbit: bool = True,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only.

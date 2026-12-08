@@ -1221,3 +1221,114 @@ def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: 
     assert rc_bad != 0
     err_cap = capsys.readouterr()
     assert "trimmed_ids_sha256 mismatch" in err_cap.err
+
+
+def test_eval_apply_hx_layer_a8_offloaded_experts_device_parity(tmp_path: Path):
+    """Regression test: _apply_hx_layer with activation='a8' and CPU-offloaded routed experts keeps
+    shared_u_gu / u_gu_list / u_dn_list on the execution device (CUDA when available) and produces
+    exact parity with on-device experts without CPU/CUDA device mismatch crashes."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from fitq.eval import _apply_hx_layer, quantize_activation_a8
+    from fitq.format.container import HxFile, write as write_fitq
+    from fitq.format.hadamard import RHT, rotate_weight
+    from fitq.format.records import Plain8Tensor, SignVector
+
+    torch.manual_seed(101)
+    E, D, I = 4, 32, 32
+    gu_w = torch.randn(E, 2 * I, D, dtype=torch.float32) * 0.2
+    dn_w = torch.randn(E, D, I, dtype=torch.float32) * 0.2
+
+    u_gu_shared = RHT(D, 11, device="cpu")
+    u_dn_list_ref = [RHT(I, 21 + e, device="cpu") for e in range(E)]
+    v_gu_id = RHT(2 * I, 0, max_block=1, device="cpu")
+    v_dn_id = RHT(D, 0, max_block=1, device="cpu")
+
+    def _to_plain8(name: str, w: torch.Tensor, u_in: RHT, sign_key: str, v_out: RHT) -> Plain8Tensor:
+        wr = rotate_weight(w, u_in, v_out).float()
+        s_row = (wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float16)
+        q = torch.round(wr / s_row.float().unsqueeze(-1)).clamp(-128, 127)
+        u8 = (q.to(torch.int32) + 128).to(torch.uint8)
+        return Plain8Tensor(
+            name=name,
+            layer=0,
+            shape=tuple(w.shape),
+            u8=u8,
+            s_row=s_row,
+            sign_in=sign_key,
+            rot_in=int(u_in.b),
+            out_neg=None,
+            rot_out=1,
+        )
+
+    records: list = [SignVector(key="L0.in.mlp.experts.gate_up", neg=(u_gu_shared.signs < 0), block=int(u_gu_shared.b))]
+    for e in range(E):
+        dn_key = f"L0.in.mlp.experts.{e}.down"
+        records.append(SignVector(key=dn_key, neg=(u_dn_list_ref[e].signs < 0), block=int(u_dn_list_ref[e].b)))
+        records.append(_to_plain8(f"model.layers.0.mlp.experts.{e}.gate_up", gu_w[e], u_gu_shared, "L0.in.mlp.experts.gate_up", v_gu_id))
+        records.append(_to_plain8(f"model.layers.0.mlp.experts.{e}.down", dn_w[e], u_dn_list_ref[e], dn_key, v_dn_id))
+
+    fitq_path = tmp_path / "moe_a8.fitq"
+    meta = {
+        "snapshot": "1.0",
+        "partial": None,
+        "source_files": {},
+        "names": {"layers": "model.layers.", "experts": "mlp.experts", "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"},
+        "source": {"model_type": "qwen3_moe"},
+    }
+    write_fitq(str(fitq_path), records, meta)
+
+    class _DummyExperts(nn.Module):
+        def __init__(self, dev: torch.device, dt: torch.dtype):
+            super().__init__()
+            self.num_experts = E
+            self.act_fn = F.silu
+            self.gate_up_proj = nn.Parameter(torch.zeros(E, 2 * I, D, device=dev, dtype=dt))
+            self.down_proj = nn.Parameter(torch.zeros(E, D, I, device=dev, dtype=dt))
+
+    class _DummyLayer(nn.Module):
+        def __init__(self, dev: torch.device, dt: torch.dtype):
+            super().__init__()
+            self.experts = _DummyExperts(dev, dt)
+
+    class _DummyArch:
+        def __init__(self, dev: torch.device):
+            self.dev = dev
+
+        def experts(self, layer):
+            return layer.experts
+
+    exec_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+    dt = torch.bfloat16 if exec_dev.type == "cuda" else torch.float32
+    hx = HxFile(str(fitq_path), device=str(exec_dev))
+    try:
+        x = torch.randn(12, D, device=exec_dev, dtype=dt)
+        top_k_idx = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]] * 3, device=exec_dev, dtype=torch.long)
+        top_k_wts = torch.full((12, 2), 0.5, device=exec_dev, dtype=dt)
+
+        # Reference: experts resident on exec_dev
+        layer_dev = _DummyLayer(exec_dev, dt)
+        arch_dev = _DummyArch(exec_dev)
+        n_app_d, n_a8_d = _apply_hx_layer(arch_dev, layer_dev, 0, hx, {}, activation="a8")
+        assert n_app_d == 2 * E and n_a8_d == 2 * E
+        y_ref = layer_dev.experts(x, top_k_idx, top_k_wts)
+        assert y_ref.device == exec_dev
+
+        # Offloaded: experts resident on CPU while arch.dev & hidden_states live on exec_dev (CUDA on GPU hosts!)
+        layer_off = _DummyLayer(torch.device("cpu"), dt)
+        layer_off.experts._offload_experts = True
+        arch_off = _DummyArch(exec_dev)
+        n_app_o, n_a8_o = _apply_hx_layer(arch_off, layer_off, 0, hx, {}, activation="a8")
+        assert n_app_o == 2 * E and n_a8_o == 2 * E
+        assert layer_off.experts.gate_up_proj.device.type == "cpu"
+        assert layer_off.experts.down_proj.device.type == "cpu"
+        y_off = layer_off.experts(x, top_k_idx, top_k_wts)
+        assert y_off.device == exec_dev
+        assert torch.allclose(y_off.float(), y_ref.float(), atol=1e-4, rtol=1e-4)
+
+        # Direct quantize_activation_a8 guard: CPU RHT paired with exec_dev activation migrates cleanly
+        u_cpu = RHT(D, 77, device="cpu")
+        a_q, s_q = quantize_activation_a8(x, u_cpu)
+        assert a_q.device == exec_dev and s_q.device == exec_dev
+    finally:
+        hx.close()

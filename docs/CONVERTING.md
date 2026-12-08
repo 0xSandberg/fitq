@@ -449,6 +449,7 @@ FITQ Held-Out Evaluation Report
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
 | `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
 | `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
+| `--embedding` | `int8row` | Token embedding storage: `int8row` *(default, per-row int8)* \| `exact` *(uncompressed as shipped)* |
 | `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
 | `--calib-rows` / `--seq-len` | `auto` / `2048` | Packed calibration shape (`auto` = `256` dense `max` [default], `128` dense `standard`/`fast` & MoE base) |
 | `--coverage-rows` | `auto` | Extra MoE coverage pool rows (`auto` scales from expert count, `top_k`, and hidden size) |
