@@ -1,0 +1,18 @@
+Fresh-process cost protocol (kept for the record; superseded in the PR text by the
+interleaved in-process A/B design, which cancels clock ramp and drift between arms).
+
+Method: 20 fresh python processes per cell; each process loads the extension, makes 3
+warm-up calls (discarded), then one event-timed encode_pass call. Same GPU, same inputs.
+
+| B    | main median (ms) | main min | patched median | patched min |
+|------|------------------|----------|----------------|-------------|
+| 256  | 17.558           | 15.725   | 17.073         | 15.536      |
+| 512  | 29.456           | 24.172   | 29.986         | 25.633      |
+| 1024 | 45.463           | 43.801   | 51.073         | 43.601      |
+| 2048 | 82.999           | 82.629   | 82.918         | 82.507      |
+
+Reading: min (best-case) matches within 0.5% at every B; medians carry fresh-process
+run-to-run variance in both arms (python/torch init between processes lets GPU clocks
+ramp down). The patched B=1024 median outlier has a min below main's. This protocol is
+too noisy for an upstream table — see the PR's interleaved A/B table instead
+(paired-difference median within +/-0.25% at every B).

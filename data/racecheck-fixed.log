@@ -1,0 +1,9 @@
+========= COMPUTE-SANITIZER
+<workdir>/venv/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+NEW_SO=ext-fixed/fitq/hx_pmfast32-7c7f5aa2311b-c31c0da29d10/hx_pmfast32.so
+P1_CASE=0 rows=1024 status_nz=0
+P1_CASE=1 rows=1024 status_nz=0
+P1_CASE=2 rows=1024 status_nz=0
+P1_SAN_OK
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

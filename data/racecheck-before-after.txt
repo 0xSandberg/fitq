@@ -1,0 +1,21 @@
+compute-sanitizer --tool racecheck, three recorded encode_pass inputs (dumped from a real
+Qwen4-35B conversion; see data/README.md for regeneration), one full sanitizer run per
+build, same GPU (NVIDIA CMP 170HX, sm_80).
+
+main (pristine pmfast32.cu):
+
+    ========= RACECHECK SUMMARY: 3 hazards displayed (0 errors, 3 warnings)
+
+  One report per recorded input; every report is inside topk_and_sort_radix_dev<256>:
+  a single read site racing the eight unrolled shared-memory stores of the prefix-scan
+  loop (the bin_off stores), all intra-warp, hazard counts ~1e3..1e5 per input
+  (data-dependent).
+
+fixed (this patch, one __syncwarp() added at the scan tail):
+
+    ========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+
+Full tool logs attached: racecheck-main.log (main — the complete hazard profile: one
+read site vs the eight unrolled bin_off store sites, counts 8..87360) and
+racecheck-fixed.log (fixed — 0 hazards across all three inputs). Internal filesystem
+paths are lightly scrubbed.
