@@ -869,11 +869,11 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
         def encode(self, s, add_special_tokens=False):
             return [3 + (ord(c) % 200) for c in s]
 
-    gz_p = tmp_path / "sample.jsonl.gz"
+    gz_p = tmp_path / "sample_v4.jsonl.gz"
     with gzip.open(gz_p, "wt", encoding="utf-8") as gz:
-        for cat in ("code", "tools", "math", "multilingual", "chat", "structured"):
+        for cat in ("agentic", "code", "chat", "multilingual", "stem", "long_context", "structured"):
             for i in range(12):
-                if cat in ("tools", "chat"):
+                if cat in ("agentic", "chat"):
                     rec = {
                         "category": cat,
                         "messages": [
@@ -898,7 +898,41 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
     )
     man = res["manifest"]
     assert man["base_rows"] == 20 and man["extra_coverage_rows"] == 20
-    assert man["categories"] == {"chat": 6, "code": 8, "math": 6, "multilingual": 6, "structured": 6, "tools": 8}
+    assert man["categories"] == {
+        "agentic": 8,
+        "chat": 6,
+        "code": 6,
+        "long_context": 5,
+        "multilingual": 6,
+        "stem": 5,
+        "structured": 4,
+    }
+
+    # Legacy v3 6-domain external .jsonl.gz remains backward-compatible when domain_weights=None
+    gz_v3 = tmp_path / "sample_v3.jsonl.gz"
+    with gzip.open(gz_v3, "wt", encoding="utf-8") as gz:
+        for cat in ("code", "tools", "math", "multilingual", "chat", "structured"):
+            for i in range(12):
+                rec = {"category": cat, "text": f"{cat} sample {i} " + ("w" * 200)}
+                gz.write(json.dumps(rec) + "\n")
+    res_v3 = ti.ingest_calibration_text(
+        [str(gz_v3)],
+        tmp_path,
+        tmp_path / "packed_v3",
+        rows=20,
+        extra_coverage_rows=20,
+        seq_len=32,
+        domain_weights=None,
+        tokenizer=_StubTok(),
+    )
+    assert res_v3["manifest"]["categories"] == {
+        "chat": 6,
+        "code": 8,
+        "math": 6,
+        "multilingual": 6,
+        "structured": 6,
+        "tools": 8,
+    }
 
     # Verify auto MoE coverage pool scaling formula on Qwen3.5-35B, Flash-Next, and DeepSeek-V4.1 configs
     for name, cfg, want_min in [

@@ -1,544 +1,1229 @@
 {
-  "format": "fitq-default-corpora/1",
-  "version": 3,
-  "built_utc": "2026-12-06T20:42:41Z",
+  "format": "fitq-default-corpora/2",
+  "version": 4,
+  "built_utc": "2026-12-08T07:30:54Z",
   "calib": {
-    "file": "default_calib.jsonl.gz",
-    "sha256": "86af8756317153bf0d04283822a107814912449af430a8f6e79b2eaed513d0d3",
-    "bytes": 7895719,
-    "records": 3351,
-    "records_by_category": {
-      "chat": 500,
-      "code": 651,
-      "math": 500,
-      "multilingual": 550,
-      "structured": 550,
-      "tools": 600
+    "file": "default_calib_v4.jsonl.gz",
+    "sha256": "026fd0e6030ae7d7c99dffdcc330c7a40f225fd66c8e352e5df0a0a45cecf575",
+    "bytes": 12664295,
+    "records": 6956,
+    "records_by_domain": {
+      "agentic": 1093,
+      "code": 1641,
+      "chat": 1209,
+      "multilingual": 756,
+      "stem": 1160,
+      "long_context": 72,
+      "structured": 1025
+    },
+    "records_by_sub_domain": {
+      "agentic_swe": 44,
+      "chat_general": 302,
+      "code_edit": 957,
+      "code_gen": 684,
+      "constraints": 517,
+      "creative_prose": 269,
+      "extraction_conversion": 134,
+      "factual_knowledge": 121,
+      "json_schema": 561,
+      "long_code_trees": 25,
+      "long_papers": 25,
+      "long_qa_synthesis": 22,
+      "multilingual_chat": 513,
+      "multilingual_prose": 243,
+      "sql_tables": 330,
+      "stem_math": 602,
+      "stem_science": 558,
+      "tools_multistep": 168,
+      "tools_nocall": 458,
+      "tools_parallel": 275,
+      "tools_single": 148
     },
     "default_domain_weights": {
-      "code": 0.2,
-      "tools": 0.2,
-      "math": 0.15,
-      "multilingual": 0.15,
+      "agentic": 0.2,
+      "code": 0.16,
       "chat": 0.15,
-      "structured": 0.15
+      "multilingual": 0.14,
+      "stem": 0.13,
+      "long_context": 0.12,
+      "structured": 0.1
     },
-    "code_docs_by_sub_lang": {
-      "cpp": 93,
-      "go": 93,
-      "java": 93,
-      "python": 93,
-      "rust": 93,
-      "sql_shell": 93,
-      "typescript": 93
-    },
-    "multilingual_docs_by_sub_lang": {
-      "ar": 55,
-      "de": 55,
-      "es": 55,
-      "fr": 55,
-      "hi": 55,
-      "ja": 55,
-      "ko": 55,
-      "pt": 55,
-      "ru": 55,
-      "zh": 55
-    },
-    "multilingual_chat_share": 0.4545,
-    "tools_native_schema_valid": "600/600"
+    "original_morrowmake_safety_pairs": 45,
+    "tools_nocall_verified_zero_calls": 458
   },
   "eval": {
-    "file": "default_eval.jsonl.gz",
-    "sha256": "2eb6bc84a51472a844ea35bb2d20e87c067d3ed053740843ba3f8fe4457b292d",
-    "bytes": 685521,
-    "records": 540,
-    "records_by_category": {
-      "chat": 90,
-      "code": 90,
-      "math": 90,
-      "multilingual": 90,
-      "structured": 90,
-      "tools": 90
+    "file": "default_eval_v4.jsonl.gz",
+    "sha256": "f68776a0a0ad711ee222e7555b6ae8173042737380cb277c7b0491edfdfdb0ae",
+    "bytes": 4512558,
+    "records": 1131,
+    "records_by_domain": {
+      "agentic": 252,
+      "code": 140,
+      "chat": 169,
+      "multilingual": 160,
+      "stem": 130,
+      "long_context": 105,
+      "structured": 175
+    },
+    "records_by_sub_domain": {
+      "agentic_swe": 67,
+      "chat_general": 42,
+      "code_edit": 70,
+      "code_gen": 70,
+      "constraints": 47,
+      "creative_prose": 38,
+      "extraction_conversion": 45,
+      "factual_knowledge": 42,
+      "json_schema": 68,
+      "long_code_trees": 35,
+      "long_papers": 35,
+      "long_qa_synthesis": 35,
+      "multilingual_chat": 80,
+      "multilingual_prose": 80,
+      "sql_tables": 62,
+      "stem_math": 70,
+      "stem_science": 60,
+      "tools_multistep": 45,
+      "tools_nocall": 50,
+      "tools_parallel": 45,
+      "tools_single": 45
     },
     "default_domain_weights": {
-      "code": 0.16666666666666666,
-      "tools": 0.16666666666666666,
-      "math": 0.16666666666666666,
-      "multilingual": 0.16666666666666666,
-      "chat": 0.16666666666666666,
-      "structured": 0.16666666666666666
+      "agentic": 0.14285714285714285,
+      "code": 0.14285714285714285,
+      "chat": 0.14285714285714285,
+      "multilingual": 0.14285714285714285,
+      "stem": 0.14285714285714285,
+      "long_context": 0.14285714285714285,
+      "structured": 0.14285714285714285
     }
   },
-  "disjointness": {
-    "eval_file_sha256": "2eb6bc84a51472a844ea35bb2d20e87c067d3ed053740843ba3f8fe4457b292d",
-    "exact_overlap": 0,
-    "shingle_150_overlap": 0,
-    "planted_real_eval_doc_cli_rc": 2,
-    "planted_160_char_control_hits": 1,
-    "benchmark_80_overlap_calib": 0,
-    "benchmark_planted_control_hits": 1,
-    "benchmarks_checked": [
-      "openai/openai_humaneval:test",
-      "google-research-datasets/mbpp:full(test+val+prompt)",
-      "openai/gsm8k:main:test"
-    ],
-    "benchmark_80_overlap_eval": 0
+  "self_calib_seeds": {
+    "file": "self_calib_seeds_v4.jsonl.gz",
+    "sha256": "4e6d1497dbfeb200b88339a835a5730a2ad8b35033a54b4c767e979b303a31d6",
+    "bytes": 5019922,
+    "records": 2100,
+    "records_by_domain": {
+      "agentic": 300,
+      "code": 300,
+      "chat": 300,
+      "multilingual": 300,
+      "stem": 300,
+      "long_context": 300,
+      "structured": 300
+    },
+    "records_by_sub_domain": {
+      "agentic_swe": 75,
+      "chat_general": 90,
+      "code_edit": 135,
+      "code_gen": 165,
+      "constraints": 60,
+      "creative_prose": 75,
+      "extraction_conversion": 90,
+      "factual_knowledge": 75,
+      "json_schema": 105,
+      "long_code_trees": 105,
+      "long_papers": 105,
+      "long_qa_synthesis": 90,
+      "multilingual_chat": 300,
+      "sql_tables": 105,
+      "stem_math": 180,
+      "stem_science": 120,
+      "tools_multistep": 90,
+      "tools_nocall": 60,
+      "tools_parallel": 45,
+      "tools_single": 30
+    }
   },
-  "hygiene_audit": {
+  "hygiene_and_spdx_audit": {
     "calib_defects": 0,
-    "eval_defects": 0
+    "eval_defects": 0,
+    "seeds_defects": 0,
+    "allowed_spdx_whitelist": [
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC-BY-3.0",
+      "CC-BY-4.0",
+      "CC0-1.0",
+      "ISC",
+      "MIT",
+      "MIT-0",
+      "ODC-BY-1.0",
+      "Public Domain",
+      "Unlicense"
+    ]
   },
-  "sources": [
-    {
-      "bucket": "code",
-      "dataset": "bigcode/the-stack-smol-xl (7 balanced languages: python/cpp/rust/typescript/go/sql_shell/java; strictly filtered to MIT/Apache-2.0/BSD-3-Clause/BSD-2-Clause/ISC)",
-      "license": "MIT/Apache-2.0/BSD/ISC (filtered)"
+  "contamination_guard": {
+    "legacy_eval_v2_sha256": "2eb6bc84a51472a844ea35bb2d20e87c067d3ed053740843ba3f8fe4457b292d",
+    "cross_partition_150_char": {
+      "calib_v4_vs_eval_v4": {
+        "exact": 0,
+        "shingle_150": 0
+      },
+      "calib_v4_vs_seeds_v4": {
+        "exact": 0,
+        "shingle_150": 0
+      },
+      "eval_v4_vs_seeds_v4": {
+        "exact": 0,
+        "shingle_150": 0
+      },
+      "calib_v4_vs_eval_v2": {
+        "exact": 0,
+        "shingle_150": 0
+      },
+      "eval_v4_vs_eval_v2": {
+        "exact": 0,
+        "shingle_150": 0
+      },
+      "seeds_v4_vs_eval_v2": {
+        "exact": 0,
+        "shingle_150": 0
+      }
     },
-    {
-      "bucket": "code",
-      "dataset": "m-a-p/CodeFeedback-Filtered-Instruction (balanced multi-language coding Q&A)",
-      "license": "Apache-2.0"
+    "benchmarks_7_checked": [
+      "humaneval",
+      "mbpp",
+      "livecodebench",
+      "swebench_verified",
+      "multi_swebench",
+      "bfcl",
+      "gsm8k_test"
+    ],
+    "benchmark_segments_indexed": {
+      "humaneval": 275,
+      "mbpp": 741,
+      "livecodebench": 1180,
+      "swebench_verified": 1000,
+      "multi_swebench": 3729,
+      "bfcl": 5922,
+      "gsm8k_test": 2629
     },
-    {
-      "bucket": "code",
-      "dataset": "ise-uiuc/Magicoder-OSS-Instruct-75K (multi-language coding Q&A)",
-      "license": "MIT"
+    "swe_blocked_repos_count": 91,
+    "benchmark_80_char_overlaps": {
+      "calib_v4": {
+        "exact": 0,
+        "shingle_80": 0
+      },
+      "eval_v4": {
+        "exact": 0,
+        "shingle_80": 0
+      },
+      "seeds_v4": {
+        "exact": 0,
+        "shingle_80": 0
+      }
     },
-    {
-      "bucket": "tools",
-      "dataset": "NousResearch/hermes-function-calling-v1 (func_calling, glaive_func_calling; parsed into native OpenAI tools + tool_calls + role:tool)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "tools",
-      "dataset": "argilla/apigen-function-calling (normalized into native OpenAI tools + parallel/single tool_calls)",
-      "license": "CC-BY-4.0"
-    },
-    {
-      "bucket": "math",
-      "dataset": "open-thoughts/OpenThoughts-114k (math domain, normalized reasoning_content)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "math",
-      "dataset": "AI-MO/NuminaMath-CoT (excluding gsm8k source)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "multilingual",
-      "dataset": "HuggingFaceFW/fineweb-2 (10 balanced languages: zh/ja/ko/es/fr/de/ru/ar/hi/pt)",
-      "license": "ODC-BY-1.0"
-    },
-    {
-      "bucket": "multilingual",
-      "dataset": "CohereForAI/aya_dataset (10 balanced languages, substantive Q&A)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "multilingual",
-      "dataset": "OpenAssistant/oasst2 (multi-turn multilingual chat top-up)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "chat",
-      "dataset": "HuggingFaceTB/smoltalk (smol-magpie-ultra, everyday-conversations; clean non-tool chats)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "chat",
-      "dataset": "LibrAI/do-not-answer (~5% clean non-branded safety/refusal slice)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "chat",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, including 8K-16K essays)",
-      "license": "ODC-BY-1.0"
-    },
-    {
-      "bucket": "structured",
-      "dataset": "NousResearch/hermes-function-calling-v1 (json_mode_singleturn, json_mode_agentic; verified valid JSON)",
-      "license": "Apache-2.0"
-    },
-    {
-      "bucket": "structured",
-      "dataset": "HuggingFaceFW/fineweb-edu (sample-10BT, int_score>=3, structured/technical long & 8K-16K docs)",
-      "license": "ODC-BY-1.0"
-    },
-    {
-      "bucket": "structured",
-      "dataset": "bigcode/the-stack-smol-xl (markdown/restructuredtext/sql/code 8K-16K specs; strictly filtered to MIT/Apache-2.0/BSD/ISC)",
-      "license": "MIT/Apache-2.0/BSD/ISC (filtered)"
+    "planted_controls_red": "16/16",
+    "planted_controls_detail": {
+      "cli_eval_v4_leak_rc": 2,
+      "partial_160_eval_v4": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "partial_160_seeds_v4": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "partial_160_eval_v2": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_humaneval": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_mbpp": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_livecodebench": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_swebench_verified": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_multi_swebench": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_bfcl": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "bench_gsm8k_test": {
+        "hits": 1,
+        "status": "RED_OK"
+      },
+      "defect_swe_verified_repo": {
+        "defects": 1,
+        "status": "RED_OK"
+      },
+      "defect_multi_swe_repo": {
+        "defects": 1,
+        "status": "RED_OK"
+      },
+      "defect_forbidden_gpl": {
+        "defects": 1,
+        "status": "RED_OK"
+      },
+      "defect_hygiene_secret": {
+        "defects": 1,
+        "status": "RED_OK"
+      },
+      "defect_hygiene_cliche": {
+        "defects": 1,
+        "status": "RED_OK"
+      }
     }
-  ],
+  },
   "tokenizer_audit": {
     "qwen4_35b_a3b": {
       "tools_template_fallbacks": 0,
-      "calib_total_tokens": 6391828,
-      "calib_by_category": {
-        "chat": 909970,
-        "code": 1317107,
-        "math": 1019078,
-        "multilingual": 827549,
-        "structured": 1516876,
-        "tools": 801248
+      "eval_tools_template_fallbacks": 0,
+      "calib_total_tokens": 10642846,
+      "calib_tokens_by_domain": {
+        "agentic": 2104017,
+        "code": 1694314,
+        "chat": 1578978,
+        "multilingual": 1502730,
+        "stem": 1369711,
+        "long_context": 1340454,
+        "structured": 1052642
       },
-      "calib_unbroken_ge_2048_docs": {
-        "chat": 180,
-        "code": 252,
-        "math": 175,
-        "multilingual": 200,
-        "structured": 220,
-        "tools": 164
+      "calib_shares_by_domain": {
+        "agentic": 0.1977,
+        "code": 0.1592,
+        "chat": 0.1484,
+        "multilingual": 0.1412,
+        "stem": 0.1287,
+        "long_context": 0.1259,
+        "structured": 0.0989
       },
-      "calib_unbroken_ge_2048_total_docs": 1191,
-      "calib_unbroken_ge_2048_total_windows": 1826,
-      "calib_unbroken_ge_4096_docs": {
-        "chat": 29,
-        "code": 51,
-        "math": 87,
-        "multilingual": 32,
-        "structured": 112,
-        "tools": 1
+      "calib_packed_512x2048_shares": {
+        "agentic": 0.1992,
+        "code": 0.1602,
+        "chat": 0.1504,
+        "multilingual": 0.1406,
+        "stem": 0.1309,
+        "long_context": 0.1191,
+        "structured": 0.0996
       },
-      "calib_unbroken_ge_4096_total_windows": 449,
-      "calib_unbroken_8k_16k_docs": {
-        "chat": 10,
-        "code": 28,
-        "structured": 75
+      "calib_tokens_by_sub_domain": {
+        "agentic_swe": 492520,
+        "chat_general": 473724,
+        "code_edit": 757092,
+        "code_gen": 937222,
+        "constraints": 314387,
+        "creative_prose": 395796,
+        "extraction_conversion": 315204,
+        "factual_knowledge": 395071,
+        "json_schema": 368476,
+        "long_code_trees": 466193,
+        "long_papers": 467474,
+        "long_qa_synthesis": 406787,
+        "multilingual_chat": 825150,
+        "multilingual_prose": 677580,
+        "sql_tables": 368962,
+        "stem_math": 822448,
+        "stem_science": 547263,
+        "tools_multistep": 665062,
+        "tools_nocall": 421032,
+        "tools_parallel": 315191,
+        "tools_single": 210212
       },
-      "calib_unbroken_8k_16k_total_docs": 113,
-      "code_ge_2048_by_sub_lang": {
-        "cpp": 36,
-        "go": 36,
-        "java": 36,
-        "python": 36,
-        "rust": 36,
-        "sql_shell": 36,
-        "typescript": 36
-      },
-      "code_ge_2048_max_share": 0.1429,
       "code_tokens_by_sub_lang": {
-        "cpp": 182317,
-        "go": 199519,
-        "java": 182096,
-        "python": 178663,
-        "rust": 190394,
-        "sql_shell": 193409,
-        "typescript": 190709
+        "python": 338202,
+        "typescript": 306605,
+        "cpp": 270743,
+        "rust": 237049,
+        "go": 202011,
+        "java": 170409,
+        "sql_shell": 169295
       },
-      "multilingual_ge_2048_by_sub_lang": {
-        "ar": 20,
-        "de": 20,
-        "es": 20,
-        "fr": 20,
-        "hi": 20,
-        "ja": 20,
-        "ko": 20,
-        "pt": 20,
-        "ru": 20,
-        "zh": 20
+      "code_shares_by_sub_lang": {
+        "python": 0.1996,
+        "typescript": 0.181,
+        "cpp": 0.1598,
+        "rust": 0.1399,
+        "go": 0.1192,
+        "java": 0.1006,
+        "sql_shell": 0.0999
       },
+      "code_max_lang_share": 0.1996,
+      "agentic_swe_shares_by_sub_lang": {
+        "python": 0.1077,
+        "typescript": 0.2163,
+        "cpp": 0.2085,
+        "rust": 0.1302,
+        "go": 0.2,
+        "java": 0.1374,
+        "sql_shell": 0.0
+      },
+      "agentic_swe_python_share": 0.1077,
       "multilingual_tokens_by_sub_lang": {
-        "ar": 83120,
-        "de": 84580,
-        "es": 86406,
-        "fr": 87425,
-        "hi": 87255,
-        "ja": 78678,
-        "ko": 74682,
-        "pt": 81487,
-        "ru": 78486,
-        "zh": 85430
+        "zh": 208346,
+        "ar": 206777,
+        "ja": 208247,
+        "es": 209286,
+        "fr": 126960,
+        "de": 126484,
+        "ko": 129477,
+        "ru": 131638,
+        "pt": 76522,
+        "hi": 78993
       },
-      "calib_no_stitch_512x2048_unbroken": 512,
-      "calib_no_stitch_128x4096_unbroken": 128,
-      "eval_total_tokens": 494958,
-      "eval_by_category": {
-        "chat": 107832,
-        "code": 70466,
-        "math": 93248,
-        "multilingual": 75691,
-        "structured": 69463,
-        "tools": 78258
+      "multilingual_shares_by_sub_lang": {
+        "zh": 0.1386,
+        "ar": 0.1376,
+        "ja": 0.1386,
+        "es": 0.1393,
+        "fr": 0.0845,
+        "de": 0.0842,
+        "ko": 0.0862,
+        "ru": 0.0876,
+        "pt": 0.0509,
+        "hi": 0.0526
       },
-      "eval_skipped_no_asst_docs": 0
+      "multilingual_chat_share": 0.5491,
+      "multilingual_chat_expressive_share": 0.9855,
+      "multilingual_chat_ge_2048_by_lang": {
+        "zh": 16,
+        "ar": 15,
+        "ja": 19,
+        "es": 24,
+        "fr": 12,
+        "de": 13,
+        "ko": 12,
+        "ru": 12,
+        "pt": 12,
+        "hi": 12
+      },
+      "stem_non_think_share": 0.7244,
+      "long_context_ge_16384_docs": 72,
+      "long_context_ge_16384_by_sd": {
+        "long_code_trees": 25,
+        "long_papers": 25,
+        "long_qa_synthesis": 22
+      },
+      "eval_sub_domain_stats": {
+        "agentic_swe": {
+          "n": 67,
+          "eff_n": 52.98,
+          "scored_tokens": 40153
+        },
+        "chat_general": {
+          "n": 42,
+          "eff_n": 37.34,
+          "scored_tokens": 63029
+        },
+        "code_edit": {
+          "n": 70,
+          "eff_n": 67.1,
+          "scored_tokens": 48235
+        },
+        "code_gen": {
+          "n": 70,
+          "eff_n": 54.9,
+          "scored_tokens": 113829
+        },
+        "constraints": {
+          "n": 47,
+          "eff_n": 38.37,
+          "scored_tokens": 36173
+        },
+        "creative_prose": {
+          "n": 38,
+          "eff_n": 33.29,
+          "scored_tokens": 55586
+        },
+        "extraction_conversion": {
+          "n": 45,
+          "eff_n": 39.23,
+          "scored_tokens": 89403
+        },
+        "factual_knowledge": {
+          "n": 42,
+          "eff_n": 35.5,
+          "scored_tokens": 93271
+        },
+        "json_schema": {
+          "n": 68,
+          "eff_n": 58.46,
+          "scored_tokens": 38474
+        },
+        "long_code_trees": {
+          "n": 35,
+          "eff_n": 33.2,
+          "scored_tokens": 371115
+        },
+        "long_papers": {
+          "n": 35,
+          "eff_n": 33.49,
+          "scored_tokens": 423048
+        },
+        "long_qa_synthesis": {
+          "n": 35,
+          "eff_n": 33.51,
+          "scored_tokens": 384112
+        },
+        "multilingual_chat": {
+          "n": 80,
+          "eff_n": 63.34,
+          "scored_tokens": 112950
+        },
+        "multilingual_prose": {
+          "n": 80,
+          "eff_n": 70.79,
+          "scored_tokens": 131855
+        },
+        "sql_tables": {
+          "n": 62,
+          "eff_n": 61.34,
+          "scored_tokens": 38364
+        },
+        "stem_math": {
+          "n": 70,
+          "eff_n": 48.15,
+          "scored_tokens": 122333
+        },
+        "stem_science": {
+          "n": 60,
+          "eff_n": 43.91,
+          "scored_tokens": 96850
+        },
+        "tools_multistep": {
+          "n": 45,
+          "eff_n": 40.18,
+          "scored_tokens": 59461
+        },
+        "tools_nocall": {
+          "n": 50,
+          "eff_n": 42.35,
+          "scored_tokens": 40596
+        },
+        "tools_parallel": {
+          "n": 45,
+          "eff_n": 40.92,
+          "scored_tokens": 45607
+        },
+        "tools_single": {
+          "n": 45,
+          "eff_n": 39.44,
+          "scored_tokens": 49656
+        }
+      }
     },
     "qwen38_flash_next": {
       "tools_template_fallbacks": 0,
-      "calib_total_tokens": 6450119,
-      "calib_by_category": {
-        "chat": 907506,
-        "code": 1312806,
-        "math": 1024758,
-        "multilingual": 825216,
-        "structured": 1513250,
-        "tools": 866583
+      "eval_tools_template_fallbacks": 0,
+      "calib_total_tokens": 10719071,
+      "calib_tokens_by_domain": {
+        "agentic": 2223492,
+        "code": 1677919,
+        "chat": 1569057,
+        "multilingual": 1500061,
+        "stem": 1363659,
+        "long_context": 1340322,
+        "structured": 1044561
       },
-      "calib_unbroken_ge_2048_docs": {
-        "chat": 180,
-        "code": 252,
-        "math": 175,
-        "multilingual": 200,
-        "structured": 220,
-        "tools": 164
+      "calib_shares_by_domain": {
+        "agentic": 0.2074,
+        "code": 0.1565,
+        "chat": 0.1464,
+        "multilingual": 0.1399,
+        "stem": 0.1272,
+        "long_context": 0.125,
+        "structured": 0.0974
       },
-      "calib_unbroken_ge_2048_total_docs": 1191,
-      "calib_unbroken_ge_2048_total_windows": 1829,
-      "calib_unbroken_ge_4096_docs": {
-        "chat": 29,
-        "code": 51,
-        "math": 89,
-        "multilingual": 33,
-        "structured": 112,
-        "tools": 1
+      "calib_packed_512x2048_shares": {
+        "agentic": 0.1992,
+        "code": 0.1602,
+        "chat": 0.1504,
+        "multilingual": 0.1406,
+        "stem": 0.1309,
+        "long_context": 0.1191,
+        "structured": 0.0996
       },
-      "calib_unbroken_ge_4096_total_windows": 452,
-      "calib_unbroken_8k_16k_docs": {
-        "chat": 10,
-        "code": 28,
-        "structured": 75
+      "calib_tokens_by_sub_domain": {
+        "agentic_swe": 498206,
+        "chat_general": 471808,
+        "code_edit": 746565,
+        "code_gen": 931354,
+        "constraints": 308700,
+        "creative_prose": 393478,
+        "extraction_conversion": 315204,
+        "factual_knowledge": 395071,
+        "json_schema": 362305,
+        "long_code_trees": 466193,
+        "long_papers": 467474,
+        "long_qa_synthesis": 406655,
+        "multilingual_chat": 822306,
+        "multilingual_prose": 677755,
+        "sql_tables": 367052,
+        "stem_math": 819567,
+        "stem_science": 544092,
+        "tools_multistep": 685785,
+        "tools_nocall": 468288,
+        "tools_parallel": 344612,
+        "tools_single": 226601
       },
-      "calib_unbroken_8k_16k_total_docs": 113,
-      "code_ge_2048_by_sub_lang": {
-        "cpp": 36,
-        "go": 36,
-        "java": 36,
-        "python": 36,
-        "rust": 36,
-        "sql_shell": 36,
-        "typescript": 36
-      },
-      "code_ge_2048_max_share": 0.1429,
       "code_tokens_by_sub_lang": {
-        "cpp": 181690,
-        "go": 198980,
-        "java": 181469,
-        "python": 178036,
-        "rust": 189767,
-        "sql_shell": 192782,
-        "typescript": 190082
+        "python": 334901,
+        "typescript": 303635,
+        "cpp": 268289,
+        "rust": 234582,
+        "go": 200079,
+        "java": 168735,
+        "sql_shell": 167698
       },
-      "multilingual_ge_2048_by_sub_lang": {
-        "ar": 20,
-        "de": 20,
-        "es": 20,
-        "fr": 20,
-        "hi": 20,
-        "ja": 20,
-        "ko": 20,
-        "pt": 20,
-        "ru": 20,
-        "zh": 20
+      "code_shares_by_sub_lang": {
+        "python": 0.1996,
+        "typescript": 0.181,
+        "cpp": 0.1599,
+        "rust": 0.1398,
+        "go": 0.1192,
+        "java": 0.1006,
+        "sql_shell": 0.0999
       },
+      "code_max_lang_share": 0.1996,
+      "agentic_swe_shares_by_sub_lang": {
+        "python": 0.1077,
+        "typescript": 0.2162,
+        "cpp": 0.2085,
+        "rust": 0.1303,
+        "go": 0.2,
+        "java": 0.1373,
+        "sql_shell": 0.0
+      },
+      "agentic_swe_python_share": 0.1077,
       "multilingual_tokens_by_sub_lang": {
-        "ar": 83111,
-        "de": 84325,
-        "es": 86149,
-        "fr": 87150,
-        "hi": 86980,
-        "ja": 78403,
-        "ko": 74407,
-        "pt": 81224,
-        "ru": 78306,
-        "zh": 85161
+        "zh": 207817,
+        "ar": 206844,
+        "ja": 207841,
+        "es": 209029,
+        "fr": 126670,
+        "de": 126228,
+        "ko": 129133,
+        "ru": 131484,
+        "pt": 76310,
+        "hi": 78705
       },
-      "calib_no_stitch_512x2048_unbroken": 512,
-      "calib_no_stitch_128x4096_unbroken": 128,
-      "eval_total_tokens": 492781,
-      "eval_by_category": {
-        "chat": 107377,
-        "code": 69806,
-        "math": 93548,
-        "multilingual": 75481,
-        "structured": 68803,
-        "tools": 77766
+      "multilingual_shares_by_sub_lang": {
+        "zh": 0.1385,
+        "ar": 0.1379,
+        "ja": 0.1386,
+        "es": 0.1393,
+        "fr": 0.0844,
+        "de": 0.0841,
+        "ko": 0.0861,
+        "ru": 0.0877,
+        "pt": 0.0509,
+        "hi": 0.0525
       },
-      "eval_skipped_no_asst_docs": 0
+      "multilingual_chat_share": 0.5482,
+      "multilingual_chat_expressive_share": 0.9855,
+      "multilingual_chat_ge_2048_by_lang": {
+        "zh": 16,
+        "ar": 15,
+        "ja": 19,
+        "es": 24,
+        "fr": 12,
+        "de": 13,
+        "ko": 12,
+        "ru": 12,
+        "pt": 12,
+        "hi": 12
+      },
+      "stem_non_think_share": 0.7232,
+      "long_context_ge_16384_docs": 72,
+      "long_context_ge_16384_by_sd": {
+        "long_code_trees": 25,
+        "long_papers": 25,
+        "long_qa_synthesis": 22
+      },
+      "eval_sub_domain_stats": {
+        "agentic_swe": {
+          "n": 67,
+          "eff_n": 53.17,
+          "scored_tokens": 40634
+        },
+        "chat_general": {
+          "n": 42,
+          "eff_n": 37.34,
+          "scored_tokens": 63028
+        },
+        "code_edit": {
+          "n": 70,
+          "eff_n": 67.1,
+          "scored_tokens": 48235
+        },
+        "code_gen": {
+          "n": 70,
+          "eff_n": 54.9,
+          "scored_tokens": 113829
+        },
+        "constraints": {
+          "n": 47,
+          "eff_n": 38.37,
+          "scored_tokens": 36173
+        },
+        "creative_prose": {
+          "n": 38,
+          "eff_n": 33.29,
+          "scored_tokens": 55586
+        },
+        "extraction_conversion": {
+          "n": 45,
+          "eff_n": 39.23,
+          "scored_tokens": 89403
+        },
+        "factual_knowledge": {
+          "n": 42,
+          "eff_n": 35.5,
+          "scored_tokens": 93271
+        },
+        "json_schema": {
+          "n": 68,
+          "eff_n": 58.46,
+          "scored_tokens": 38474
+        },
+        "long_code_trees": {
+          "n": 35,
+          "eff_n": 33.2,
+          "scored_tokens": 371115
+        },
+        "long_papers": {
+          "n": 35,
+          "eff_n": 33.49,
+          "scored_tokens": 423044
+        },
+        "long_qa_synthesis": {
+          "n": 35,
+          "eff_n": 33.51,
+          "scored_tokens": 384112
+        },
+        "multilingual_chat": {
+          "n": 80,
+          "eff_n": 63.35,
+          "scored_tokens": 112995
+        },
+        "multilingual_prose": {
+          "n": 80,
+          "eff_n": 70.76,
+          "scored_tokens": 132014
+        },
+        "sql_tables": {
+          "n": 62,
+          "eff_n": 61.34,
+          "scored_tokens": 38364
+        },
+        "stem_math": {
+          "n": 70,
+          "eff_n": 48.14,
+          "scored_tokens": 122385
+        },
+        "stem_science": {
+          "n": 60,
+          "eff_n": 43.92,
+          "scored_tokens": 96930
+        },
+        "tools_multistep": {
+          "n": 45,
+          "eff_n": 40.18,
+          "scored_tokens": 59461
+        },
+        "tools_nocall": {
+          "n": 50,
+          "eff_n": 42.35,
+          "scored_tokens": 40596
+        },
+        "tools_parallel": {
+          "n": 45,
+          "eff_n": 40.93,
+          "scored_tokens": 45783
+        },
+        "tools_single": {
+          "n": 45,
+          "eff_n": 39.46,
+          "scored_tokens": 49745
+        }
+      }
     },
     "inkling2_mini": {
       "tools_template_fallbacks": 0,
-      "calib_total_tokens": 7016285,
-      "calib_by_category": {
-        "chat": 958479,
-        "code": 1578564,
-        "math": 1047463,
-        "multilingual": 935265,
-        "structured": 1641423,
-        "tools": 855091
+      "eval_tools_template_fallbacks": 0,
+      "calib_total_tokens": 11778187,
+      "calib_tokens_by_domain": {
+        "agentic": 2353768,
+        "code": 1989103,
+        "chat": 1670458,
+        "multilingual": 1742914,
+        "stem": 1446195,
+        "long_context": 1426321,
+        "structured": 1149428
       },
-      "calib_unbroken_ge_2048_docs": {
-        "chat": 180,
-        "code": 252,
-        "math": 175,
-        "multilingual": 200,
-        "structured": 220,
-        "tools": 164
+      "calib_shares_by_domain": {
+        "agentic": 0.1998,
+        "code": 0.1689,
+        "chat": 0.1418,
+        "multilingual": 0.148,
+        "stem": 0.1228,
+        "long_context": 0.1211,
+        "structured": 0.0976
       },
-      "calib_unbroken_ge_2048_total_docs": 1191,
-      "calib_unbroken_ge_2048_total_windows": 2023,
-      "calib_unbroken_ge_4096_docs": {
-        "chat": 33,
-        "code": 129,
-        "math": 90,
-        "multilingual": 74,
-        "structured": 120,
-        "tools": 2
+      "calib_packed_512x2048_shares": {
+        "agentic": 0.1992,
+        "code": 0.1602,
+        "chat": 0.1504,
+        "multilingual": 0.1406,
+        "stem": 0.1309,
+        "long_context": 0.1191,
+        "structured": 0.0996
       },
-      "calib_unbroken_ge_4096_total_windows": 618,
-      "calib_unbroken_8k_16k_docs": {
-        "chat": 10,
-        "code": 28,
-        "structured": 75
+      "calib_tokens_by_sub_domain": {
+        "agentic_swe": 553886,
+        "chat_general": 505112,
+        "code_edit": 899078,
+        "code_gen": 1090025,
+        "constraints": 331298,
+        "creative_prose": 424529,
+        "extraction_conversion": 343214,
+        "factual_knowledge": 409519,
+        "json_schema": 440241,
+        "long_code_trees": 504671,
+        "long_papers": 490749,
+        "long_qa_synthesis": 430901,
+        "multilingual_chat": 944508,
+        "multilingual_prose": 798406,
+        "sql_tables": 365973,
+        "stem_math": 864586,
+        "stem_science": 581609,
+        "tools_multistep": 772615,
+        "tools_nocall": 456343,
+        "tools_parallel": 339810,
+        "tools_single": 231114
       },
-      "calib_unbroken_8k_16k_total_docs": 113,
-      "code_ge_2048_by_sub_lang": {
-        "cpp": 36,
-        "go": 36,
-        "java": 36,
-        "python": 36,
-        "rust": 36,
-        "sql_shell": 36,
-        "typescript": 36
-      },
-      "code_ge_2048_max_share": 0.1429,
       "code_tokens_by_sub_lang": {
-        "cpp": 215995,
-        "go": 234265,
-        "java": 223878,
-        "python": 224160,
-        "rust": 233178,
-        "sql_shell": 216882,
-        "typescript": 230206
+        "python": 406498,
+        "typescript": 364156,
+        "cpp": 310606,
+        "rust": 280466,
+        "go": 233878,
+        "java": 202542,
+        "sql_shell": 190957
       },
-      "multilingual_ge_2048_by_sub_lang": {
-        "ar": 20,
-        "de": 20,
-        "es": 20,
-        "fr": 20,
-        "hi": 20,
-        "ja": 20,
-        "ko": 20,
-        "pt": 20,
-        "ru": 20,
-        "zh": 20
+      "code_shares_by_sub_lang": {
+        "python": 0.2044,
+        "typescript": 0.1831,
+        "cpp": 0.1562,
+        "rust": 0.141,
+        "go": 0.1176,
+        "java": 0.1018,
+        "sql_shell": 0.096
       },
+      "code_max_lang_share": 0.2044,
+      "agentic_swe_shares_by_sub_lang": {
+        "python": 0.1073,
+        "typescript": 0.2213,
+        "cpp": 0.2085,
+        "rust": 0.1291,
+        "go": 0.1975,
+        "java": 0.1364,
+        "sql_shell": 0.0
+      },
+      "agentic_swe_python_share": 0.1073,
       "multilingual_tokens_by_sub_lang": {
-        "ar": 93604,
-        "de": 86274,
-        "es": 88945,
-        "fr": 91579,
-        "hi": 71668,
-        "ja": 110507,
-        "ko": 108673,
-        "pt": 84895,
-        "ru": 84449,
-        "zh": 114671
+        "zh": 277380,
+        "ar": 229768,
+        "ja": 289332,
+        "es": 215391,
+        "fr": 133355,
+        "de": 129014,
+        "ko": 181675,
+        "ru": 139724,
+        "pt": 80042,
+        "hi": 67233
       },
-      "calib_no_stitch_512x2048_unbroken": 512,
-      "calib_no_stitch_128x4096_unbroken": 128,
-      "eval_total_tokens": 557952,
-      "eval_by_category": {
-        "chat": 113224,
-        "code": 84697,
-        "math": 97424,
-        "multilingual": 87475,
-        "structured": 77180,
-        "tools": 97952
+      "multilingual_shares_by_sub_lang": {
+        "zh": 0.1591,
+        "ar": 0.1318,
+        "ja": 0.166,
+        "es": 0.1236,
+        "fr": 0.0765,
+        "de": 0.074,
+        "ko": 0.1042,
+        "ru": 0.0802,
+        "pt": 0.0459,
+        "hi": 0.0386
       },
-      "eval_skipped_no_asst_docs": 0
+      "multilingual_chat_share": 0.5419,
+      "multilingual_chat_expressive_share": 0.9873,
+      "multilingual_chat_ge_2048_by_lang": {
+        "zh": 23,
+        "ar": 24,
+        "ja": 35,
+        "es": 24,
+        "fr": 13,
+        "de": 13,
+        "ko": 19,
+        "ru": 12,
+        "pt": 12,
+        "hi": 12
+      },
+      "stem_non_think_share": 0.7363,
+      "long_context_ge_16384_docs": 72,
+      "long_context_ge_16384_by_sd": {
+        "long_code_trees": 25,
+        "long_papers": 25,
+        "long_qa_synthesis": 22
+      },
+      "eval_sub_domain_stats": {
+        "agentic_swe": {
+          "n": 67,
+          "eff_n": 53.18,
+          "scored_tokens": 44651
+        },
+        "chat_general": {
+          "n": 42,
+          "eff_n": 37.45,
+          "scored_tokens": 68693
+        },
+        "code_edit": {
+          "n": 70,
+          "eff_n": 67.28,
+          "scored_tokens": 57562
+        },
+        "code_gen": {
+          "n": 70,
+          "eff_n": 55.28,
+          "scored_tokens": 130122
+        },
+        "constraints": {
+          "n": 47,
+          "eff_n": 38.44,
+          "scored_tokens": 38320
+        },
+        "creative_prose": {
+          "n": 38,
+          "eff_n": 33.09,
+          "scored_tokens": 60568
+        },
+        "extraction_conversion": {
+          "n": 45,
+          "eff_n": 39.36,
+          "scored_tokens": 97025
+        },
+        "factual_knowledge": {
+          "n": 42,
+          "eff_n": 35.67,
+          "scored_tokens": 96301
+        },
+        "json_schema": {
+          "n": 68,
+          "eff_n": 57.75,
+          "scored_tokens": 44056
+        },
+        "long_code_trees": {
+          "n": 35,
+          "eff_n": 33.32,
+          "scored_tokens": 463486
+        },
+        "long_papers": {
+          "n": 35,
+          "eff_n": 33.24,
+          "scored_tokens": 443975
+        },
+        "long_qa_synthesis": {
+          "n": 35,
+          "eff_n": 33.71,
+          "scored_tokens": 400986
+        },
+        "multilingual_chat": {
+          "n": 80,
+          "eff_n": 61.71,
+          "scored_tokens": 132348
+        },
+        "multilingual_prose": {
+          "n": 80,
+          "eff_n": 69.1,
+          "scored_tokens": 156716
+        },
+        "sql_tables": {
+          "n": 62,
+          "eff_n": 61.36,
+          "scored_tokens": 41755
+        },
+        "stem_math": {
+          "n": 70,
+          "eff_n": 49.97,
+          "scored_tokens": 125442
+        },
+        "stem_science": {
+          "n": 60,
+          "eff_n": 44.91,
+          "scored_tokens": 102204
+        },
+        "tools_multistep": {
+          "n": 45,
+          "eff_n": 40.01,
+          "scored_tokens": 61850
+        },
+        "tools_nocall": {
+          "n": 50,
+          "eff_n": 42.78,
+          "scored_tokens": 44051
+        },
+        "tools_parallel": {
+          "n": 45,
+          "eff_n": 41.03,
+          "scored_tokens": 48261
+        },
+        "tools_single": {
+          "n": 45,
+          "eff_n": 38.73,
+          "scored_tokens": 52429
+        }
+      }
     },
     "qwen3_0p6b": {
       "tools_template_fallbacks": 0,
-      "calib_total_tokens": 6421269,
-      "calib_by_category": {
-        "chat": 894904,
-        "code": 1218389,
-        "math": 996169,
-        "multilingual": 1050676,
-        "structured": 1493443,
-        "tools": 767688
+      "eval_tools_template_fallbacks": 0,
+      "calib_total_tokens": 10610564,
+      "calib_tokens_by_domain": {
+        "agentic": 2044452,
+        "code": 1554581,
+        "chat": 1548389,
+        "multilingual": 1806173,
+        "stem": 1330444,
+        "long_context": 1319861,
+        "structured": 1006664
       },
-      "calib_unbroken_ge_2048_docs": {
-        "chat": 180,
-        "code": 252,
-        "math": 175,
-        "multilingual": 200,
-        "structured": 220,
-        "tools": 164
+      "calib_shares_by_domain": {
+        "agentic": 0.1927,
+        "code": 0.1465,
+        "chat": 0.1459,
+        "multilingual": 0.1702,
+        "stem": 0.1254,
+        "long_context": 0.1244,
+        "structured": 0.0949
       },
-      "calib_unbroken_ge_2048_total_docs": 1191,
-      "calib_unbroken_ge_2048_total_windows": 1864,
-      "calib_unbroken_ge_4096_docs": {
-        "chat": 29,
-        "code": 36,
-        "math": 81,
-        "multilingual": 85,
-        "structured": 110,
-        "tools": 1
+      "calib_packed_512x2048_shares": {
+        "agentic": 0.1992,
+        "code": 0.1602,
+        "chat": 0.1504,
+        "multilingual": 0.1406,
+        "stem": 0.1309,
+        "long_context": 0.1191,
+        "structured": 0.0996
       },
-      "calib_unbroken_ge_4096_total_windows": 481,
-      "calib_unbroken_8k_16k_docs": {
-        "chat": 10,
-        "code": 28,
-        "multilingual": 8,
-        "structured": 75
+      "calib_tokens_by_sub_domain": {
+        "agentic_swe": 478157,
+        "chat_general": 461953,
+        "code_edit": 683873,
+        "code_gen": 870708,
+        "constraints": 305063,
+        "creative_prose": 389159,
+        "extraction_conversion": 289630,
+        "factual_knowledge": 392214,
+        "json_schema": 360946,
+        "long_code_trees": 454101,
+        "long_papers": 465552,
+        "long_qa_synthesis": 400208,
+        "multilingual_chat": 987162,
+        "multilingual_prose": 819011,
+        "sql_tables": 356088,
+        "stem_math": 795877,
+        "stem_science": 534567,
+        "tools_multistep": 649747,
+        "tools_nocall": 412281,
+        "tools_parallel": 300795,
+        "tools_single": 203472
       },
-      "calib_unbroken_8k_16k_total_docs": 121,
-      "code_ge_2048_by_sub_lang": {
-        "cpp": 36,
-        "go": 36,
-        "java": 36,
-        "python": 36,
-        "rust": 36,
-        "sql_shell": 36,
-        "typescript": 36
-      },
-      "code_ge_2048_max_share": 0.1429,
       "code_tokens_by_sub_lang": {
-        "cpp": 168148,
-        "go": 184301,
-        "java": 167289,
-        "python": 167546,
-        "rust": 173292,
-        "sql_shell": 183767,
-        "typescript": 174046
+        "python": 315428,
+        "typescript": 276902,
+        "cpp": 247269,
+        "rust": 215332,
+        "go": 184247,
+        "java": 154738,
+        "sql_shell": 160665
       },
-      "multilingual_ge_2048_by_sub_lang": {
-        "ar": 20,
-        "de": 20,
-        "es": 20,
-        "fr": 20,
-        "hi": 20,
-        "ja": 20,
-        "ko": 20,
-        "pt": 20,
-        "ru": 20,
-        "zh": 20
+      "code_shares_by_sub_lang": {
+        "python": 0.2029,
+        "typescript": 0.1781,
+        "cpp": 0.1591,
+        "rust": 0.1385,
+        "go": 0.1185,
+        "java": 0.0995,
+        "sql_shell": 0.1033
       },
+      "code_max_lang_share": 0.2029,
+      "agentic_swe_shares_by_sub_lang": {
+        "python": 0.1078,
+        "typescript": 0.2154,
+        "cpp": 0.2091,
+        "rust": 0.1299,
+        "go": 0.2001,
+        "java": 0.1376,
+        "sql_shell": 0.0
+      },
+      "agentic_swe_python_share": 0.1078,
       "multilingual_tokens_by_sub_lang": {
-        "ar": 101386,
-        "de": 98801,
-        "es": 97555,
-        "fr": 96362,
-        "hi": 184722,
-        "ja": 92731,
-        "ko": 93633,
-        "pt": 93881,
-        "ru": 97931,
-        "zh": 93674
+        "zh": 225046,
+        "ar": 249435,
+        "ja": 247453,
+        "es": 235673,
+        "fr": 139986,
+        "de": 146304,
+        "ko": 157905,
+        "ru": 154785,
+        "pt": 86231,
+        "hi": 163355
       },
-      "calib_no_stitch_512x2048_unbroken": 512,
-      "calib_no_stitch_128x4096_unbroken": 128,
-      "eval_total_tokens": 500737,
-      "eval_by_category": {
-        "chat": 105499,
-        "code": 65640,
-        "math": 90331,
-        "multilingual": 94908,
-        "structured": 68110,
-        "tools": 76249
+      "multilingual_shares_by_sub_lang": {
+        "zh": 0.1246,
+        "ar": 0.1381,
+        "ja": 0.137,
+        "es": 0.1305,
+        "fr": 0.0775,
+        "de": 0.081,
+        "ko": 0.0874,
+        "ru": 0.0857,
+        "pt": 0.0477,
+        "hi": 0.0904
       },
-      "eval_skipped_no_asst_docs": 0
+      "multilingual_chat_share": 0.5465,
+      "multilingual_chat_expressive_share": 0.9813,
+      "multilingual_chat_ge_2048_by_lang": {
+        "zh": 20,
+        "ar": 32,
+        "ja": 31,
+        "es": 25,
+        "fr": 13,
+        "de": 15,
+        "ko": 16,
+        "ru": 16,
+        "pt": 12,
+        "hi": 22
+      },
+      "stem_non_think_share": 0.7203,
+      "long_context_ge_16384_docs": 72,
+      "long_context_ge_16384_by_sd": {
+        "long_code_trees": 25,
+        "long_papers": 25,
+        "long_qa_synthesis": 22
+      },
+      "eval_sub_domain_stats": {
+        "agentic_swe": {
+          "n": 67,
+          "eff_n": 21.96,
+          "scored_tokens": 13586
+        },
+        "chat_general": {
+          "n": 42,
+          "eff_n": 37.22,
+          "scored_tokens": 61615
+        },
+        "code_edit": {
+          "n": 70,
+          "eff_n": 66.88,
+          "scored_tokens": 43998
+        },
+        "code_gen": {
+          "n": 70,
+          "eff_n": 54.82,
+          "scored_tokens": 107582
+        },
+        "constraints": {
+          "n": 47,
+          "eff_n": 38.41,
+          "scored_tokens": 35659
+        },
+        "creative_prose": {
+          "n": 38,
+          "eff_n": 33.32,
+          "scored_tokens": 54253
+        },
+        "extraction_conversion": {
+          "n": 45,
+          "eff_n": 39.44,
+          "scored_tokens": 81894
+        },
+        "factual_knowledge": {
+          "n": 42,
+          "eff_n": 35.46,
+          "scored_tokens": 92650
+        },
+        "json_schema": {
+          "n": 68,
+          "eff_n": 58.14,
+          "scored_tokens": 38189
+        },
+        "long_code_trees": {
+          "n": 35,
+          "eff_n": 33.21,
+          "scored_tokens": 342261
+        },
+        "long_papers": {
+          "n": 35,
+          "eff_n": 33.5,
+          "scored_tokens": 420716
+        },
+        "long_qa_synthesis": {
+          "n": 35,
+          "eff_n": 33.51,
+          "scored_tokens": 381415
+        },
+        "multilingual_chat": {
+          "n": 80,
+          "eff_n": 64.15,
+          "scored_tokens": 132478
+        },
+        "multilingual_prose": {
+          "n": 80,
+          "eff_n": 70.22,
+          "scored_tokens": 161137
+        },
+        "sql_tables": {
+          "n": 62,
+          "eff_n": 61.3,
+          "scored_tokens": 37403
+        },
+        "stem_math": {
+          "n": 70,
+          "eff_n": 47.72,
+          "scored_tokens": 119657
+        },
+        "stem_science": {
+          "n": 60,
+          "eff_n": 43.73,
+          "scored_tokens": 96434
+        },
+        "tools_multistep": {
+          "n": 45,
+          "eff_n": 38.77,
+          "scored_tokens": 46621
+        },
+        "tools_nocall": {
+          "n": 50,
+          "eff_n": 41.92,
+          "scored_tokens": 39406
+        },
+        "tools_parallel": {
+          "n": 45,
+          "eff_n": 40.56,
+          "scored_tokens": 31351
+        },
+        "tools_single": {
+          "n": 45,
+          "eff_n": 39.81,
+          "scored_tokens": 29418
+        }
+      }
     }
   }
 }

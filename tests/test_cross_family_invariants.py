@@ -452,8 +452,8 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
 
     # 1. Bundled multi-turn tool seeds preserve every required key through load_prompt_seeds()
     seeds = sc.load_prompt_seeds()
-    mt_seeds = [s for s in seeds if s["category"] == "tools" and len(s["messages"]) >= 3]
-    assert len(mt_seeds) >= 96
+    mt_seeds = [s for s in seeds if s["category"] == "agentic" and len(s["messages"]) >= 3]
+    assert len(mt_seeds) >= 90
 
     sample_recs = [
         next(s for s in mt_seeds if len(s["messages"]) == 3),

@@ -33,8 +33,8 @@ from typing import Any
 
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.text.schema import (
-    DEFAULT_V3_CALIB_DOMAIN_WEIGHTS,
-    DEFAULT_V3_EVAL_DOMAIN_WEIGHTS,
+    DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
+    DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
     allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
     extract_record_tags,
@@ -59,8 +59,8 @@ TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent / "default_calib.jsonl.gz"
 DEFAULT_EVAL_PATH = Path(__file__).resolve().parent / "default_eval.jsonl.gz"
 FALLBACK_HF_CALIB = "hf:Salesforce/wikitext:wikitext-2-raw-v1"
-DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
-DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V3_EVAL_DOMAIN_WEIGHTS)
+DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_EVAL_DOMAIN_WEIGHTS)
 
 
 def default_calib_source() -> tuple[str, bool]:
@@ -1386,7 +1386,7 @@ def ingest_calibration_text(
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload = {
         "format": INGEST_FORMAT,
-        "packing_v": 3,
+        "packing_v": 4,
         "sources": src_meta,
         "tokenizer": tok_identity,
         "rows": int(rows),
@@ -1423,6 +1423,14 @@ def ingest_calibration_text(
         by_cat.setdefault(cat, []).append(txt)
         by_cat_sub_domains.setdefault(cat, []).append(sd)
         by_cat_sub_langs.setdefault(cat, []).append(sl)
+
+    # Auto-apply locked canonical calibration domain weights when --domain-weights is omitted
+    # and the input matches the exact v4 7-domain or legacy v3 6-domain schema (prevents
+    # passing --text <v4_file> from underweighting sparse-doc domains like long_context).
+    if weights is None:
+        auto_w = default_calib_domain_weights_for(by_cat, exact=True)
+        if auto_w is not None:
+            weights = auto_w
 
     # Cap tokenization per category: exact want_total when single-cat or weighted, or proportional char-budget cap
     # when unweighted multi-cat so huge multi-GB corpora don't tokenize 100% of unused rows.

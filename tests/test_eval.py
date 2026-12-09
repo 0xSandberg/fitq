@@ -1007,7 +1007,7 @@ def test_eval_reverse_kl_hallucination_vs_mode_drop_and_e2e(tmp_path: Path):
 
 
 def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
-    """Default rows=48 (8/domain), --preset fast=24 (4/domain), --preset full=180 (30/domain),
+    """Default rows=56 (8/domain), --preset fast=28 (4/domain), --preset full=210 (30/domain),
     explicit --rows override works, and combining --preset with --rows refuses loudly."""
     from fitq.eval import (
         DEFAULT_EVAL_ROWS,
@@ -1020,30 +1020,30 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     )
     from fitq.text.ingest import DEFAULT_EVAL_DOMAIN_WEIGHTS, default_eval_source
 
-    assert DEFAULT_EVAL_ROWS == 48
-    assert EVAL_PRESETS == {"fast": 24, "full": 180}
+    assert DEFAULT_EVAL_ROWS == 56
+    assert EVAL_PRESETS == {"fast": 28, "full": 210}
 
-    assert resolve_eval_rows(None, None) == 48
-    assert resolve_eval_rows(None, "fast") == 24
-    assert resolve_eval_rows(None, "full") == 180
+    assert resolve_eval_rows(None, None) == 56
+    assert resolve_eval_rows(None, "fast") == 28
+    assert resolve_eval_rows(None, "full") == 210
     assert resolve_eval_rows(12, None) == 12
 
     # Planted fault: combining --preset and --rows MUST raise EvalError and CLI MUST return non-zero
     with pytest.raises(EvalError, match="Cannot combine --preset"):
         resolve_eval_rows(12, "fast")
     with pytest.raises(EvalError, match="Cannot combine --preset"):
-        resolve_eval_rows(180, "full")
+        resolve_eval_rows(210, "full")
     with pytest.raises(EvalError, match="Unsupported --preset"):
         resolve_eval_rows(None, "bogus")
 
     p = build_parser()
     a_def = p.parse_args(["--orig", "m", "--quant", "q"])
     assert a_def.rows is None and a_def.preset is None
-    assert resolve_eval_rows(a_def.rows, a_def.preset) == 48
+    assert resolve_eval_rows(a_def.rows, a_def.preset) == 56
     a_fast = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "fast"])
-    assert resolve_eval_rows(a_fast.rows, a_fast.preset) == 24
+    assert resolve_eval_rows(a_fast.rows, a_fast.preset) == 28
     a_full = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "full"])
-    assert resolve_eval_rows(a_full.rows, a_full.preset) == 180
+    assert resolve_eval_rows(a_full.rows, a_full.preset) == 210
 
     rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--preset", "fast", "--rows", "16"])
     assert rc_conflict != 0
@@ -1053,9 +1053,9 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert def_src is not None
     tok = _ByteChatTok()
     for preset_name, expected_total, expected_per_dom in (
-        ("fast", 24, 4),
-        (None, 48, 8),
-        ("full", 180, 30),
+        ("fast", 28, 4),
+        (None, 56, 8),
+        ("full", 210, 30),
     ):
         n_rows = resolve_eval_rows(None, preset_name)
         _, _, _, info = _load_eval_tokens(
@@ -1068,7 +1068,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
             tokenizer=tok,
         )
         assert info["rows"] == expected_total
-        assert len(info["domains"]) == 6
+        assert len(info["domains"]) == 7
         assert all(cnt == expected_per_dom for cnt in info["domains"].values())
 
 

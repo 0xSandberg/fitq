@@ -154,3 +154,17 @@ def test_quantize_dry_run_default_text_when_omitted(tmp_path: Path):
     assert ingest_stage["config"]["specs"] == [want_spec]
     if is_bundled:
         assert ingest_stage["config"]["domain_weights"] == ti.DEFAULT_CALIB_DOMAIN_WEIGHTS
+        # Explicitly passing the bundled v4 file also keeps the locked 7-domain weights
+        r_exp = subprocess.run(
+            [
+                sys.executable, "-m", "fitq", "quantize",
+                "--model", str(m), "--bpw", "4.0", "--out", str(out),
+                "--text", want_spec, "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_exp.returncode == 0, f"stdout={r_exp.stdout}\nstderr={r_exp.stderr}"
+        plan_exp = json.loads(r_exp.stdout)
+        ing_exp = next(s for s in plan_exp["stages"] if s["name"] == "ingest")
+        assert ing_exp["config"]["domain_weights"] == ti.DEFAULT_CALIB_DOMAIN_WEIGHTS

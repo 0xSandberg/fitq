@@ -97,11 +97,11 @@ from fitq.text.schema import (
 ACTIVATION_ROUTES = ("a8", "a16")
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
 LOW_DOMAIN_TOKENS = 8192
-DEFAULT_TEACHER_NOISE_ROWS = 12
-DEFAULT_EVAL_ROWS = 48
+DEFAULT_TEACHER_NOISE_ROWS = 14
+DEFAULT_EVAL_ROWS = 56
 EVAL_PRESETS: dict[str, int] = {
-    "fast": 24,   # 4 docs/domain across the 6 bundled domains
-    "full": 180,  # 30 docs/domain across the 6 bundled domains
+    "fast": 28,   # 4 docs/domain across the 7 bundled domains
+    "full": 210,  # 30 docs/domain across the 7 bundled domains
 }
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
@@ -1829,7 +1829,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--domain-weights", default=None, metavar="SPEC",
                    help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
     p.add_argument("--preset", choices=list(EVAL_PRESETS.keys()), default=None,
-                   help="Evaluation row preset (mutually exclusive with --rows): fast (24 rows / 4 per bundled domain) or full (180 rows / 30 per bundled domain)")
+                   help="Evaluation row preset (mutually exclusive with --rows): fast (28 rows / 4 per bundled domain) or full (210 rows / 30 per bundled domain)")
     p.add_argument("--rows", type=int, default=None,
                    help=f"Number of evaluation rows / documents (default: {DEFAULT_EVAL_ROWS} / 8 per bundled domain when --preset is not set)")
     p.add_argument("--seq-len", type=int, default=2048, help="Maximum sequence length per row (default: 2048)")
@@ -1861,6 +1861,8 @@ def main(argv: list[str] | None = None) -> int:
         def_ev = default_eval_source()
         if def_ev is not None:
             text_specs = [def_ev]
+            if eff_domain_weights is None:
+                eff_domain_weights = dict(DEFAULT_EVAL_DOMAIN_WEIGHTS)
             if not a.json:
                 print(
                     "[fitq eval] no --text supplied; using bundled held-out default eval set "

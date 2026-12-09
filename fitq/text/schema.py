@@ -106,18 +106,30 @@ DEFAULT_V4_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
 
 CALIB_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
 EVAL_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_EVAL_DOMAIN_WEIGHTS
-NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("code", "tools", "multilingual", "structured")
+NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("agentic", "code", "tools", "multilingual", "structured")
 
 DEFAULT_HC_THRESHOLD: float = 0.90
 CODE_SUB_DOMAIN_HC_THRESHOLD: float = 0.70
 
 
-def default_calib_domain_weights_for(categories: Any) -> dict[str, float] | None:
-    """Return canonical default calibration weights matching ``categories`` (v4 7-domain or v3 6-domain), else None."""
+def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) -> dict[str, float] | None:
+    """Return canonical default calibration weights matching ``categories`` (v4 7-domain or v3 6-domain), else None.
+
+    When ``exact=True``, requires ``set(categories)`` to match the canonical domain set exactly so extra custom
+    user categories are never assigned zero weight.
+    """
     cats = set(categories)
-    if all(c in cats for c in DEFAULT_V4_CALIB_DOMAIN_WEIGHTS):
+    v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+    v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
+    if exact:
+        if cats == v4_keys:
+            return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+        if cats == v3_keys:
+            return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
+        return None
+    if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
-    if all(c in cats for c in DEFAULT_V3_CALIB_DOMAIN_WEIGHTS):
+    if v3_keys.issubset(cats):
         return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     return None
 

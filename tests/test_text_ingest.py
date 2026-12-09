@@ -644,21 +644,27 @@ def test_sub_lang_stratified_packing_and_unstratified_identity(tmp_path: Path):
     assert len(rows_stitched) == 7 and all(len(r) == 32 for r in rows_stitched)
 
 
-def test_bundled_default_calib_v3_manifest_sub_langs_and_zero_leak():
-    """Bundled default_calib.jsonl.gz (v3) matches default_corpora_manifest.json exactly,
-    has balanced code/multilingual sub_langs + native tools schemas, and has zero overlap
-    against default_eval.jsonl.gz (verified with a planted-leak control)."""
+def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
+    """Bundled default_calib.jsonl.gz (v4) matches default_corpora_manifest.json exactly,
+    has 7 canonical domains / 21 sub-domains, balanced code/multilingual sub_langs + native
+    agentic OpenAI tools schemas, and has zero overlap against default_eval.jsonl.gz
+    (verified with a planted-leak control)."""
     import gzip
     import hashlib
     from collections import Counter
+    from fitq.text.schema import CANONICAL_V4_DOMAINS, CANONICAL_V4_SUB_DOMAINS
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
-    assert man["version"] == 3
+    assert man["version"] == 4
 
-    # 1. Exact file SHA-256 and byte size match for both calib and untouched eval
-    for sec in ("calib", "eval"):
-        p = text_dir / man[sec]["file"]
+    # 1. Exact file SHA-256 and byte size match for all three bundled v4 partitions
+    bundled_map = {
+        "calib": text_dir / "default_calib.jsonl.gz",
+        "eval": text_dir / "default_eval.jsonl.gz",
+        "self_calib_seeds": text_dir / "self_calib_seeds.jsonl.gz",
+    }
+    for sec, p in bundled_map.items():
         assert p.is_file(), f"missing bundled corpus: {p}"
         raw = p.read_bytes()
         assert hashlib.sha256(raw).hexdigest() == man[sec]["sha256"]
@@ -691,11 +697,12 @@ def test_bundled_default_calib_v3_manifest_sub_langs_and_zero_leak():
             return set()
         return {ns[i : i + k] for i in range(0, len(ns) - k + 1, stride)}
 
-    # 2. Verify calib v3 counts, sub_lang balance, and native OpenAI tools schema coverage
+    # 2. Verify calib v4 counts, 7 domains, 21 sub-domains, sub_langs, and native OpenAI tools schema coverage
     calib_cats: Counter[str] = Counter()
+    calib_sds: Counter[str] = Counter()
     code_sl: Counter[str] = Counter()
     multi_sl: Counter[str] = Counter()
-    tools_valid = 0
+    agentic_tools_valid = 0
     calib_norms: set[str] = set()
     calib_shingles: set[str] = set()
     with gzip.open(ingest.DEFAULT_CALIB_PATH, "rt", encoding="utf-8") as f:
@@ -703,29 +710,34 @@ def test_bundled_default_calib_v3_manifest_sub_langs_and_zero_leak():
             obj = json.loads(line)
             cat = obj["category"]
             calib_cats[cat] += 1
+            if obj.get("sub_domain"):
+                calib_sds[obj["sub_domain"]] += 1
             if cat == "code":
                 code_sl[obj.get("sub_lang", "")] += 1
             elif cat == "multilingual":
                 multi_sl[obj.get("sub_lang", "")] += 1
-            elif cat == "tools":
+            elif cat == "agentic":
                 if isinstance(obj.get("tools"), list) and obj["tools"] and isinstance(obj.get("messages"), list):
-                    tools_valid += 1
+                    agentic_tools_valid += 1
             b = _body(obj)
             calib_norms.add(_norm(b))
             calib_shingles.update(_shingles(b))
 
-    assert sum(calib_cats.values()) == man["calib"]["records"] == 3351
-    assert dict(sorted(calib_cats.items())) == man["calib"]["records_by_category"]
-    assert dict(sorted(code_sl.items())) == man["calib"]["code_docs_by_sub_lang"]
-    assert dict(sorted(multi_sl.items())) == man["calib"]["multilingual_docs_by_sub_lang"]
-    assert tools_valid == calib_cats["tools"] == 600
+    assert sum(calib_cats.values()) == man["calib"]["records"] == 6956
+    assert set(calib_cats.keys()) == set(CANONICAL_V4_DOMAINS)
+    assert dict(calib_cats) == man["calib"]["records_by_domain"]
+    assert dict(sorted(calib_sds.items())) == man["calib"]["records_by_sub_domain"]
+    assert len(calib_sds) == sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
+    assert set(code_sl.keys()) == {"python", "cpp", "rust", "typescript", "go", "sql_shell", "java"}
+    assert set(multi_sl.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
+    assert agentic_tools_valid == calib_cats["agentic"] == 1093
 
     # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
     eval_bodies: list[str] = []
     with gzip.open(ingest.DEFAULT_EVAL_PATH, "rt", encoding="utf-8") as f:
         for line in f:
             eval_bodies.append(_body(json.loads(line)))
-    assert len(eval_bodies) == man["eval"]["records"] == 540
+    assert len(eval_bodies) == man["eval"]["records"] == 1131
 
     exact_hits = sum(1 for b in eval_bodies if _norm(b) in calib_norms)
     shingle_hits = sum(1 for b in eval_bodies if _shingles(b) & calib_shingles)
@@ -738,6 +750,102 @@ def test_bundled_default_calib_v3_manifest_sub_langs_and_zero_leak():
     planted_shingles = calib_shingles | _shingles(probe)
     assert sum(1 for b in eval_bodies if _norm(b) in planted_norms) >= 1
     assert sum(1 for b in eval_bodies if _shingles(b) & planted_shingles) >= 1
+
+
+def test_v4_default_weights_explicit_and_omitted_text_and_v3_legacy_compat(tmp_path: Path):
+    """Locked 7-domain v4 weights apply both when --text is omitted AND when passing an external v4
+    7-domain file without --domain-weights (never underweighting sparse-doc long_context), while
+    legacy 6-domain files keep v3 weights and custom category sets keep natural proportions."""
+    from fitq.text.schema import DEFAULT_V3_CALIB_DOMAIN_WEIGHTS, DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+
+    assert ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS == {
+        "agentic": 0.20,
+        "code": 0.16,
+        "chat": 0.15,
+        "multilingual": 0.14,
+        "stem": 0.13,
+        "long_context": 0.12,
+        "structured": 0.10,
+    }
+    tok = _AsciiTok()
+
+    # 1. External v4 7-domain file with sparse long_context documents (3 long docs vs 30 docs each in 6 other domains):
+    #    passing domain_weights=None MUST apply exact 7-domain weights (long_context=12%, NOT ~1-3%!)
+    v4_p = tmp_path / "external_v4.jsonl"
+    v4_recs = []
+    for cat in ("agentic", "code", "chat", "multilingual", "stem", "structured"):
+        for i in range(30):
+            v4_recs.append({"category": cat, "text": f"{cat}_{i:02d}_" + ("x" * 60)})
+    for i in range(3):
+        # Each long_context doc yields >= 6 unbroken 32-token windows (>= 18 total rows available)
+        v4_recs.append({"category": "long_context", "text": f"long_{i:02d}_" + ("L" * 240)})
+    v4_p.write_text("\n".join(json.dumps(r) for r in v4_recs) + "\n", encoding="utf-8")
+
+    res_v4 = ingest.ingest_calibration_text(
+        [str(v4_p)],
+        tmp_path,
+        tmp_path / "out_v4_auto",
+        rows=100,
+        seq_len=32,
+        domain_weights=None,
+        tokenizer=tok,
+        seed=0,
+    )
+    assert res_v4["manifest"]["domain_weights"] == DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+    assert res_v4["manifest"]["categories"] == {
+        "agentic": 20,
+        "code": 16,
+        "chat": 15,
+        "multilingual": 14,
+        "stem": 13,
+        "long_context": 12,
+        "structured": 10,
+    }
+
+    # 2. Legacy 6-domain v3 external file with domain_weights=None keeps backward-compatible v3 weights
+    v3_p = tmp_path / "external_v3.jsonl"
+    v3_recs = [
+        {"category": cat, "text": f"{cat}_{i:02d}_" + ("y" * 60)}
+        for cat in ("code", "tools", "math", "multilingual", "chat", "structured")
+        for i in range(25)
+    ]
+    v3_p.write_text("\n".join(json.dumps(r) for r in v3_recs) + "\n", encoding="utf-8")
+    res_v3 = ingest.ingest_calibration_text(
+        [str(v3_p)],
+        tmp_path,
+        tmp_path / "out_v3_auto",
+        rows=100,
+        seq_len=32,
+        domain_weights=None,
+        tokenizer=tok,
+        seed=0,
+    )
+    assert res_v3["manifest"]["domain_weights"] == DEFAULT_V3_CALIB_DOMAIN_WEIGHTS
+    assert res_v3["manifest"]["categories"] == {
+        "code": 20,
+        "tools": 20,
+        "math": 15,
+        "multilingual": 15,
+        "chat": 15,
+        "structured": 15,
+    }
+
+    # 3. Non-canonical category set (7 v4 domains + extra custom domain) does NOT drop the extra custom domain
+    custom_p = tmp_path / "custom_8dom.jsonl"
+    custom_recs = v4_recs + [{"category": "custom_extra", "text": f"custom_{i:02d}_" + ("z" * 60)} for i in range(20)]
+    custom_p.write_text("\n".join(json.dumps(r) for r in custom_recs) + "\n", encoding="utf-8")
+    res_custom = ingest.ingest_calibration_text(
+        [str(custom_p)],
+        tmp_path,
+        tmp_path / "out_custom8",
+        rows=80,
+        seq_len=32,
+        domain_weights=None,
+        tokenizer=tok,
+        seed=0,
+    )
+    assert res_custom["manifest"]["domain_weights"] is None
+    assert res_custom["manifest"]["categories"].get("custom_extra", 0) > 0
 
 
 def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_pad(tmp_path: Path, capsys):

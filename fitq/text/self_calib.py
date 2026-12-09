@@ -54,7 +54,12 @@ from fitq.text.ingest import (
     _has_reasoning_trace,
     _open_text_auto,
 )
-from fitq.text.schema import NON_THINK_FLOOR_DOMAINS, allocate_counts as _schema_allocate_counts
+from fitq.text.schema import (
+    CANONICAL_V4_DOMAINS,
+    NON_THINK_FLOOR_DOMAINS,
+    allocate_counts as _schema_allocate_counts,
+    default_calib_domain_weights_for,
+)
 
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
@@ -324,7 +329,7 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
                 "category": cat,
                 "messages": messages,
             }
-            for meta_k in ("sub_lang", "sub_type", "turn_pattern"):
+            for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
                 mv = obj.get(meta_k)
                 if isinstance(mv, str) and mv.strip():
                     rec[meta_k] = mv.strip()
@@ -394,8 +399,9 @@ def select_balanced_prompts(
     avail = {c: len(v) for c, v in by_cat.items()}
     target = min(int(count), len(seeds))
 
-    if all(c in avail for c in DEFAULT_DOMAIN_WEIGHTS):
-        weights = dict(DEFAULT_DOMAIN_WEIGHTS)
+    auto_w = default_calib_domain_weights_for(avail)
+    if auto_w is not None:
+        weights = auto_w
     else:
         tot = float(sum(avail.values()))
         weights = {c: float(n) / tot for c, n in avail.items()}
@@ -409,7 +415,7 @@ def select_balanced_prompts(
             selected_by_cat[cat] = _round_robin_by_sub_lang(by_cat[cat], q, rng)
 
     # Interleave domains round-robin so partial/interrupted runs stay balanced across domains
-    cat_order = [c for c in ("code", "tools", "math", "multilingual", "chat", "structured") if c in selected_by_cat]
+    cat_order = [c for c in (*CANONICAL_V4_DOMAINS, "tools", "math") if c in selected_by_cat]
     cat_order.extend(c for c in sorted(selected_by_cat) if c not in cat_order)
     interleaved: list[dict[str, Any]] = []
     pos = 0
@@ -712,8 +718,9 @@ def sample_external_anchor(
     if not avail:
         raise SelfCalibError(f"external anchor corpus {src} contained 0 eligible non-thinking records")
 
-    if all(c in avail for c in DEFAULT_DOMAIN_WEIGHTS):
-        weights = dict(DEFAULT_DOMAIN_WEIGHTS)
+    auto_w = default_calib_domain_weights_for(avail)
+    if auto_w is not None:
+        weights = auto_w
     else:
         tot = float(sum(avail.values()))
         weights = {c: float(n) / tot for c, n in avail.items()}
@@ -973,7 +980,7 @@ def run_self_calib(
                 "finish_reason": finish_reason,
                 "messages": [*prompt_rec["messages"], asst_msg],
             }
-            for meta_k in ("sub_lang", "sub_type", "turn_pattern"):
+            for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
                 if meta_k in prompt_rec:
                     out_rec[meta_k] = prompt_rec[meta_k]
             if "tools" in prompt_rec:

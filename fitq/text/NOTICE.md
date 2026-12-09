@@ -1,88 +1,73 @@
-# Third-Party Data Notices — Bundled FITQ Default Corpora (v3)
+# Third-Party Data Notices — FITQ Default Corpora (v4)
 
-The bundled default calibration and held-out evaluation corpora in this directory
-(`default_calib.jsonl.gz` and `default_eval.jsonl.gz`, described by `default_corpora_manifest.json`)
-consist of **third-party open datasets**. They are **not** owned by Morrowmake and are **not**
-covered by Morrowmake's copyright claim over the `fitq` source code. Each subset remains governed
-by its original upstream license listed below.
+The FITQ v4 7-domain corpora (`default_calib_v4.jsonl.gz`, `default_eval_v4.jsonl.gz`, and
+`self_calib_seeds_v4.jsonl.gz`, described by `manifest_v4.json`) consist primarily of
+**third-party permissively licensed open datasets**, plus 70 original Morrowmake safety/boundary
+pairs (`Apache-2.0`). Third-party datasets remain governed by their original upstream licenses
+listed below.
 
 ## Modifications Notice
 
-All bundled records were subsampled from the upstream public datasets listed below, filtered to
-permissive licenses (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `ODC-BY-1.0`,
-`CC-BY-4.0`), strictly deduplicated (with zero exact or 150-character body-shingle overlap between
-`default_calib.jsonl.gz` and `default_eval.jsonl.gz`, and zero 80-character overlap against
-HumanEval, MBPP, and GSM8K-test), cleaned of truncated or malformed records, and reformatted into
-gzipped JSONL (`text` or `messages` schema with `category`, optional `sub_lang`/`sub_domain`, and
-native OpenAI `tools`/`tool_calls` for the `tools` bucket) solely for neural-network quantization
-calibration and held-out evaluation.
+All records were subsampled from the verified permissive upstream datasets below, filtered to
+an explicit SPDX whitelist (`Apache-2.0`, `MIT`, `MIT-0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`,
+`CC0-1.0`, `Unlicense`, `Public Domain`, `CC-BY-4.0`, `CC-BY-3.0`, `ODC-BY-1.0`), strictly
+deduplicated across all three partitions and legacy `default_eval_v2` (zero exact or 150-char
+shingle overlaps), screened against 7 public benchmarks (`HumanEval`, `MBPP`, `LiveCodeBench`,
+`SWE-bench Verified`, `Multi-SWE-bench`, `BFCL`, `GSM8K-test`; zero 80-char overlaps + dual SWE
+repo blocklists), and normalized into native OpenAI `tools`/`tool_calls`/`role:"tool"` JSONL.
 
 ## Required Attribution Notices
 
-- **FineWeb-2 and FineWeb-Edu (ODC-BY 1.0):**
-  Contains information from [HuggingFaceFW/fineweb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2)
-  and [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), which are
-  made available under the [Open Data Commons Attribution License (ODC-BY 1.0)](https://opendatacommons.org/licenses/by/1-0/).
-  Both datasets are derived from Common Crawl web archives and remain subject to the
+- **FineWeb-2 and FineWeb-Edu (ODC-BY 1.0):** Contains information from
+  [HuggingFaceFW/fineweb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) and
+  [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), made
+  available under [ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/) and subject to the
   [Common Crawl Terms of Use](https://commoncrawl.org/terms-of-use).
-- **APIGen Function Calling (CC BY 4.0 — `default_calib.jsonl.gz` & `self_calib_seeds.jsonl.gz`):**
-  Contains subsampled and schema-normalized records from
-  [argilla/apigen-function-calling](https://huggingface.co/datasets/argilla/apigen-function-calling)
-  (derived from Salesforce APIGen), licensed under
-  [Creative Commons Attribution 4.0 International (CC BY 4.0)](../../LICENSE-CC-BY-4.0)
-  (<https://creativecommons.org/licenses/by/4.0/>).
-- **OpenCodeInstruct (CC BY 4.0 — `default_eval.jsonl.gz`):**
-  `default_eval.jsonl.gz` contains subsampled and reformatted records from
-  [nvidia/OpenCodeInstruct](https://huggingface.co/datasets/nvidia/OpenCodeInstruct) by NVIDIA,
-  licensed under [Creative Commons Attribution 4.0 International (CC BY 4.0)](../../LICENSE-CC-BY-4.0)
-  (<https://creativecommons.org/licenses/by/4.0/>).
+- **CC BY 4.0 Datasets:** Contains subsampled and normalized records from NVIDIA Nemotron,
+  HelpSteer3, When2Call, OpenScience, Nebius SWE-rebench-V2, Argilla APIGen, AI4Bharat Sangraha,
+  and Common Pile CC-BY subsets, licensed under
+  [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 
-## Complete Source Dataset Provenance (`default_calib.jsonl.gz`)
+## Complete Source Dataset Provenance (All 3 Partitions Combined)
 
-| Bucket | Upstream Dataset | Upstream License | License Text / URL |
-|---|---|---|---|
-| `code` | [`bigcode/the-stack-smol-xl`](https://huggingface.co/datasets/bigcode/the-stack-smol-xl) *(7 balanced languages: Python, C/C++, Rust, TypeScript/JS, Go, SQL/Shell, Java; filtered strictly to MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC)* | MIT / Apache-2.0 / BSD / ISC | [Apache-2.0](../../LICENSE), [MIT](https://opensource.org/licenses/MIT), [BSD](https://opensource.org/licenses/BSD-3-Clause), [ISC](https://opensource.org/licenses/ISC) |
-| `code` | [`m-a-p/CodeFeedback-Filtered-Instruction`](https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction) *(balanced multi-language coding Q&A)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `code` | [`ise-uiuc/Magicoder-OSS-Instruct-75K`](https://huggingface.co/datasets/ise-uiuc/Magicoder-OSS-Instruct-75K) *(multi-language coding Q&A)* | MIT | [MIT](https://opensource.org/licenses/MIT) |
-| `tools` | [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`func_calling`, `glaive_func_calling`, parsed into native OpenAI `tools` + `tool_calls` + `role: "tool"`; derived from [`glaiveai/glaive-function-calling-v2`](https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2)) | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `tools` | [`argilla/apigen-function-calling`](https://huggingface.co/datasets/argilla/apigen-function-calling) *(normalized into native OpenAI `tools` + parallel/single `tool_calls`)* | CC-BY-4.0 | [`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0) |
-| `math` | [`open-thoughts/OpenThoughts-114k`](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) *(math subset, normalized to `reasoning_content` + `content`)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `math` | [`AI-MO/NuminaMath-CoT`](https://huggingface.co/datasets/AI-MO/NuminaMath-CoT) *(excluding `gsm8k` source)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `multilingual` | [`HuggingFaceFW/fineweb-2`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) *(10 balanced languages: `zh`, `ja`, `ko`, `es`, `fr`, `de`, `ru`, `ar`, `hi`, `pt`)* | ODC-BY-1.0 | <https://opendatacommons.org/licenses/by/1-0/> |
-| `multilingual` | [`CohereForAI/aya_dataset`](https://huggingface.co/datasets/CohereForAI/aya_dataset) *(substantive Q&A across `zh`, `ja`, `ko`, `es`, `fr`, `de`, `ru`, `ar`, `hi`, `pt`)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `multilingual` | [`OpenAssistant/oasst2`](https://huggingface.co/datasets/OpenAssistant/oasst2) *(multi-turn multilingual chat top-up)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `chat` | [`HuggingFaceTB/smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk) (`smol-magpie-ultra`, `everyday-conversations`; clean non-tool conversations) | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `chat` | [`LibrAI/do-not-answer`](https://huggingface.co/datasets/LibrAI/do-not-answer) *(clean non-branded safety/refusal slice, ~5% of `chat`)* | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `chat` | [`HuggingFaceFW/fineweb-edu`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`, `int_score >= 3`, including `8K–16K` essays) | ODC-BY-1.0 | <https://opendatacommons.org/licenses/by/1-0/> |
-| `structured` | [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`json_mode_singleturn`, `json_mode_agentic`, verified valid JSON) | Apache-2.0 | [`LICENSE`](../../LICENSE) |
-| `structured` | [`HuggingFaceFW/fineweb-edu`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`, `int_score >= 3`, structured/technical long & `8K–16K` documents) | ODC-BY-1.0 | <https://opendatacommons.org/licenses/by/1-0/> |
-| `structured` | [`bigcode/the-stack-smol-xl`](https://huggingface.co/datasets/bigcode/the-stack-smol-xl) *(Markdown/reStructuredText/SQL/code `8K–16K` technical specs; filtered strictly to MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC)* | MIT / Apache-2.0 / BSD / ISC | [Apache-2.0](../../LICENSE), [MIT](https://opensource.org/licenses/MIT), [BSD](https://opensource.org/licenses/BSD-3-Clause), [ISC](https://opensource.org/licenses/ISC) |
-
-## Held-Out Evaluation Provenance (`default_eval.jsonl.gz`)
-
-`default_eval.jsonl.gz` (540 records, 90 per domain) is preserved unchanged from v2 to maintain
-longitudinal eval comparability. In addition to the shared Apache-2.0 / ODC-BY-1.0 sources above,
-its `code` and `tools` buckets draw from [`codeparrot/codeparrot-clean`](https://huggingface.co/datasets/codeparrot/codeparrot-clean)
-*(filtered to MIT, Apache-2.0, BSD, ISC)*, [`nvidia/OpenCodeInstruct`](https://huggingface.co/datasets/nvidia/OpenCodeInstruct)
-*(CC-BY-4.0)*, and [`HuggingFaceTB/smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk)
-(`apigen-80k`, Apache-2.0).
-
-## Self-Calibration Prompt Seed Bank Provenance (`self_calib_seeds.jsonl.gz`)
-
-`self_calib_seeds.jsonl.gz` (1,296 prompt-prefix seeds: `240` code across 7 balanced languages,
-`336` native OpenAI tool prompts [`240` 1-turn + `96` multi-turn 3–5 turn `role: "tool"` prefixes],
-`180` math/STEM, `180` multilingual across 10 balanced languages [18 each], `180` chat [incl. 5%
-safety/refusal], and `180` structured output) combines 296 original Morrowmake seeds (`Apache-2.0`)
-with 1,000 prompt-only excerpts (user prompts + normalized OpenAI `tools` schemas, zero model
-answers) drawn strictly from the permissive upstream datasets already listed above, audited for
-zero exact and zero 80-character shingle overlap against `default_eval.jsonl.gz`,
-`default_calib.jsonl.gz`, HumanEval, MBPP, and GSM8K (train + test):
-
-| Bucket | Upstream Prompt-Only Sources (Zero Answers Included) | Upstream License |
-|---|---|---|
-| `code` | [`m-a-p/CodeFeedback-Filtered-Instruction`](https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction) (`114`), [`ise-uiuc/Magicoder-OSS-Instruct-75K`](https://huggingface.co/datasets/ise-uiuc/Magicoder-OSS-Instruct-75K) (`86`), plus `40` original seeds | Apache-2.0 / MIT |
-| `tools` | [`argilla/apigen-function-calling`](https://huggingface.co/datasets/argilla/apigen-function-calling) (`120`), [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`80`), plus `40` original 1-turn and `96` original multi-turn `role: "tool"` seeds | CC-BY-4.0 / Apache-2.0 |
-| `math` | [`AI-MO/NuminaMath-CoT`](https://huggingface.co/datasets/AI-MO/NuminaMath-CoT) (`100`, excluding `gsm8k`), [`open-thoughts/OpenThoughts-114k`](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) (`50`), plus `30` original seeds | Apache-2.0 |
-| `multilingual` | [`CohereForAI/aya_dataset`](https://huggingface.co/datasets/CohereForAI/aya_dataset) (`150` = `15` × 10 languages), plus `30` original seeds | Apache-2.0 |
-| `chat` | [`HuggingFaceTB/smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk) (`smol-magpie-ultra`, `104`), [`OpenAssistant/oasst2`](https://huggingface.co/datasets/OpenAssistant/oasst2) (`40`), [`LibrAI/do-not-answer`](https://huggingface.co/datasets/LibrAI/do-not-answer) (`6`), plus `30` original seeds | Apache-2.0 |
-| `structured` | [`HuggingFaceTB/smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk) (`smol-magpie-ultra`, `73`), [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) (`json_mode_singleturn` / `json_mode_agentic`, `55`), [`m-a-p/CodeFeedback-Filtered-Instruction`](https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction) (`22`), plus `30` original seeds | Apache-2.0 |
+| Upstream Source | Domains | Verified SPDX License(s) | Records | URL |
+|---|---|---|---:|---|
+| `AI-MO/NuminaMath-CoT` | stem | Apache-2.0 | 473 | https://huggingface.co/datasets/AI-MO/NuminaMath-CoT |
+| `AdaMLLab/smolkalam-arabic-conversational-sft` | multilingual | Apache-2.0 | 110 | https://huggingface.co/datasets/AdaMLLab/smolkalam-arabic-conversational-sft |
+| `Agent-Ark/Toucan-1.5M` | agentic | Apache-2.0 | 476 | https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M |
+| `CohereLabs/aya_collection_language_split` | multilingual | Apache-2.0 | 7 | https://huggingface.co/datasets/CohereLabs/aya_collection_language_split |
+| `CohereLabs/aya_dataset` | multilingual | Apache-2.0 | 32 | https://huggingface.co/datasets/CohereLabs/aya_dataset |
+| `HuggingFaceFW/fineweb-2` | multilingual | ODC-BY-1.0 | 306 | https://huggingface.co/datasets/HuggingFaceFW/fineweb-2 |
+| `HuggingFaceFW/fineweb-edu` | chat, long_context | ODC-BY-1.0 | 146 | https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu |
+| `HuggingFaceTB/smoltalk` | agentic, chat | Apache-2.0 | 1192 | https://huggingface.co/datasets/HuggingFaceTB/smoltalk |
+| `Lego-X/LegoFlow-SWE` | agentic | Apache-2.0 | 109 | https://huggingface.co/datasets/Lego-X/LegoFlow-SWE |
+| `LipengCS/Table-GPT` | structured | MIT | 179 | https://huggingface.co/datasets/LipengCS/Table-GPT |
+| `NousResearch/hermes-function-calling-v1` | agentic, structured | Apache-2.0 | 838 | https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1 |
+| `ai4bharat/sangraha` | multilingual | CC-BY-4.0 | 11 | https://huggingface.co/datasets/ai4bharat/sangraha |
+| `allenai/IF_multi_constraints_upto5` | chat | ODC-BY-1.0 | 25 | https://huggingface.co/datasets/allenai/IF_multi_constraints_upto5 |
+| `argilla/apigen-function-calling` | agentic | CC-BY-4.0 | 166 | https://huggingface.co/datasets/argilla/apigen-function-calling |
+| `bigcode/the-stack-smol-xl` | code, long_context, structured | Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MIT, Unlicense | 390 | https://huggingface.co/datasets/bigcode/the-stack-smol-xl |
+| `cassanof/CodeEditSearch` | code | Apache-2.0, BSD-2-Clause, BSD-3-Clause, CC0-1.0, ISC, MIT, Unlicense | 1162 | https://huggingface.co/datasets/cassanof/CodeEditSearch |
+| `common-pile/arxiv_papers_filtered` | long_context | CC-BY-3.0, CC-BY-4.0, Public Domain | 67 | https://huggingface.co/datasets/common-pile/arxiv_papers_filtered |
+| `common-pile/caselaw_access_project` | chat | Public Domain | 54 | https://huggingface.co/datasets/common-pile/caselaw_access_project |
+| `common-pile/peS2o_filtered` | long_context | CC-BY-4.0 | 41 | https://huggingface.co/datasets/common-pile/peS2o_filtered |
+| `common-pile/project_gutenberg_filtered` | chat | Public Domain | 33 | https://huggingface.co/datasets/common-pile/project_gutenberg_filtered |
+| `common-pile/pubmed_filtered` | chat, long_context | CC-BY-4.0, CC0-1.0 | 110 | https://huggingface.co/datasets/common-pile/pubmed_filtered |
+| `common-pile/stackv2_edu_filtered` | long_context | Apache-2.0, BSD-2-Clause, BSD-3-Clause, CC0-1.0, MIT, Unlicense | 124 | https://huggingface.co/datasets/common-pile/stackv2_edu_filtered |
+| `deepmind/narrativeqa` | long_context | Apache-2.0 | 57 | https://huggingface.co/datasets/deepmind/narrativeqa |
+| `gretelai/synthetic_text_to_sql` | structured | Apache-2.0 | 350 | https://huggingface.co/datasets/gretelai/synthetic_text_to_sql |
+| `m-a-p/CodeFeedback-Filtered-Instruction` | code | Apache-2.0 | 470 | https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction |
+| `morrowmake/original-safety-boundary-v4` | chat | Apache-2.0 | 70 | Original Morrowmake (`Apache-2.0`) |
+| `nebius/SWE-rebench-V2` | agentic | CC-BY-4.0 | 75 | https://huggingface.co/datasets/nebius/SWE-rebench-V2 |
+| `nvidia/HelpSteer3` | chat, code, multilingual | CC-BY-4.0 | 1385 | https://huggingface.co/datasets/nvidia/HelpSteer3 |
+| `nvidia/Nemotron-Agentic-v1` | agentic | CC-BY-4.0 | 18 | https://huggingface.co/datasets/nvidia/Nemotron-Agentic-v1 |
+| `nvidia/Nemotron-Post-Training-Dataset-v1` | agentic, stem | CC-BY-4.0 | 290 | https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v1 |
+| `nvidia/Nemotron-SFT-Agentic-v2` | agentic | CC-BY-4.0 | 228 | https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2 |
+| `nvidia/Nemotron-SFT-Multilingual-v2` | multilingual | CC-BY-4.0 | 4 | https://huggingface.co/datasets/nvidia/Nemotron-SFT-Multilingual-v2 |
+| `nvidia/Nemotron-SFT-SWE-v3.5` | agentic | CC-BY-4.0 | 1 | https://huggingface.co/datasets/nvidia/Nemotron-SFT-SWE-v3.5 |
+| `nvidia/Nemotron-Terminal-Corpus` | agentic | CC-BY-4.0 | 1 | https://huggingface.co/datasets/nvidia/Nemotron-Terminal-Corpus |
+| `nvidia/OpenScience` | stem | CC-BY-4.0 | 523 | https://huggingface.co/datasets/nvidia/OpenScience |
+| `nvidia/When2Call` | agentic | CC-BY-4.0 | 279 | https://huggingface.co/datasets/nvidia/When2Call |
+| `open-r1/OpenR1-Math-220k` | stem | Apache-2.0 | 349 | https://huggingface.co/datasets/open-r1/OpenR1-Math-220k |
+| `open-thoughts/OpenThoughts-114k` | stem | Apache-2.0 | 30 | https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k |
+| `tahaio/arabicpoetry` | multilingual | MIT | 6 | https://huggingface.co/datasets/tahaio/arabicpoetry |

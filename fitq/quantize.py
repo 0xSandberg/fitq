@@ -267,6 +267,16 @@ def _validate_text_inputs(text_specs: list[str] | None, domain_weights: str | No
     if len(parsed) == 1 and parsed[0][0] is None and text_ingest.is_prebuilt_calib_dir(parsed[0][1]):
         return parsed, True, False, False
 
+    if not used_bundled and len(parsed) == 1 and parsed[0][0] is None:
+        try:
+            if (
+                text_ingest.DEFAULT_CALIB_PATH.is_file()
+                and Path(parsed[0][1]).resolve() == text_ingest.DEFAULT_CALIB_PATH.resolve()
+            ):
+                used_bundled = True
+        except OSError:
+            pass
+
     # Validate local paths exist (never mistake missing local .jsonl/.txt paths for HuggingFace datasets!)
     for _cat, src in parsed:
         p = Path(src)

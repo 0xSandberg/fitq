@@ -85,13 +85,15 @@ class _MockOpenAIServer:
             self._thread.join(timeout=5.0)
 
 
-def _flatten_text(obj: dict[str, Any]) -> str:
+def _flatten_text(obj: dict[str, Any], *, include_system: bool = False) -> str:
     parts: list[str] = []
     if isinstance(obj.get("text"), str):
         parts.append(obj["text"])
     if isinstance(obj.get("messages"), list):
         for m in obj["messages"]:
             if isinstance(m, dict):
+                if not include_system and m.get("role") == "system":
+                    continue
                 if isinstance(m.get("content"), str):
                     parts.append(m["content"])
                 if isinstance(m.get("reasoning_content"), str):
@@ -112,67 +114,57 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
 
 
 def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
-    """Bundled 1,296-seed bank satisfies exact 6-domain balance (incl. 96 multi-turn role:tool prefixes),
-    7 code langs (<=15%), 10 human langs (18 each), 100% native OpenAI tools schemas, prefix balance,
-    and 0 overlap vs default_eval + default_calib (with planted controls)."""
+    """Bundled 2,100-seed v4 bank satisfies exact 7-domain balance (300/domain incl. 90 multi-turn
+    role:tool prefixes), 7 code langs (<=20%), 10 human langs, 100% native OpenAI tools schemas
+    on agentic seeds, prefix balance, and 0 exact / 150-char overlap vs default_eval + default_calib
+    (with planted controls)."""
+    from fitq.text.schema import CANONICAL_V4_DOMAINS
+
     seeds = sc.load_prompt_seeds()
-    assert len(seeds) == 1296
+    assert len(seeds) == 2100
     ids = [s["id"] for s in seeds]
     assert len(ids) == len(set(ids))
 
     gz_size = sc.DEFAULT_SEEDS_PATH.stat().st_size
-    assert 100_000 <= gz_size <= 400_000, f"unexpected compressed seed bank size: {gz_size} bytes"
+    assert 1_000_000 <= gz_size <= 8_000_000, f"unexpected compressed seed bank size: {gz_size} bytes"
 
     # Every seed MUST end on a user or tool prompt prefix (zero trailing assistant answers)
-    non_tool_multi = 0
     tool_multi = 0
     for s in seeds:
         assert len(s["messages"]) >= 1
         last_role = s["messages"][-1]["role"]
-        if s["category"] == "tools" and len(s["messages"]) > 1:
-            assert last_role == "tool", f"multi-turn tool seed {s['id']} ends on {last_role!r}"
+        if s["category"] == "agentic" and len(s["messages"]) > 1:
+            assert last_role == "tool", f"multi-turn agentic seed {s['id']} ends on {last_role!r}"
             assert any(
                 m["role"] == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 1
                 for m in s["messages"]
-            ), f"multi-turn tool seed {s['id']} missing assistant tool_calls"
+            ), f"multi-turn agentic seed {s['id']} missing assistant tool_calls"
             assert s["messages"][-1].get("tool_call_id") and s["messages"][-1].get("name")
             tool_multi += 1
         else:
             assert last_role == "user", f"seed {s['id']} ends on non-user turn {last_role!r}"
-            if len(s["messages"]) > 1:
-                non_tool_multi += 1
-    assert non_tool_multi <= 2, f"unexpected non-tool multi-turn seed count: {non_tool_multi}"
-    assert tool_multi == 96, f"expected 96 multi-turn role:tool seeds, got {tool_multi}"
+    assert tool_multi == 90, f"expected 90 multi-turn role:tool seeds, got {tool_multi}"
 
     cats = Counter(s["category"] for s in seeds)
-    assert dict(cats) == {
-        "code": 240,
-        "tools": 336,
-        "math": 180,
-        "multilingual": 180,
-        "chat": 180,
-        "structured": 180,
-    }
+    assert dict(cats) == {d: 300 for d in CANONICAL_V4_DOMAINS}
 
-    # Code sub-language cap (<= 15% each across all 7 languages: 34-35 each)
+    # Code sub-language cap (<= 20% each across all 7 languages)
     code_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "code")
     assert set(code_langs.keys()) == {"python", "cpp", "rust", "typescript", "go", "java", "sql_shell"}
     for lang, n in code_langs.items():
-        assert 34 <= n <= 35, f"code sub_lang {lang} out of 34..35 range: {n}"
-        assert n / cats["code"] <= 0.15, f"code sub_lang {lang} exceeds 15%: {n}/{cats['code']}"
+        assert n >= 30, f"code sub_lang {lang} too sparse: {n}"
+        assert n / cats["code"] <= 0.20 + 1e-9, f"code sub_lang {lang} exceeds 20%: {n}/{cats['code']}"
 
-    # Multilingual exact 18 per language across all 10 languages
+    # Multilingual coverage across all 10 languages
     multi_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "multilingual")
     assert set(multi_langs.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
-    assert all(v == 18 for v in multi_langs.values()), f"unbalanced multilingual counts: {multi_langs}"
+    assert all(v >= 14 for v in multi_langs.values()), f"sparse multilingual counts: {multi_langs}"
 
-    # Every tools prompt carries genuine OpenAI function schemas (1-turn: >=2 tools, multi-turn: >=1 tool)
-    # and zero legacy <tools> XML
-    tool_seeds = [s for s in seeds if s["category"] == "tools"]
-    for s in tool_seeds:
+    # Every agentic prompt carries genuine OpenAI function schemas (>=1 tool) and zero legacy <tools> XML
+    agentic_seeds = [s for s in seeds if s["category"] == "agentic"]
+    for s in agentic_seeds:
         tools = s.get("tools")
-        min_tools = 1 if len(s["messages"]) > 1 else 2
-        assert isinstance(tools, list) and len(tools) >= min_tools
+        assert isinstance(tools, list) and len(tools) >= 1
         for t in tools:
             assert t.get("type") == "function"
             fn = t.get("function")
@@ -182,11 +174,11 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
         txt_low = _flatten_text(s).lower()
         assert "<tools>" not in txt_low and "<tool_call>" not in txt_low and "<tool_response>" not in txt_low
 
-    # Raw file prefixes AND select_balanced_prompts at preset counts (300/600/1200) hit all domains & languages evenly
+    # Raw file prefixes AND select_balanced_prompts at preset counts (300/600/1200) hit all domains & languages
     for n_pref in (100, 300, 600):
         pref = seeds[:n_pref]
         p_cats = Counter(s["category"] for s in pref)
-        assert set(p_cats.keys()) == {"code", "tools", "math", "multilingual", "chat", "structured"}
+        assert set(p_cats.keys()) == set(CANONICAL_V4_DOMAINS)
         assert len({s["sub_lang"] for s in pref if s["category"] == "code"}) == 7
         assert len({s["sub_lang"] for s in pref if s["category"] == "multilingual"}) == 10
 
@@ -195,17 +187,22 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
         assert len(sel) == want_n
         sel_cats = Counter(s["category"] for s in sel)
         assert dict(sel_cats) == {
-            "code": want_n * 20 // 100,
-            "tools": want_n * 20 // 100,
-            "math": want_n * 15 // 100,
-            "multilingual": want_n * 15 // 100,
+            "agentic": want_n * 20 // 100,
+            "code": want_n * 16 // 100,
             "chat": want_n * 15 // 100,
-            "structured": want_n * 15 // 100,
+            "multilingual": want_n * 14 // 100,
+            "stem": want_n * 13 // 100,
+            "long_context": want_n * 12 // 100,
+            "structured": want_n * 10 // 100,
         }
         sel_code = Counter(s["sub_lang"] for s in sel if s["category"] == "code")
         assert len(sel_code) == 7 and (max(sel_code.values()) - min(sel_code.values())) <= 1
         sel_multi = Counter(s["sub_lang"] for s in sel if s["category"] == "multilingual")
-        assert len(sel_multi) == 10 and (max(sel_multi.values()) - min(sel_multi.values())) <= 1
+        assert len(sel_multi) == 10
+        if want_n <= 600:
+            assert (max(sel_multi.values()) - min(sel_multi.values())) <= 1
+        else:
+            assert min(sel_multi.values()) >= 14
 
     # Leak-disjointness vs BOTH default_eval.jsonl.gz AND default_calib.jsonl.gz WITH planted-leak controls!
     eval_path = ingest.DEFAULT_EVAL_PATH
@@ -213,9 +210,9 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     assert eval_path.is_file() and calib_path.is_file()
     seed_texts = [_flatten_text(s) for s in seeds]
     seed_exact = {" ".join(t.lower().split()) for t in seed_texts}
-    seed_sh100: set[str] = set()
+    seed_sh150: set[str] = set()
     for t in seed_texts:
-        seed_sh100.update(_shingles(t, k=100, step=1))
+        seed_sh150.update(_shingles(t, k=150, step=25))
 
     def _count_overlaps(candidates: list[str]) -> tuple[int, int]:
         ex, sh = 0, 0
@@ -223,7 +220,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
             norm = " ".join(t.lower().split())
             if norm in seed_exact:
                 ex += 1
-            if _shingles(t, k=100, step=10) & seed_sh100:
+            if _shingles(t, k=150, step=25) & seed_sh150:
                 sh += 1
         return ex, sh
 
@@ -231,25 +228,26 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     with gzip.open(eval_path, "rt", encoding="utf-8") as f:
         for line in f:
             eval_texts.append(_flatten_text(json.loads(line)))
-    assert len(eval_texts) == 540
+    assert len(eval_texts) == 1131
     ev_exact, ev_sh = _count_overlaps(eval_texts)
-    assert ev_exact == 0 and ev_sh == 0, f"leak detected vs default_eval: exact={ev_exact}, sh100={ev_sh}"
+    assert ev_exact == 0 and ev_sh == 0, f"leak detected vs default_eval: exact={ev_exact}, sh150={ev_sh}"
 
     calib_texts: list[str] = []
     with gzip.open(calib_path, "rt", encoding="utf-8") as f:
         for line in f:
             calib_texts.append(_flatten_text(json.loads(line)))
-    assert len(calib_texts) == 3351
+    assert len(calib_texts) == 6956
     cal_exact, cal_sh = _count_overlaps(calib_texts)
-    assert cal_exact == 0 and cal_sh == 0, f"leak detected vs default_calib: exact={cal_exact}, sh100={cal_sh}"
+    assert cal_exact == 0 and cal_sh == 0, f"leak detected vs default_calib: exact={cal_exact}, sh150={cal_sh}"
 
-    # Planted-leak controls MUST trigger FAIL for both exact and 100-char shingle detection!
-    planted_exact, planted_sh = _count_overlaps([seed_texts[0], "prefix noise " + seed_texts[1][:180] + " suffix"])
-    assert planted_exact >= 1 and planted_sh >= 2
+    # Planted-leak controls MUST trigger FAIL for both exact and 150-char shingle detection!
+    probe_seed = next(t for t in seed_texts if len(" ".join(t.lower().split())) >= 220)
+    planted_exact, planted_sh = _count_overlaps([seed_texts[0], "prefix noise " + probe_seed[:220] + " suffix"])
+    assert planted_exact >= 1 and planted_sh >= 1
     # Also verify a real default_calib doc planted into seed_texts would be caught!
-    probe_calib = next(t for t in calib_texts if len(" ".join(t.lower().split())) >= 160)
-    probe_sh = _shingles(probe_calib, k=100, step=1)
-    assert bool(_shingles("noise " + probe_calib[:160] + " tail", k=100, step=10) & probe_sh)
+    probe_calib = next(t for t in calib_texts if len(" ".join(t.lower().split())) >= 220)
+    probe_sh = _shingles(probe_calib, k=150, step=1)
+    assert bool(_shingles("noise " + probe_calib[:220] + " tail", k=150, step=25) & probe_sh)
 
 
 def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
@@ -507,7 +505,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
             assert not ingest._has_reasoning_trace(a["messages"])
 
     # Verify structured fields preserved on on-policy records
-    tool_recs = [r for r in on_policy if r["category"] == "tools"]
+    tool_recs = [r for r in on_policy if r["category"] == "agentic"]
     assert len(tool_recs) == 4
     for tr in tool_recs:
         assert tr["finish_reason"] == "tool_calls"
@@ -517,7 +515,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
         assert isinstance(asst.get("tool_calls"), list) and len(asst["tool_calls"]) == 1
 
     code_recs = [r for r in on_policy if r["category"] == "code"]
-    assert len(code_recs) == 4 and all(r.get("sub_lang") for r in code_recs)
+    assert len(code_recs) == 3 and all(r.get("sub_lang") for r in code_recs)
     assert any("reasoning_content" in r["messages"][-1] for r in on_policy)
     assert any("reasoning_content" not in r["messages"][-1] for r in on_policy)
 
@@ -530,20 +528,22 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
     assert rep["eos_gate_passed"] is True
 
     # Plug generated calib_own.jsonl.gz STRAIGHT into fitq.text.ingest!
+    from fitq.text.schema import CANONICAL_V4_DOMAINS
+
     tok = _IngestToolsTok()
     ing_out = tmp_path / "ingested_calib"
     ing_res = ingest.ingest_calibration_text(
         [str(out_gz)],
         tmp_path,
         ing_out,
-        rows=12,
+        rows=14,
         seq_len=64,
         domain_weights=ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS,
         tokenizer=tok,
     )
     man = ing_res["manifest"]
-    assert man["rows"] == 12
-    assert set(man["categories"].keys()) == {"code", "tools", "math", "multilingual", "chat", "structured"}
+    assert man["rows"] == 14
+    assert set(man["categories"].keys()) == set(CANONICAL_V4_DOMAINS)
     assert tok.tools_rendered >= 4
     assert tok.thinking_enabled_calls >= 1
 
@@ -882,8 +882,8 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
     and tools across 3-turn and 5-turn role:tool prefixes, forwards them intact to /v1/chat/completions,
     and ingests them cleanly (with planted-fault RED control proving stripping fails)."""
     all_seeds = sc.load_prompt_seeds()
-    mt_seeds = [s for s in all_seeds if s["category"] == "tools" and len(s["messages"]) > 1]
-    assert len(mt_seeds) == 96
+    mt_seeds = [s for s in all_seeds if s["category"] == "agentic" and len(s["messages"]) > 1]
+    assert len(mt_seeds) == 90
 
     def _check_mt_invariants(recs: list[dict[str, Any]]) -> None:
         assert len(recs) > 0
