@@ -51,6 +51,11 @@ from fitq.convert.runtime.streamio import (
 )
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.runtime.version import version
+from fitq.text.kl_mask import (
+    kl_mask_sha256 as _kl_mask_sha256,
+    kl_mask_to_hout_scale as _kl_mask_to_hout_scale,
+    load_or_infer_kl_mask as _load_or_infer_kl_mask,
+)
 
 BUILDER = "fitq.convert.hout"
 VERSION = 2                     # 2: no TF32 anywhere (1 summed the dense statistics in TF32)
@@ -64,6 +69,7 @@ PKG = Path(__file__).resolve().parent
 DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256",
              "labels_k",         # what a result is of (labels_k: only K > 1 records it; absent = one draw)
              "position_weights",   # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
+             "kl_mask_sha256",     # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
              "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
 EXPERT_SUMS = ("Rg", "Ru", "Rd", "Ad")   # label-dependent expert sums (averaged over draws); gsum / n / ntok are not
 CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
@@ -916,11 +922,32 @@ def _device_name(dev) -> str:
     return torch.cuda.get_device_name(d) if d.type == "cuda" else d.type
 
 
+def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None):
+    """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled per token)."""
+    with torch.no_grad():
+        T, dev = logits.shape[0], logits.device
+        gen = torch.Generator(device=dev).manual_seed(gen_seed)
+        out_g, ce = torch.empty_like(logits), 0.0
+        for b0 in range(0, T, GRAD_BLOCK):
+            b1 = min(T, b0 + GRAD_BLOCK)
+            probs = torch.softmax(logits[b0:b1].float(), dim=-1)
+            y = torch.multinomial(probs, 1, generator=gen)[:, 0]
+            ar = torch.arange(probs.shape[0], device=dev)
+            ce += -float(torch.log(probs[ar, y].clamp_min(1e-30)).sum())
+            probs[ar, y] -= 1.0
+            blk = probs.to(logits.dtype)
+            if scale is not None:
+                blk = (blk.float() * scale[b0:b1].to(dev)[:, None]).to(blk.dtype)
+            out_g[b0:b1] = blk
+            del probs, blk
+        return out_g, ce
+
+
 def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = None, work_dir=None,
           budget_min: float | None = None, log=print, row0: int = 0, labels: int = 1, posw: dict | None = None,
           row_threads: int = 1, experts: str = "loop", row_chunk: int | None = None, chunk_dir=None,
           sums: str = "ieee", segment: int = 1, grad_dir=None, keep_draws: bool = False,
-          keep_work: bool = False) -> Path:
+          keep_work: bool = False, kl_mask: torch.Tensor | None = None) -> Path:
     """Build layer-streamed output-side Fisher statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
     deadline = None if budget_min is None else t0 + 60.0 * budget_min
@@ -964,6 +991,12 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if tuple(posw["sqrt"].shape) != (N, S) or posw["sqrt"].dtype != torch.float32:
             raise HoutError(f"position weights {tuple(posw['sqrt'].shape)} {posw['sqrt'].dtype} for token rows {(N, S)}")
         sig["position_weights"] = json.loads(json.dumps(posw["rec"]))
+    kl_scale: torch.Tensor | None = None
+    if kl_mask is not None:
+        if not (torch.is_tensor(kl_mask) and kl_mask.ndim == 2 and tuple(kl_mask.shape) == (N, S)):
+            raise HoutError(f"kl_mask {tuple(getattr(kl_mask, 'shape', ()))} for token rows {(N, S)}")
+        kl_scale = _kl_mask_to_hout_scale(kl_mask)
+        sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
     arith = arith_record(experts, sums)
     if arith:
         sig["arith"] = arith
@@ -1159,26 +1192,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     def drop_acc(name: str, k: int) -> None:
         if K > 1 and k:
             (work / f"acc{k - 1}_{name}").unlink(missing_ok=True)
-
-    def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None):
-        """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens)."""
-        with torch.no_grad():
-            T = logits.shape[0]
-            gen = torch.Generator(device=dev).manual_seed(gen_seed)
-            out_g, ce = torch.empty_like(logits), 0.0
-            for b0 in range(0, T, GRAD_BLOCK):
-                b1 = min(T, b0 + GRAD_BLOCK)
-                probs = torch.softmax(logits[b0:b1].float(), dim=-1)
-                y = torch.multinomial(probs, 1, generator=gen)[:, 0]
-                ar = torch.arange(probs.shape[0], device=dev)
-                ce += -float(torch.log(probs[ar, y].clamp_min(1e-30)).sum())
-                probs[ar, y] -= 1.0
-                blk = probs.to(logits.dtype)
-                if scale is not None:
-                    blk = (blk.float() * scale[b0:b1].to(dev)[:, None]).to(blk.dtype)
-                out_g[b0:b1] = blk
-                del probs, blk
-            return out_g, ce
 
     def inputs(src, a: int):
         """Application (= layer without a loop) a's input rows of the current chunk: the embedding (the first,
@@ -1439,8 +1452,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 x = h.detach().requires_grad_(True)
                 with torch.enable_grad():
                     logits = arch.logits(arch.final(x), W)[0]
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD,
-                                           None if posw is None else posw["sqrt"][r0 + i])
+                row_sc = None if posw is None else posw["sqrt"][r0 + i]
+                if kl_scale is not None:
+                    row_sc = kl_scale[r0 + i] if row_sc is None else (row_sc * kl_scale[r0 + i])
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD, row_sc)
             ce += c_val
             logits.backward(grad)
             fin.add(r0 + i, x.grad)
@@ -1506,6 +1521,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                        signature=sig)
             if posw is not None:
                 man["position_weights"] = sig["position_weights"]
+            if kl_scale is not None:
+                man["kl_mask_sha256"] = sig["kl_mask_sha256"]
             if arith:
                 man["arith"] = arith
                 if "experts" in arith:
@@ -1554,7 +1571,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     return out
 
 
-def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int, labels: int) -> None:
+def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int, labels: int,
+                  kl_mask: torch.Tensor | None = None) -> None:
     """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / label rule / file list"""
     N, S = ids.shape
     r0 = 0
@@ -1575,6 +1593,11 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         if m.get("position_weights") != mans[0].get("position_weights"):
             raise HoutError(f"{p}: position weights {m.get('position_weights')!r} differ from the first block's "
                             f"{mans[0].get('position_weights')!r} (every block of a build takes the same weights file)")
+        if (m.get("kl_mask_sha256") is not None) != (mans[0].get("kl_mask_sha256") is not None):
+            raise HoutError(f"{p}: kl_mask_sha256 presence differs from the first block (--kl-mask must match across blocks)")
+        if kl_mask is not None and m.get("kl_mask_sha256") is not None:
+            if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]]):
+                raise HoutError(f"{p}: kl_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of kl_mask")
         r0 += m["rows"]
     if r0 != N:
         raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
@@ -1634,7 +1657,8 @@ def _merge_files(out: Path, jobs: list, procs: int, done) -> None:
             raise
 
 
-def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int) -> None:
+def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
+                     kl_mask: torch.Tensor | None = None) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
@@ -1650,11 +1674,17 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
         val = mans[0].get(opt)
         if (val is not None) if opt == "position_weights" else bool(val):
             sig[opt] = man[opt] = val
+    if mans[0].get("kl_mask_sha256") is not None:
+        sig["kl_mask_sha256"] = man["kl_mask_sha256"] = (
+            _kl_mask_sha256(kl_mask)
+            if kl_mask is not None
+            else hashlib.sha256(":".join(m["kl_mask_sha256"] for m in mans).encode()).hexdigest()
+        )
     _atomic_json(out / "manifest.json", man)
 
 
 def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
-          procs: int = 1) -> Path:
+          procs: int = 1, kl_mask: torch.Tensor | None = None) -> Path:
     """Sum K finished row-block builds into ``out_dir`` in block order."""
     out = Path(out_dir)
     ids = ids.cpu().contiguous()
@@ -1664,12 +1694,12 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
         if not mp.exists():
             raise HoutError(f"{p}: not a finished statistics build (no manifest.json)")
         mans.append(json.loads(mp.read_text()))
-    _check_blocks(parts, mans, ids, text, seed, labels)
+    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask)
     out.mkdir(parents=True, exist_ok=True)
     files = {}
     _merge_files(out, [(n, parts, [m["files"][n] for m in mans]) for n in sorted(mans[0]["files"])], procs,
                  lambda n, sha: files.__setitem__(n, sha))
-    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels)
+    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels, kl_mask=kl_mask)
     log(f"hout: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
     return out
 
@@ -1697,7 +1727,8 @@ def _is_stub(fp: Path) -> bool:
 
 def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
                  works: list | None = None, consume: bool = False, poll_sec: float = 60.0,
-                 budget_min: float | None = None, stop_file=None, procs: int = 1) -> Path:
+                 budget_min: float | None = None, stop_file=None, procs: int = 1,
+                 kl_mask: torch.Tensor | None = None) -> Path:
     """Streaming merge while row blocks are still building (optionally stubbing consumed block files)."""
     out = Path(out_dir)
     parts = [Path(p) for p in parts]
@@ -1742,13 +1773,14 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, labels)
+            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask)
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
                 if fol["used"][n] != [m["files"][n] for m in mans]:
                     raise HoutError(f"{n}: merged from block files whose sha256 differ from the blocks' manifests")
-            _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed, labels)
+            _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed, labels,
+                             kl_mask=kl_mask)
             log(f"hout follow: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
             return out
         if stop_file is not None and Path(stop_file).exists():
@@ -1909,6 +1941,7 @@ def main(argv=None) -> int:
     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
+    p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     a = p.parse_args(argv)
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         p.error(f"--offload-expert-chunk {a.offload_expert_chunk}: must be >= 1")
@@ -1933,6 +1966,7 @@ def main(argv=None) -> int:
         except SiteError:
             a.sampletext_root = None
     ids, text = text_rows(a.text, a.text_legacy, a.model, a.rows, a.sampletext_root, a.row_len)
+    kl_mask, kl_src = (_load_or_infer_kl_mask(a.text, ids, model_dir=a.model) if a.kl_mask == "auto" else (None, "off"))
 
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
     if a.merge and a.follow:
@@ -1940,7 +1974,7 @@ def main(argv=None) -> int:
         try:
             merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels,
                          works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
-                         stop_file=a.stop_file, procs=a.merge_procs)
+                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask)
         except Budget as e:
             log(str(e))
             return 3
@@ -1948,7 +1982,8 @@ def main(argv=None) -> int:
     if a.follow or a.consume or a.block_work:
         p.error("--follow / --consume / --block-work need --merge")
     if a.merge:
-        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs)
+        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs,
+              kl_mask=kl_mask)
         return 0
     row0 = 0
     if a.block and a.row_range:
@@ -1970,19 +2005,21 @@ def main(argv=None) -> int:
             if not 0 <= row0 < r1 <= ids.shape[0]:
                 raise HoutError(f"--row-range {a.row_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
         ids = ids[row0:r1].contiguous()
+        kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
                      offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk)
     arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
-        f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''} -> {a.out}")
+        f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
+        f"{f', kl_mask={kl_src}' if kl_mask is not None else ''} -> {a.out}")
     budget = None if max_min is None else max_min - (_clock() - t0) / 60.0
     try:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
         build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
               row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
-              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work)
+              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask)
     except Budget as e:
         log(str(e))
         return 3

@@ -303,15 +303,15 @@ def _curve_from_probe(kl_probe: float, mse_probe: float | None = None) -> dict[s
 
 
 def _slope_from_2pt(kl_l: float, ml: float, kl_h: float, mh: float) -> float:
-    """Floor-cancelling linear KL/MSE slope from non-negative 2-point ``(low, high)`` measurements."""
+    """Floor-cancelling linear KL/MSE slope from non-negative 2-point ``(low, high)`` measurements.
+
+    Returns ``0.0`` whenever ``dkl <= 1e-15`` or ``dm <= 1e-12`` (noise floor swallowed the slope)
+    rather than falling back to ``kl_h / mh``, which would divide the chaos floor by a tiny high-bit MSE.
+    """
     dm = ml - mh
     dkl = kl_l - kl_h
     if dm > 1e-12 and dkl > 1e-15:
         return dkl / dm
-    if kl_h > 1e-15 and mh > 1e-12:
-        return kl_h / mh
-    if kl_l > 1e-15 and ml > 1e-12:
-        return kl_l / ml
     return 0.0
 
 
@@ -349,9 +349,9 @@ def _sorted_width_keys(keys) -> list[str]:
 
 
 def _combine_domain_curves(
-    domain_curves: dict[str, dict[str, dict[str, float]]], all_uids: list[str], *, max_weight: float = 0.7,
+    domain_curves: dict[str, dict[str, dict[str, float]]], all_uids: list[str], *, max_weight: float = 0.3,
 ) -> dict[str, dict[str, float]]:
-    """Combine median-normalized per-domain curves via ``max_weight*max + (1-max_weight)*mean`` (R10a)."""
+    """Combine median-normalized per-domain curves via ``max_weight*max + (1-max_weight)*mean``."""
     if not (0.0 <= max_weight <= 1.0):
         raise ValueError(f"max_weight must be in [0, 1], got {max_weight}")
     doms = sorted(domain_curves.keys())
@@ -392,6 +392,8 @@ def _resolve_probe_kls_for_domain(
     d_iso: dict[str, list[float]], d_l_iso: dict[int, float], d_map_kl: dict[int, float],
     d_sub_raw: dict[str, dict[int, float]], d_direct_raw: dict[str, float],
     group_names: tuple[str, ...], group_fn, default_mse: float,
+    grp_share_override: dict[str, float] | None = None,
+    layer_ratio_override: dict[str, float] | None = None,
 ) -> tuple[dict[str, tuple[float, float]], dict[int, float]]:
     """Resolve ``{uid: (kl_probe, rel_mse)}`` and layer gains for one domain and one probe width."""
     interp_kl = _interp_map_kl_by_regime(d_map_kl, n_layers, regimes=layer_regimes)
@@ -438,21 +440,73 @@ def _resolve_probe_kls_for_domain(
         if uid in d_direct:
             kl_probe = float(d_direct[uid])
         elif grp in interp_sub_kl:
-            if grp_unit_cnt.get((layer, grp), 0) == 1:
+            if grp_share_override is not None and uid in grp_share_override:
+                kl_probe = float(interp_sub_kl[grp][layer]) * float(grp_share_override[uid])
+            elif grp_unit_cnt.get((layer, grp), 0) == 1:
                 kl_probe = float(interp_sub_kl[grp][layer])
             elif grp_iso_sum.get((layer, grp), 0.0) > 1e-18:
                 kl_probe = float(interp_sub_kl[grp][layer]) * (max(0.0, float(iso_sq)) / grp_iso_sum[(layer, grp)])
             else:
                 kl_probe = lg.get(layer, 1.0) * float(iso_sq)
+        elif layer_ratio_override is not None and uid in layer_ratio_override:
+            kl_probe = float(interp_kl[layer]) * float(layer_ratio_override[uid])
         else:
             kl_probe = lg.get(layer, 1.0) * float(iso_sq)
         out[uid] = (kl_probe, float(rel_mse))
     return out, lg
 
 
+def _consistent_2pt_shares(
+    units_meta: list[dict],
+    d_iso_lo: dict[str, list[float]],
+    d_iso_hi: dict[str, list[float]],
+    d_l_iso_lo: dict[int, float],
+    d_l_iso_hi: dict[int, float],
+    group_fn,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute a single consistent per-unit share applied to BOTH low and high 2-point probe KLs.
+
+    Using ``iso_lo / grp_iso_sum_lo`` (falling back to ``iso_hi / grp_iso_sum_hi`` when ``lo`` sum <= 1e-18)
+    guarantees that whenever ``sub_kl_lo > sub_kl_hi``, every positive-share unit in that group has
+    ``kl_lo > kl_hi``, preventing sub-linear ``iso_sq`` drift from inverting 2-point slopes.
+    """
+    grp_sum_lo: dict[tuple[int, str], float] = {}
+    grp_sum_hi: dict[tuple[int, str], float] = {}
+    grp_cnt: dict[tuple[int, str], int] = {}
+    for um in units_meta:
+        uid, layer = um["uid"], int(um["layer"])
+        key = (layer, group_fn(uid, um.get("role")))
+        grp_sum_lo[key] = grp_sum_lo.get(key, 0.0) + max(0.0, float((d_iso_lo.get(uid) or [0.0])[0]))
+        grp_sum_hi[key] = grp_sum_hi.get(key, 0.0) + max(0.0, float((d_iso_hi.get(uid) or [0.0])[0]))
+        grp_cnt[key] = grp_cnt.get(key, 0) + 1
+
+    grp_share: dict[str, float] = {}
+    layer_ratio: dict[str, float] = {}
+    for um in units_meta:
+        uid, layer = um["uid"], int(um["layer"])
+        key = (layer, group_fn(uid, um.get("role")))
+        iso_lo = max(0.0, float((d_iso_lo.get(uid) or [0.0])[0]))
+        iso_hi = max(0.0, float((d_iso_hi.get(uid) or [0.0])[0]))
+        if grp_cnt.get(key, 0) == 1:
+            grp_share[uid] = 1.0
+        elif grp_sum_lo.get(key, 0.0) > 1e-18:
+            grp_share[uid] = iso_lo / grp_sum_lo[key]
+        elif grp_sum_hi.get(key, 0.0) > 1e-18:
+            grp_share[uid] = iso_hi / grp_sum_hi[key]
+
+        l_lo = float(d_l_iso_lo.get(layer, 0.0))
+        l_hi = float(d_l_iso_hi.get(layer, 0.0))
+        if l_lo > 1e-18:
+            layer_ratio[uid] = iso_lo / l_lo
+        elif l_hi > 1e-18:
+            layer_ratio[uid] = iso_hi / l_hi
+    return grp_share, layer_ratio
+
+
 def _finalize_optional_sections(
     doc: dict[str, Any], *, domains: list[str], domain_curves: dict, rows: int,
     route_counts: dict | None, route_rows: int | None, expert_errors: dict | None, routed_energy: dict | None,
+    kl_mask_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if len(domains) > 1:
         doc["domain_units"] = domain_curves
@@ -470,6 +524,8 @@ def _finalize_optional_sections(
         clean_re = {sec: v for sec, v in clean_re.items() if v}
         if clean_re:
             doc["routed_energy"] = clean_re
+    if kl_mask_summary is not None:
+        doc["kl_mask_summary"] = kl_mask_summary
     return doc
 
 
@@ -482,6 +538,7 @@ def _assemble_sensitivity_doc(
     expert_errors: dict[str, list[float]] | None,
     sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
     route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
+    kl_mask_summary: dict[str, Any] | None = None,
     sensitivity_format: str = "fitq-sensitivity/1",
 ) -> dict:
     """Assemble legacy 1-point ``fitq-sensitivity/1`` document from anchor maps, iso^2, and direct L0/L1 KL."""
@@ -518,6 +575,7 @@ def _assemble_sensitivity_doc(
     return _finalize_optional_sections(
         doc, domains=domains, domain_curves=domain_curves, rows=rows,
         route_counts=route_counts, route_rows=route_rows, expert_errors=expert_errors, routed_energy=routed_energy,
+        kl_mask_summary=kl_mask_summary,
     )
 
 
@@ -527,6 +585,7 @@ def _assemble_sensitivity_doc_2pt(
     layer_regimes: list[str] | None, head_curve_by_domain: dict[str, dict[str, float]] | None,
     route_counts: dict[str, dict[str, list[int]]] | None, expert_errors: dict[str, list[float]] | None,
     route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
+    kl_mask_summary: dict[str, Any] | None = None,
     sensitivity_format: str = "fitq-sensitivity/1",
 ) -> dict:
     """Assemble floor-cancelling 2-point FP32 ``fitq-sensitivity/1`` document with role-separated anchor streams."""
@@ -537,23 +596,30 @@ def _assemble_sensitivity_doc_2pt(
     all_uids = [u["uid"] for u in units_meta] + (["head"] if head_curve_by_domain else [])
 
     for d in domains:
+        d_iso_lo = probes["lo"]["unit_iso_sq_by_domain"].get(d, {})
+        d_iso_hi = probes["hi"]["unit_iso_sq_by_domain"].get(d, {})
+        d_l_iso_lo = probes["lo"]["layer_iso_sq_by_domain"].get(d, {})
+        d_l_iso_hi = probes["hi"]["layer_iso_sq_by_domain"].get(d, {})
+        grp_share, layer_ratio = _consistent_2pt_shares(
+            units_meta, d_iso_lo, d_iso_hi, d_l_iso_lo, d_l_iso_hi, _role_group_of_unit,
+        )
         res_lo, _ = _resolve_probe_kls_for_domain(
             units_meta=units_meta, n_layers=n_layers, layer_regimes=layer_regimes,
-            d_iso=probes["lo"]["unit_iso_sq_by_domain"].get(d, {}),
-            d_l_iso=probes["lo"]["layer_iso_sq_by_domain"].get(d, {}),
+            d_iso=d_iso_lo, d_l_iso=d_l_iso_lo,
             d_map_kl=probes["lo"]["layer_map_kl_by_domain"].get(d, {}),
             d_sub_raw=probes["lo"]["sublayer_map_kl_by_domain"].get(d, {}),
             d_direct_raw=probes["lo"]["direct_unit_kl_by_domain"].get(d, {}),
             group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=WIDTH_MSE["2.5"],
+            grp_share_override=grp_share, layer_ratio_override=layer_ratio,
         )
         res_hi, lg_hi = _resolve_probe_kls_for_domain(
             units_meta=units_meta, n_layers=n_layers, layer_regimes=layer_regimes,
-            d_iso=probes["hi"]["unit_iso_sq_by_domain"].get(d, {}),
-            d_l_iso=probes["hi"]["layer_iso_sq_by_domain"].get(d, {}),
+            d_iso=d_iso_hi, d_l_iso=d_l_iso_hi,
             d_map_kl=probes["hi"]["layer_map_kl_by_domain"].get(d, {}),
             d_sub_raw=probes["hi"]["sublayer_map_kl_by_domain"].get(d, {}),
             d_direct_raw=probes["hi"]["direct_unit_kl_by_domain"].get(d, {}),
             group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=WIDTH_MSE["t5"],
+            grp_share_override=grp_share, layer_ratio_override=layer_ratio,
         )
         layer_gains_by_domain[d] = lg_hi
         dc: dict[str, dict[str, float]] = {}
@@ -589,4 +655,5 @@ def _assemble_sensitivity_doc_2pt(
     return _finalize_optional_sections(
         doc, domains=domains, domain_curves=domain_curves, rows=rows,
         route_counts=route_counts, route_rows=route_rows, expert_errors=expert_errors, routed_energy=routed_energy,
+        kl_mask_summary=kl_mask_summary,
     )

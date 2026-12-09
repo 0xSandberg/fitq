@@ -1567,12 +1567,15 @@ def test_r10a_combine_domain_curves_worst_domain_blend():
     }
     # Median of a = 1.0, median of b = 2.0 -> global_scale = 1.5
     # For u_spike at w="2": norm_vals = [4.0/1.0 = 4.0, 12.0/2.0 = 6.0] -> mean=5.0, max=6.0
-    # Default max_weight=0.7 -> blend = 0.7*6.0 + 0.3*5.0 = 5.7 -> * 1.5 = 8.55
+    # Default max_weight=0.3 -> blend = 0.3*6.0 + 0.7*5.0 = 5.3 -> * 1.5 = 7.95
+    # Explicit max_weight=0.7 -> blend = 0.7*6.0 + 0.3*5.0 = 5.7 -> * 1.5 = 8.55
     out_blend = _combine_domain_curves(doms, ["u_flat", "u_spike"])
+    out_blend70 = _combine_domain_curves(doms, ["u_flat", "u_spike"], max_weight=0.7)
     out_mean = _combine_domain_curves(doms, ["u_flat", "u_spike"], max_weight=0.0)
-    assert out_blend["u_spike"]["2"] == pytest.approx(8.55, rel=1e-6)
+    assert out_blend["u_spike"]["2"] == pytest.approx(7.95, rel=1e-6)
+    assert out_blend70["u_spike"]["2"] == pytest.approx(8.55, rel=1e-6)
     assert out_mean["u_spike"]["2"] == pytest.approx(7.50, rel=1e-6)
-    assert out_blend["u_spike"]["2"] > out_mean["u_spike"]["2"]
+    assert out_blend70["u_spike"]["2"] > out_blend["u_spike"]["2"] > out_mean["u_spike"]["2"]
     with pytest.raises(ValueError):
         _combine_domain_curves(doms, ["u_flat"], max_weight=1.5)
 

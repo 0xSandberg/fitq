@@ -78,6 +78,14 @@ from fitq.convert.runner import (
     vram_budget_bytes as _vram_budget_bytes,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.text.kl_mask import (
+    effective_window_thresholds as _effective_window_thresholds,
+    infer_kl_mask_from_tokens as _infer_kl_mask_from_tokens,
+    kl_mask_sha256 as _kl_mask_sha256,
+    load_or_infer_kl_mask as _load_or_infer_kl_mask,
+    select_chat_window_start as _select_chat_window_start,
+    summarize_kl_mask as _summarize_kl_mask,
+)
 from fitq.text.schema import (
     extract_row_domains as _extract_row_domains,
     stratified_row_indices as _stratified_row_indices,
@@ -266,9 +274,14 @@ class _AdaptiveRoutingStopper:
 
 def _load_calib_tokens_stratified_plan(
     text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
-    *, route_rows: int | None = None,
-) -> tuple[torch.Tensor, list[str], list[int], torch.Tensor | None, list[str], list[int]]:
-    """Load stratified KL token IDs ``[B, S]`` plus strictly disjoint extra routing rows up to ``route_rows``."""
+    *, route_rows: int | None = None, model_dir: Path | str | None = None,
+    tokenizer: Any = None, return_kl_mask: bool = False,
+):
+    """Load stratified KL token IDs ``[B, S]`` plus strictly disjoint extra routing rows up to ``route_rows``.
+
+    When ``kl_mask.pt`` is present (or inferred via ``tokenizer``/``model_dir``), prefers rows with sufficient
+    scored tokens and shifts ``max_tokens`` windows around the first assistant span when the prefix is prompt-only.
+    """
     p = Path(text_dir)
     man: dict | None = None
     if p.is_file():
@@ -282,7 +295,7 @@ def _load_calib_tokens_stratified_plan(
                 man = None
     elif (p / "manifest.json").is_file():
         man = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
-        first = next(iter(man.get("files") or {}), None)
+        first = next((k for k in (man.get("files") or {}) if k != "kl_mask.pt"), None)
         if first is None or not (p / first).is_file():
             raise AutoSensitivityError(f"--text {text_dir}: manifest lists no readable token file")
         tok_path = p / first
@@ -295,15 +308,38 @@ def _load_calib_tokens_stratified_plan(
     if not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.numel() == 0:
         raise AutoSensitivityError(f"--text {tok_path}: expected non-empty 2D int token tensor")
     ids = ids.to(torch.int64)
-    n_total = int(ids.shape[0])
+    n_total, full_seq = int(ids.shape[0]), int(ids.shape[1])
     n_pool = min(n_total, int(man["base_rows"])) if (isinstance(man, dict) and isinstance(man.get("base_rows"), int) and man["base_rows"] > 0) else n_total
     raw_unb = man.get("row_is_unbroken") if isinstance(man, dict) else None
+    raw_sds = man.get("row_sub_domains") if isinstance(man, dict) else None
+
+    full_kl_mask, kl_mask_source = _load_or_infer_kl_mask(
+        p if p.is_dir() else None, ids, model_dir=model_dir, tokenizer=tokenizer,
+    )
+    seq = max(2, min(int(max_tokens), full_seq))
+    min_pref, _ = _effective_window_thresholds(seq)
+    kl_ok = (
+        [int(full_kl_mask[i].sum().item()) >= min_pref for i in range(n_pool)]
+        if full_kl_mask is not None
+        else None
+    )
 
     all_domains = _extract_row_domains(man, n_pool)
     row_unb = [bool(x) for x in raw_unb[:n_pool]] if (isinstance(raw_unb, list) and len(raw_unb) >= n_pool) else None
-    chosen = _stratified_row_indices(all_domains, max_rows=max_rows, is_unbroken=row_unb)
-    seq = max(2, int(max_tokens))
-    sel_ids, sel_domains = ids[chosen, :seq].contiguous(), [all_domains[i] for i in chosen]
+    row_sds = list(raw_sds[:n_pool]) if (isinstance(raw_sds, list) and len(raw_sds) >= n_pool) else None
+    chosen = _stratified_row_indices(
+        all_domains, max_rows=max_rows, is_unbroken=row_unb, sub_domains=row_sds, kl_mask_ok=kl_ok,
+    )
+    sel_domains = [all_domains[i] for i in chosen]
+    if full_kl_mask is not None and full_seq > seq:
+        starts = [_select_chat_window_start(full_kl_mask[i], seq) for i in chosen]
+        sel_ids = torch.stack([ids[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0).contiguous()
+        sel_kl_mask: torch.Tensor | None = torch.stack(
+            [full_kl_mask[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0
+        ).contiguous()
+    else:
+        sel_ids = ids[chosen, :seq].contiguous()
+        sel_kl_mask = full_kl_mask[chosen, :seq].contiguous() if full_kl_mask is not None else None
 
     extra_ids: torch.Tensor | None = None
     extra_domains: list[str] = []
@@ -311,7 +347,9 @@ def _load_calib_tokens_stratified_plan(
     target_route = int(route_rows) if route_rows is not None else len(chosen)
     if target_route > len(chosen):
         kl_set = set(chosen)
-        chosen_base_route = _stratified_row_indices(all_domains, max_rows=min(target_route, n_pool), is_unbroken=row_unb)
+        chosen_base_route = _stratified_row_indices(
+            all_domains, max_rows=min(target_route, n_pool), is_unbroken=row_unb, sub_domains=row_sds, kl_mask_ok=kl_ok,
+        )
         if chosen_base_route[: len(chosen)] != chosen:
             raise AutoSensitivityError("internal error: stratified route prefix mismatch against KL row selection")
         extra_base = [i for i in chosen_base_route if i not in kl_set]
@@ -332,6 +370,8 @@ def _load_calib_tokens_stratified_plan(
             raise AutoSensitivityError("internal error: extra routing row indices overlap KL rows or contain duplicates")
         if extra_indices:
             extra_ids = ids[extra_indices, :seq].contiguous()
+    if return_kl_mask:
+        return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices, sel_kl_mask, kl_mask_source
     return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices
 
 
@@ -347,27 +387,53 @@ def _match_unit_params(layer_mod, layer_idx: int, layer_pfx: str, u: automap.All
 def _stream_kl_batched(
     arch, h_ref_norm_cpu: torch.Tensor, W_ref_dev: torch.Tensor, targets: list[torch.Tensor],
     dev: torch.device, dtype: torch.dtype, *, mode: str, chunk_tokens: int = DEFAULT_KL_CHUNK_TOKENS,
-    head_u=None,
+    head_u=None, kl_mask: torch.Tensor | None = None,
 ) -> list[list[float]]:
-    """Per-row KL for K perturbed hidden states (``mode='hidden'``) or head weights (``mode='head'``)."""
+    """Per-row KL for K perturbed hidden states (``mode='hidden'``) or head weights (``mode='head'``).
+
+    When ``kl_mask`` (token-aligned ``bool[B, S]``) is provided, follows ``fitq/eval.py`` causal next-token
+    alignment: hidden state ``h[r, t]`` predicts ``ids[r, t + 1]``, so position ``t in [0, S - 1)`` is scored
+    iff ``kl_mask[r, t + 1]`` is True. Computes ``arch.logits`` ONLY on selected positions; rows with 0 True
+    prediction positions fall back safely to all ``S - 1`` positions (never dividing by zero).
+    """
     K = len(targets)
     if K == 0:
         return []
     B, S = int(h_ref_norm_cpu.shape[0]), int(h_ref_norm_cpu.shape[1])
-    step, inv_s = max(1, int(chunk_tokens)), 1.0 / float(max(1, S))
+    if kl_mask is not None and (kl_mask.ndim != 2 or int(kl_mask.shape[0]) != B or int(kl_mask.shape[1]) != S):
+        raise AutoSensitivityError(f"kl_mask shape {tuple(kl_mask.shape)} != expected {(B, S)}")
+    step = max(1, int(chunk_tokens))
     out: list[list[float]] = [[] for _ in range(K)]
     for r in range(B):
         accs = torch.zeros(K, dtype=torch.float64, device=dev)
-        for t0 in range(0, S, step):
-            t1 = min(S, t0 + step)
-            hr = h_ref_norm_cpu[r : r + 1, t0:t1].to(dev, dtype)
+        if kl_mask is None:
+            inv_s = 1.0 / float(max(1, S))
+            slices: list[tuple[int, int] | torch.Tensor] = [(t0, min(S, t0 + step)) for t0 in range(0, S, step)]
+        else:
+            pos_mask = kl_mask[r, 1:].bool() if S > 1 else kl_mask[r, :1].bool()
+            active_idx = torch.nonzero(pos_mask, as_tuple=False).squeeze(-1)
+            if active_idx.numel() == 0:
+                active_idx = torch.arange(max(1, S - 1), dtype=torch.int64)
+            n_scored = int(active_idx.numel())
+            inv_s = 1.0 / float(n_scored)
+            slices = [active_idx[c0 : min(n_scored, c0 + step)] for c0 in range(0, n_scored, step)]
+        for sl in slices:
+            hr = (
+                h_ref_norm_cpu[r : r + 1, sl[0] : sl[1]].to(dev, dtype)
+                if isinstance(sl, tuple)
+                else h_ref_norm_cpu[r : r + 1].index_select(1, sl).to(dev, dtype)
+            )
             if head_u is not None:
                 hr = quantize_activation_a8_orig_basis(hr, head_u)
             lp0 = F.log_softmax(arch.logits(hr, W_ref_dev).float(), dim=-1)
             p0 = lp0.exp()
             for k, tgt in enumerate(targets):
                 if mode == "hidden":
-                    hq = tgt[r : r + 1, t0:t1].to(dev, dtype)
+                    hq = (
+                        tgt[r : r + 1, sl[0] : sl[1]].to(dev, dtype)
+                        if isinstance(sl, tuple)
+                        else tgt[r : r + 1].index_select(1, sl).to(dev, dtype)
+                    )
                     if head_u is not None:
                         hq = quantize_activation_a8_orig_basis(hq, head_u)
                     lq = arch.logits(hq, W_ref_dev)
@@ -759,7 +825,7 @@ def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int) -> int:
 def _clean_cache_sig(
     model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
     dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
-    sensitivity_mode: str = "1pt-legacy", seed: int = 0,
+    sensitivity_mode: str = "1pt-legacy", seed: int = 0, kl_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     cfg_p = model_path / "config.json"
     ids_c = ids.detach().cpu().contiguous()
@@ -773,6 +839,8 @@ def _clean_cache_sig(
         "schedule": [[int(l), int(p)] for l, p in sched],
         "dtype": str(dtype), "is_moe": bool(is_moe), "n_experts": int(n_experts),
     }
+    if kl_mask is not None:
+        sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
     if sensitivity_mode != "1pt-legacy":
         sig["sensitivity_mode"] = str(sensitivity_mode)
         sig["a8_seed"] = int(seed)
@@ -986,6 +1054,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             head_curve_by_domain=head_curve, route_counts=route_counts,
             expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
             routed_energy=routed_energy if has_re else None,
+            kl_mask_summary=ref.get("kl_mask_summary"),
         ))
     ps = probes_merged["legacy"]
     has_sub = any(bool(ps["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
@@ -997,6 +1066,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         layer_regimes=ref.get("layer_regimes"), head_curve_by_domain=head_curve, route_counts=route_counts,
         expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps["sublayer_map_kl_by_domain"] if has_sub else None,
         route_rows=ref.get("route_rows"), routed_energy=routed_energy if has_re else None,
+        kl_mask_summary=ref.get("kl_mask_summary"),
     ))
 
 
@@ -1053,10 +1123,13 @@ def run_auto_sensitivity(
     is_adaptive_route = bool(is_moe and n_experts > 0 and _is_auto_route_rows(route_rows))
     resolved_route_rows = _resolve_route_rows(route_rows, base_rows=int(max_rows), n_experts=(n_experts if is_moe else 0), top_k=top_k)
     route_ceiling = auto_route_rows_ceiling(n_experts, top_k, base_rows=int(max_rows)) if is_adaptive_route else resolved_route_rows
-    ids, row_domains, _kl_idxs, all_extra_ids, all_extra_domains, _extra_idxs = _load_calib_tokens_stratified_plan(
-        text_path, max_rows=max_rows, max_tokens=max_tokens, route_rows=(route_ceiling if (is_moe and n_experts > 0) else None),
+    ids, row_domains, _kl_idxs, all_extra_ids, all_extra_domains, _extra_idxs, kl_mask, kl_mask_source = _load_calib_tokens_stratified_plan(
+        text_path, max_rows=max_rows, max_tokens=max_tokens,
+        route_rows=(route_ceiling if (is_moe and n_experts > 0) else None),
+        model_dir=model_path, return_kl_mask=True,
     )
     B, S = int(ids.shape[0]), int(ids.shape[1])
+    kl_mask_summary = _summarize_kl_mask(kl_mask, row_domains, S, source=kl_mask_source)
     init_extra_n = min(len(all_extra_domains), max(0, resolved_route_rows - B)) if all_extra_ids is not None else 0
     extra_route_ids = all_extra_ids[:init_extra_n] if (all_extra_ids is not None and init_extra_n > 0) else None
     extra_route_domains = all_extra_domains[:init_extra_n] if init_extra_n > 0 else []
@@ -1102,7 +1175,7 @@ def run_auto_sensitivity(
             raise AutoSensitivityError("--clean-only requires --clean-cache DIR")
         clean_sig = _clean_cache_sig(
             model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts,
-            route_rows=sig_route_rows, sensitivity_mode=sensitivity_mode, seed=seed,
+            route_rows=sig_route_rows, sensitivity_mode=sensitivity_mode, seed=seed, kl_mask=kl_mask,
         )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
@@ -1709,7 +1782,8 @@ def run_auto_sensitivity(
         head_u = head_a8_rht(int(W_head_dev.shape[1]), seed, dev) if (use_a8 and W_head_dev is not None) else None
         if final_eval_items and W_head_dev is not None:
             kl_batches = _stream_kl_batched(
-                arch, h_final_norm_cpu, W_head_dev, [it[3] for it in final_eval_items], dev, dtype, mode="hidden", head_u=head_u,
+                arch, h_final_norm_cpu, W_head_dev, [it[3] for it in final_eval_items], dev, dtype,
+                mode="hidden", head_u=head_u, kl_mask=kl_mask,
             )
             for (pt, kind, key, _hn, also_submap), kl_rows in zip(final_eval_items, kl_batches):
                 ps = probes[pt]
@@ -1732,13 +1806,17 @@ def run_auto_sensitivity(
             if dev.type != "cuda" or _vram_budget_bytes(dev, reserve_gib=3.0) >= 3 * head_bytes:
                 W_qs = [_rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
                         for b_h, off_h in ((6, 0), (8, 101))]
-                kl6_rows, kl8_rows = _stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u)
+                kl6_rows, kl8_rows = _stream_kl_batched(
+                    arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u, kl_mask=kl_mask,
+                )
                 del W_qs
             else:
                 res_h = []
                 for b_h, off_h in ((6, 0), (8, 101)):
                     W_q = _rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
-                    res_h.append(_stream_kl_batched(arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u)[0])
+                    res_h.append(_stream_kl_batched(
+                        arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u, kl_mask=kl_mask,
+                    )[0])
                     del W_q
                     _free_mem(dev)
                 kl6_rows, kl8_rows = res_h
@@ -1778,6 +1856,7 @@ def run_auto_sensitivity(
             "units_meta": units_meta, "head_curve_by_domain": head_curve_by_domain,
             "route_counts": route_counts or None, "expert_errors": expert_errors or None,
             "routed_energy": routed_energy if has_routed_energy else None,
+            "kl_mask_summary": kl_mask_summary,
         }
         if is_2pt:
             shard_doc["probe_pair"] = probe_pair
@@ -1793,6 +1872,7 @@ def run_auto_sensitivity(
             head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
             expert_errors=expert_errors or None, route_rows=eff_route_rows,
             routed_energy=routed_energy if has_routed_energy else None,
+            kl_mask_summary=kl_mask_summary,
         ))
     ps_leg = probes["legacy"]
     has_sub_maps = any(bool(ps_leg["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
@@ -1804,6 +1884,7 @@ def run_auto_sensitivity(
         head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
         expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps_leg["sublayer_map_kl_by_domain"] if has_sub_maps else None,
         route_rows=eff_route_rows, routed_energy=routed_energy if has_routed_energy else None,
+        kl_mask_summary=kl_mask_summary,
     ))
 
 

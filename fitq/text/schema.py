@@ -262,22 +262,62 @@ def stratified_row_indices(
     max_rows: int,
     *,
     is_unbroken: list[bool] | None = None,
+    sub_domains: list[str | None] | None = None,
+    kl_mask_ok: list[bool] | None = None,
 ) -> list[int]:
-    """Select up to ``max_rows`` row indices balanced round-robin across all domains.
+    """Select up to ``max_rows`` row indices balanced round-robin across all domains (and sub-domains).
 
-    When ``is_unbroken`` metadata is available, prioritizes unbroken single-document rows ahead of
-    stitched rows within each domain so hybrid linear-attention/SSM sensitivity avoids corrupted states.
+    Within each domain (or sub-domain when ``sub_domains`` has >= 2 distinct groups), prioritizes rows with
+    sufficient valid KL-mask tokens (``kl_mask_ok``) and unbroken single-document rows (``is_unbroken``)
+    ahead of fallback rows while preserving deterministic prefix-consistency across any ``max_rows``.
     """
     n = len(domains)
     if n == 0 or int(max_rows) <= 0:
         return []
     target = min(max(1, int(max_rows)), n)
+    has_unb = is_unbroken is not None and len(is_unbroken) >= n
+    has_kl = kl_mask_ok is not None and len(kl_mask_ok) >= n
+    has_sd = sub_domains is not None and len(sub_domains) >= n
+
+    def _order_group(idxs: list[int]) -> list[int]:
+        if not has_kl and not has_unb:
+            return idxs
+        return sorted(
+            idxs,
+            key=lambda i: (
+                (0 if kl_mask_ok[i] else 1) if has_kl else 0,
+                (0 if is_unbroken[i] else 1) if has_unb else 0,
+            ),
+        )
+
     by_dom: dict[str, list[int]] = {}
     for idx, dom in enumerate(domains):
         by_dom.setdefault(dom, []).append(idx)
-    if is_unbroken is not None and len(is_unbroken) >= n:
-        for dom, idxs in by_dom.items():
-            by_dom[dom] = [i for i in idxs if is_unbroken[i]] + [i for i in idxs if not is_unbroken[i]]
+    for dom, idxs in by_dom.items():
+        if has_sd:
+            sd_groups: dict[str, list[int]] = {}
+            for i in idxs:
+                raw_sd = sub_domains[i]
+                key = raw_sd if (isinstance(raw_sd, str) and raw_sd) else ""
+                sd_groups.setdefault(key, []).append(i)
+            if len({k for k in sd_groups if k}) >= 2:
+                sd_keys = sorted(sd_groups.keys())
+                for k in sd_keys:
+                    sd_groups[k] = _order_group(sd_groups[k])
+                merged: list[int] = []
+                sd_pos = 0
+                while True:
+                    progressed = False
+                    for k in sd_keys:
+                        if sd_pos < len(sd_groups[k]):
+                            merged.append(sd_groups[k][sd_pos])
+                            progressed = True
+                    if not progressed:
+                        break
+                    sd_pos += 1
+                by_dom[dom] = merged
+                continue
+        by_dom[dom] = _order_group(idxs)
     dom_order = sorted(by_dom.keys())
     selected: list[int] = []
     pos = {d: 0 for d in dom_order}

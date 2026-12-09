@@ -517,7 +517,10 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
         tokenizer=tok,
     )
     assert res["manifest"]["rows"] == 2
-    assert len(tok.captured) >= 2
+    # Initial full-document renders precede prefix span-probing calls from find_assistant_token_spans()
+    full_captured = tok.captured[: len(rich_records)]
+    assert len(full_captured) == len(rich_records)
+    assert all(isinstance(tools, list) and len(tools) >= 1 for _, tools in tok.captured)
 
     def _assert_captured_tool_keys(captured_pairs: list[tuple[list[dict[str, Any]], list[dict[str, Any]] | None]]) -> None:
         assert len(captured_pairs) > 0
@@ -532,7 +535,7 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
                 assert tm.get("tool_call_id") in ids_seen, "missing tool_call_id"
                 assert isinstance(tm.get("name"), str) and tm["name"].strip(), "missing tool name"
 
-    _assert_captured_tool_keys(tok.captured)
+    _assert_captured_tool_keys(full_captured)
 
     # 3. Planted-fault RED controls: dropping any of tools / tool_calls / tool_call_id / name MUST fail!
     bad_no_tools = [(tok.captured[0][0], None)]
