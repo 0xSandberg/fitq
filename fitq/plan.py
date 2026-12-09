@@ -475,6 +475,23 @@ def resolve_model_dir(spec: str | Path, *, headers_only: bool = False) -> Path:
     return p
 
 
+def _linear_attention_advisory(model_dir: Path, model_settings: str | None) -> str | None:
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    st = None
+    try:
+        from fitq.convert.settings import for_model
+        st = for_model(model_dir, model_settings)
+    except Exception:
+        pass
+    return mem.linear_attention_dependency_warning(st, cfg)
+
+
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
@@ -489,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(menu, indent=2))
             else:
                 print(format_context_menu(menu))
+            if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
+                print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
             return 0
         plan = compute_plan(model_dir, opts)
         if a.write_map:
@@ -500,6 +519,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
     else:
         print(format_plan_table(plan))
+    if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
+        print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
     return 0
 
 

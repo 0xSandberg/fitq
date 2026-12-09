@@ -110,11 +110,13 @@ def _rotated_standin_3d(
     if out_dev.type == "cuda":
         need_b = int(W3.numel()) * int(W3.element_size())
         try:
-            free_b, _ = torch.cuda.mem_get_info(out_dev)
-            if free_b < need_b + (6 << 30):
+            free_b, total_b = torch.cuda.mem_get_info(out_dev)
+            flush_res_b = min(6 << 30, int(total_b * 0.12)) if total_b > 0 else (6 << 30)
+            fallback_res_b = min(4 << 30, int(total_b * 0.08)) if total_b > 0 else (4 << 30)
+            if free_b < need_b + flush_res_b:
                 torch.cuda.empty_cache()
                 free_b, _ = torch.cuda.mem_get_info(out_dev)
-            if free_b < need_b + (4 << 30):
+            if free_b < need_b + fallback_res_b:
                 out_storage_dev = torch.device("cpu")
         except Exception:
             pass

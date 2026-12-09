@@ -37,6 +37,7 @@ from fitq.budget import automap, rules
 from fitq.budget.memory import (
     estimate_hout_segment as _estimate_hout_segment,
     hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
+    linear_attention_dependency_warning as _linear_attention_dependency_warning,
     select_hout_row_chunk as _select_hout_row_chunk,
 )
 from fitq.budget.solver import (
@@ -928,6 +929,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else:
             q_hdr = f"quality=max (default — highest quality: sensitivity allocation + two-sided Hessians + {eff_str}"
         print(f"[fitq quantize] {q_hdr}; pass --quality standard or --quality fast for quicker runs)", file=sys.stderr, flush=True)
+    if (la_warn := _linear_attention_dependency_warning(st, info.get("config"))):
+        print(f"[fitq quantize] {la_warn}", file=sys.stderr, flush=True)
     return plan, auto_map_doc
 
 

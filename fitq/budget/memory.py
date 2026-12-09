@@ -21,6 +21,7 @@ Key invariants:
 """
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -369,11 +370,84 @@ def kv_caches_gib(
     return tot / float(GIB), rows
 
 
+_LINEAR_ATTN_CONFIG_KEYS: tuple[str, ...] = (
+    "linear_num_value_heads",
+    "linear_key_head_dim",
+    "linear_value_head_dim",
+    "linear_conv_kernel_dim",
+)
+_SSM_CONFIG_KEYS: tuple[str, ...] = (
+    "state_size",
+    "ssm_state_size",
+    "d_state",
+    "mamba_d_inner",
+    "ssm_d_inner",
+)
+
+
 def _is_recurrent_layer_type(lt: Any, extra_types: frozenset[str] = frozenset()) -> bool:
     s = str(lt).lower()
     if s in extra_types:
         return True
-    return any(tok in s for tok in ("linear", "recurrent", "ssm", "mamba", "deltanet"))
+    return any(tok in s for tok in ("linear", "recurrent", "ssm", "mamba", "deltanet", "kda"))
+
+
+def _module_spec_present(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def has_linear_attention_layers(st: Any = None, cfg_json: dict | None = None) -> bool:
+    """Return True if declarative model settings or ``config.json`` indicate linear-attention/DeltaNet/KDA/Mamba layers."""
+    mem = (getattr(st, "memory", None) if st is not None else None) or {}
+    extra_rec_lt = frozenset(str(x).lower() for x in (mem.get("recurrent_layer_types") or ()))
+
+    if isinstance(cfg_json, dict):
+        tc_key = (getattr(st, "arch", None) or {}).get("text_config") if st is not None else None
+        if tc_key and isinstance(cfg_json.get(tc_key), dict):
+            tc = cfg_json[tc_key]
+        else:
+            tc = next(
+                (cfg_json[k] for k in ("text_config", "llm_config", "language_config") if isinstance(cfg_json.get(k), dict)),
+                cfg_json,
+            )
+        if isinstance(tc, dict):
+            ltypes = tc.get("layer_types")
+            if isinstance(ltypes, list) and ltypes:
+                return any(_is_recurrent_layer_type(lt, extra_rec_lt) for lt in ltypes)
+            if any(tc.get(k) is not None for k in (*_LINEAR_ATTN_CONFIG_KEYS, *_SSM_CONFIG_KEYS)):
+                return True
+
+    if st is not None:
+        arch_lt = (getattr(st, "arch", None) or {}).get("layer_types") or {}
+        if any(_is_recurrent_layer_type(k, extra_rec_lt) for k in arch_lt):
+            return True
+        if extra_rec_lt:
+            return True
+    return False
+
+
+def linear_attention_dependency_warning(st: Any = None, cfg_json: dict | None = None) -> str | None:
+    """Return a 1-paragraph advisory if a linear-attention/SSM model is missing ``fla`` or ``causal_conv1d``."""
+    if not has_linear_attention_layers(st=st, cfg_json=cfg_json):
+        return None
+    missing: list[str] = []
+    if not _module_spec_present("fla"):
+        missing.append("flash-linear-attention")
+    if not _module_spec_present("causal_conv1d"):
+        missing.append("causal-conv1d")
+    if not missing:
+        return None
+    missing_str = " and ".join(missing)
+    return (
+        f"Advisory: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers, "
+        f"and optional fast-kernel package(s) ({missing_str}) are not installed. "
+        f"Conversion still works via PyTorch's reference fallback, which is ~5x-15x slower during "
+        f"sensitivity probing and activation capture. For fast conversion, install: "
+        f"pip install flash-linear-attention causal-conv1d"
+    )
 
 
 def _estimate_recurrent_state_gib_per_seq(
@@ -390,9 +464,7 @@ def _estimate_recurrent_state_gib_per_seq(
     has_linear_attn_keys = any(
         tc.get(k) is not None for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim")
     )
-    has_ssm_keys = any(
-        tc.get(k) is not None for k in ("state_size", "ssm_state_size", "d_state", "mamba_d_inner", "ssm_d_inner")
-    )
+    has_ssm_keys = any(tc.get(k) is not None for k in _SSM_CONFIG_KEYS)
     if layer_types:
         n_lin = sum(1 for lt in layer_types if _is_recurrent_layer_type(lt, extra_lt))
     elif has_linear_attn_keys or has_ssm_keys:

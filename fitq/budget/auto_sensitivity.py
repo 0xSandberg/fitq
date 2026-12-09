@@ -71,6 +71,7 @@ from fitq.convert.runner import (
     free_cuda_mem as _runner_free_cuda_mem,
     looped_vram_reserve_gib as _looped_vram_reserve_gib,
     ple_ctx as _runner_ple_ctx,
+    proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
     resolve_unit_params,
     run_app as _run_app,
     same_device as _same_device,
@@ -456,8 +457,9 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
 
 def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
     tot_b = sum(int(p.numel()) * int(p.element_size()) for p in params)
-    # Require >= 2x tensor bytes + 8 GiB headroom so _rotated_standin_3d + forward never OOM on 512-expert layers.
-    if dev.type == "cuda" and (2 * tot_b) <= _vram_budget_bytes(dev, reserve_gib=8.0):
+    # Require >= 2x tensor bytes + proportional headroom (capped at 8 GiB) so _rotated_standin_3d + forward never OOM on 512-expert layers.
+    res_gib = _proportional_vram_reserve_gib(dev, max_gib=8.0, frac=0.15)
+    if dev.type == "cuda" and (2 * tot_b) <= _vram_budget_bytes(dev, reserve_gib=res_gib):
         return [p.data.detach().clone() for p in params]
     return [p.data.detach().cpu().clone() for p in params]
 
@@ -564,7 +566,7 @@ class _TensorSpillStore:
             self.vram_dev is not None
             and _same_device(t.device, self.vram_dev)
             and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=8.0))
+            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=_proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)))
         )
         if can_vram:
             self._vram[key] = t.detach().clone()
@@ -1081,7 +1083,11 @@ def run_auto_sensitivity(
         prefetcher = _LayerPrefetcher(
             arch, dev=dev, raw_cache_cap_bytes=raw_cache_cap,
             priority_layers={l for l, apps in apps_of.items() if len(apps) > 1},
-            vram_reserve_gib=_looped_vram_reserve_gib(dev) if is_looped else 18.0,
+            vram_reserve_gib=(
+                _looped_vram_reserve_gib(dev)
+                if is_looped
+                else _proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35)
+            ),
         )
         tok_target = (16384 if (fb := _vram_budget_bytes(dev, reserve_gib=4.0)) >= (32 << 30) else (8192 if fb >= (16 << 30) else 4096)) if dev.type == "cuda" else 4096
         row_bs = max(1, min(B, tok_target // max(1, S)))

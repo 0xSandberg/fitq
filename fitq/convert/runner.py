@@ -107,6 +107,20 @@ def looped_vram_reserve_gib(dev: torch.device) -> float:
     return min(18.0, total_gib * 0.40)
 
 
+def proportional_vram_reserve_gib(dev: torch.device | None, max_gib: float = 8.0, frac: float = 0.15) -> float:
+    """Proportional CUDA VRAM reserve (GiB), capped at ``max_gib`` (scales down on 12-24 GiB GPUs, stays capped on 64-80 GiB)."""
+    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        return float(max_gib)
+    try:
+        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        total_gib = float(total_vram) / float(1 << 30)
+    except Exception:
+        return float(max_gib)
+    if total_gib <= 0.0:
+        return float(max_gib)
+    return min(float(max_gib), total_gib * float(frac))
+
+
 def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     """Available CUDA VRAM above headroom reserve (0 on CPU or unavailable CUDA)."""
     if dev.type != "cuda" or not torch.cuda.is_available():
