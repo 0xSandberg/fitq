@@ -381,7 +381,7 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     res_fast = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_fast", device="cpu", max_rows=4, max_tokens=8)
     doc_fast = res_fast["document"]
 
-    # Default 2pt-a8: 4 layers x 7 params x 2 probe points (lo+hi, 1x each, NEVER 2x!) + 2 lm_head = 58 exact calls!
+    # Default 2pt-fp32: 4 layers x 7 params x 2 probe points (lo+hi, 1x each, NEVER 2x!) + 2 lm_head = 58 exact calls!
     assert standin_calls[0] == 58, f"expected 58 standin calls (2pt 1x/param/pt + 2 head), got {standin_calls[0]}"
     # Prefetcher called read_layer and fed raw to build_layer for layers 1, 2, 3!
     assert raw_fast[0] >= 3 and len(read_fast) >= 3, (raw_fast, read_fast)

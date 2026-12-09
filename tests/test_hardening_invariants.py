@@ -7,8 +7,9 @@ Covers four release-hardening invariant groups without self-proving mocks:
   - Group B: All registered model profiles (``fitq/format/models/*.json``) plus extreme synthetic shapes
     across a ``{12, 24, 48, 64, 80} GiB`` GPU VRAM matrix through ``hout.segment_plan``,
     ``memory.estimate_conversion_resources``, ``plan.compute_plan``, and proportional VRAM reserves.
-  - Group C: High-bitrate tail physics on ``probe_math._curve_from_2pt`` and deep 20-layer SwiGLU sensitivity
-    stability (no A8 round()-induced phase-flip collapse or KL(t5) inflation).
+  - Group C: High-bitrate tail physics, strict convexity in bits, exact sunk-chaos-floor cancellation on
+    ``probe_math._curve_from_2pt``, and deep 20-layer SwiGLU sensitivity stability (no A8 round()-induced
+    phase-flip collapse or KL(t5) inflation).
   - Group D: Multi-shard + forced-disk-spill (``FITQ_SENS_STREAM_RAM_CAP_BYTES=0``) bit-exact parity through
     ``run_auto_sensitivity`` + ``merge_shards``, plus planted-fault mismatch controls.
 """
@@ -30,7 +31,7 @@ from safetensors.torch import save_file
 
 from fitq import plan as plan_mod
 from fitq.budget import auto_sensitivity, automap, memory as mem, probe_math
-from fitq.budget.rules import WIDTH_ORDER
+from fitq.budget.rules import WIDTH_BITS, WIDTH_ORDER
 from fitq.convert import ckpt as fq_ckpt, hout, runner, settings as fq_settings
 from fitq.convert.arch import load_arch
 
@@ -357,7 +358,7 @@ def test_group_a_run_auto_sensitivity_cleans_all_temp_dirs(tmp_path: Path, monke
     # Force disk spill so .sens_spill_* is actively created during the run and must be cleaned up on exit
     monkeypatch.setenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", "0")
     res = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-a8",
+        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
     )
     assert Path(res["path"]).is_file()
     assert len(res["document"]["units"]) > 0
@@ -510,7 +511,7 @@ def test_group_b_all_profiles_and_extreme_shapes_vram_matrix(tmp_path: Path, mon
             "tp_safe": 1,
             "alloc": "fast",
             "sensitivity": None,
-            "sensitivity_mode": "2pt-a8",
+            "sensitivity_mode": "2pt-fp32",
             "probe_pair": "t2p5_t5",
             "quality": "max",
             "quality_explicit": True,
@@ -606,7 +607,7 @@ def test_group_c2_deep_20layer_stack_no_phase_flip_collapse(tmp_path: Path):
     out_dir = tmp_path / "sens_20l"
 
     res = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-a8",
+        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
     )
     doc = res["document"]
 
@@ -662,6 +663,52 @@ def test_group_c2_deep_20layer_stack_no_phase_flip_collapse(tmp_path: Path):
     assert not bad_inflation, f"L0 KL(t5) inflated > 5x over smooth KL on 20-layer stack: {bad_inflation}"
 
 
+def test_group_c3_curve_strict_convexity_in_bits():
+    """Marginal dKL/dbit must be strictly decreasing across 2 -> 2.5 -> 3 -> 3.5 -> 4 -> t5 -> t6 -> 8."""
+    cases = (
+        ("early_moe_gamma_025", 0.04739, 0.0352, 0.02015, 0.00115),
+        ("dense_linear", 0.035, 0.0352, 0.00115, 0.00115),
+        ("late_cliff", 0.080, 0.0352, 0.0010, 0.00115),
+        ("attn_t3_t5", 0.012, 0.0191, 0.0008, 0.00115),
+        ("flat_fallback", 0.001005, 0.0352, 0.001000, 0.00115),
+    )
+    for label, kl_lo, m_lo, kl_hi, m_hi in cases:
+        curve, _ = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
+        marginals = [
+            (curve[w0] - curve[w1]) / (WIDTH_BITS[w1] - WIDTH_BITS[w0])
+            for w0, w1 in zip(WIDTH_ORDER, WIDTH_ORDER[1:])
+        ]
+        assert all(m > 0.0 for m in marginals), f"{label}: non-positive marginal dKL/dbit: {marginals}"
+        assert all(a > b for a, b in zip(marginals, marginals[1:])), (
+            f"{label}: non-convex marginal dKL/dbit across {WIDTH_ORDER}: {marginals}"
+        )
+
+
+def test_group_c4_sunk_chaos_floor_exact_cancellation():
+    """Adding any positive sunk chaos floor C_chaos to (kl_lo, kl_hi) leaves _curve_from_2pt identically unchanged."""
+    cases = (
+        ("early_moe", 0.02816, 0.0352, 0.00092, 0.00115),
+        ("early_moe_already_floored", 0.04739, 0.0352, 0.02015, 0.00115),
+        ("dense_unit", 0.0352, 0.0352, 0.00115, 0.00115),
+        ("attn_t3_t5", 0.04775, 0.0191, 0.002875, 0.00115),
+    )
+    for label, kl_lo, m_lo, kl_hi, m_hi in cases:
+        base_curve, base_gamma = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
+        for c_chaos in (0.015, 0.50):
+            floored_curve, floored_gamma = probe_math._curve_from_2pt(
+                kl_lo + c_chaos, m_lo, kl_hi + c_chaos, m_hi,
+            )
+            max_abs_diff = max(abs(base_curve[w] - floored_curve[w]) for w in WIDTH_ORDER)
+            assert max_abs_diff == 0.0, (
+                f"{label} + C_chaos={c_chaos}: curve shifted by {max_abs_diff:.3e} "
+                f"(base={base_curve}, floored={floored_curve})"
+            )
+            assert floored_gamma <= base_gamma, (
+                f"{label} + C_chaos={c_chaos}: expected diagnostic gamma to drop or clamp, "
+                f"got {floored_gamma} > {base_gamma}"
+            )
+
+
 # ---------------------------------------------------------------------------------------------------- Group D: Shards & Spill
 def test_group_d_multishard_forced_disk_spill_bit_exact_parity(tmp_path: Path, monkeypatch):
     """2-shard clean-cache + forced disk spill (RAM cap=0) matches single-shard sensitivity bit-exactly."""
@@ -677,24 +724,24 @@ def test_group_d_multishard_forced_disk_spill_bit_exact_parity(tmp_path: Path, m
     # Run 1: single shard, normal RAM
     monkeypatch.delenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", raising=False)
     doc_single = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_single, device="cpu", max_rows=4, max_tokens=8, seed=0, sensitivity_mode="2pt-a8",
+        mdir, cdir, out_single, device="cpu", max_rows=4, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
     )["document"]
 
     # Run 2: 2 shards with shared --clean-cache and FORCED disk spill (RAM cap = 0)
     monkeypatch.setenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", "0")
     auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, tmp_path / "out_clean", device="cpu", max_rows=4, max_tokens=8, seed=0,
-        clean_cache_dir=clean_cache, clean_only=True, sensitivity_mode="2pt-a8",
+        clean_cache_dir=clean_cache, clean_only=True, sensitivity_mode="2pt-fp32",
     )
     assert (clean_cache / "clean_meta.json").is_file()
 
     r0 = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, out_s0, device="cpu", max_rows=4, max_tokens=8, seed=0,
-        shard="0/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-a8",
+        shard="0/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-fp32",
     )
     r1 = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, out_s1, device="cpu", max_rows=4, max_tokens=8, seed=0,
-        shard="1/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-a8",
+        shard="1/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-fp32",
     )
     doc_merged = auto_sensitivity.merge_shards([r0["path"], r1["path"]], out_merged)["document"]
 
@@ -714,11 +761,11 @@ def test_group_d_merge_shards_planted_fault_controls(tmp_path: Path):
 
     r0 = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, tmp_path / "s0", device="cpu", max_rows=2, max_tokens=8, seed=0,
-        shard="0/2", sensitivity_mode="2pt-a8",
+        shard="0/2", sensitivity_mode="2pt-fp32",
     )
     r1 = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, tmp_path / "s1", device="cpu", max_rows=2, max_tokens=8, seed=0,
-        shard="1/2", sensitivity_mode="2pt-a8",
+        shard="1/2", sensitivity_mode="2pt-fp32",
     )
     p0, p1 = Path(r0["path"]), Path(r1["path"])
 

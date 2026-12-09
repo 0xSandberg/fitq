@@ -109,9 +109,9 @@ def add_targeting_arguments(
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
     g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
-                       help="Sensitivity probe mode for --quality max: 2pt-a8 (default) or 1pt-legacy")
+                       help="Sensitivity probe mode for --quality max: 2pt-fp32 (default) or 1pt-legacy")
     g_adv.add_argument("--probe-pair", choices=list(PROBE_PAIRS), default=DEFAULT_PROBE_PAIR,
-                       help=f"2-point low+high probe pair for 2pt-a8 sensitivity (default: {DEFAULT_PROBE_PAIR})")
+                       help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR})")
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)

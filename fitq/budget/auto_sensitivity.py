@@ -2,12 +2,12 @@
 # Copyright 2026 Morrowmake
 """Stratified multi-domain per-unit sensitivity sweep for ``fitq quantize --quality max``.
 
-Runs in FP32 with TF32 on CUDA, streaming one layer at a time with 2-point low+high Gaussian-clipped rotated
-stand-ins under FORMAT.md §9.2 A8 activations (``--sensitivity-mode 2pt-a8``, default; ``1pt-legacy`` kept for
-A/B validation), role-separated anchor streams (``experts_down``, ``experts_gate_up``, ``attn``, ``mlp``),
-direct boundary end-to-end KL (``{0, 1, L-1}``), batched 3D MoE stand-ins, adaptive MoE routing coverage,
-per-expert routed perturbation energy, multi-GPU sharding (``--shard I/N`` + ``--clean-cache``), and
-deterministic merging (``--merge``).
+Runs in FP32 with TF32 on CUDA, streaming one layer at a time with floor-cancelling 2-point low+high
+Gaussian-clipped rotated stand-ins under smooth FP32 activations (``--sensitivity-mode 2pt-fp32``, default;
+``1pt-legacy`` kept for A/B validation), role-separated anchor streams (``experts_down``, ``experts_gate_up``,
+``attn``, ``mlp``), direct boundary end-to-end KL (``{0, 1, L-1}``), batched 3D MoE stand-ins, adaptive MoE
+routing coverage, per-expert routed perturbation energy, multi-GPU sharding (``--shard I/N`` +
+``--clean-cache``), and deterministic merging (``--merge``).
 """
 from __future__ import annotations
 
@@ -941,7 +941,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
                 raise AutoSensitivityError(f"--merge: shard mismatch on {k!r}: {s.get(k)!r} != {ref.get(k)!r}")
         if str(s.get("sensitivity_mode") or "1pt-legacy") != sens_mode:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'sensitivity_mode': {s.get('sensitivity_mode')!r} != {sens_mode!r}")
-        if sens_mode == "2pt-a8" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
+        if sens_mode == "2pt-fp32" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'probe_pair': {s.get('probe_pair')!r} != {probe_pair!r}")
         if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
             raise AutoSensitivityError(f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}")
@@ -952,11 +952,11 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
     probes_merged = (
         {pt: _empty_probe_state(domains, ROLE_GROUPS_2PT) for pt in ("lo", "hi")}
-        if sens_mode == "2pt-a8"
+        if sens_mode == "2pt-fp32"
         else {"legacy": _empty_probe_state(domains, ("attn", "mlp"))}
     )
     for s in sorted(shards, key=lambda d: int(d["shard"])):
-        if sens_mode == "2pt-a8":
+        if sens_mode == "2pt-fp32":
             s_probes = s.get("probes") or {}
             for pt in ("lo", "hi"):
                 _merge_probe_state(probes_merged[pt], s_probes.get(pt) or {}, domains, ROLE_GROUPS_2PT)
@@ -972,7 +972,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     if route_counts:
         _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
     has_re = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
-    if sens_mode == "2pt-a8":
+    if sens_mode == "2pt-fp32":
         return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc_2pt(
             model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
             n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
@@ -1028,8 +1028,8 @@ def run_auto_sensitivity(
         raise AutoSensitivityError(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
     if probe_pair not in PROBE_PAIRS:
         raise AutoSensitivityError(f"--probe-pair must be one of {tuple(PROBE_PAIRS)}, got {probe_pair!r}")
-    is_2pt = sensitivity_mode == "2pt-a8"
-    use_a8 = is_2pt
+    is_2pt = sensitivity_mode == "2pt-fp32"
+    use_a8 = False
     probe_tags: tuple[str, ...] = ("lo", "hi") if is_2pt else ("legacy",)
     group_names: tuple[str, ...] = ROLE_GROUPS_2PT if is_2pt else ("attn", "mlp")
     sub_order: tuple[str, ...] = ("experts_down", "experts_gate_up", "mlp", "attn") if is_2pt else ("mlp", "attn")
@@ -1815,9 +1815,9 @@ def parser() -> argparse.ArgumentParser:
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
     p.add_argument("--sensitivity-mode", default=DEFAULT_SENSITIVITY_MODE, choices=list(SENSITIVITY_MODES),
-                   help=f"Sensitivity probe mode: 2pt-a8 (default) or 1pt-legacy (A/B validation)")
+                   help=f"Sensitivity probe mode: 2pt-fp32 (default) or 1pt-legacy (A/B validation)")
     p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(PROBE_PAIRS),
-                   help=f"2-point low+high probe pair for 2pt-a8 mode (default: {DEFAULT_PROBE_PAIR})")
+                   help=f"2-point low+high probe pair for 2pt-fp32 mode (default: {DEFAULT_PROBE_PAIR})")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")

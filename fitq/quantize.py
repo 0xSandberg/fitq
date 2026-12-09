@@ -730,7 +730,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
             cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
                    "--device", dev_s, "--sensitivity-mode", sens_mode]
-            if sens_mode == "2pt-a8":
+            if sens_mode == "2pt-fp32":
                 cmd += ["--probe-pair", sens_pair]
             cmd += [*(extra or ()), "--route-rows", "auto"]
             if opts["model_settings"]:

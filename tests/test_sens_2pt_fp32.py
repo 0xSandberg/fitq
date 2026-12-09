@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unit tests, synthetic multi-archetype proofs, and planted-fault RED controls for 2-point A8 sensitivity."""
+"""Unit tests, synthetic multi-archetype proofs, and planted-fault RED controls for floor-cancelling 2pt-fp32 sensitivity."""
 from __future__ import annotations
 
 import json
@@ -273,34 +273,47 @@ def test_gaussian_clipped_standin_calibration_matches_fitq_targets():
 
 
 # ---------------------------------------------------------------------------------------------------- 2. _curve_from_2pt math
-def test_curve_from_2pt_exact_gamma_recovery_bounds_and_monotonicity():
-    """_curve_from_2pt recovers exact depth-varying gamma (L0=0.45 vs L_last=0.90), handles flat units, clips bounds, and stays monotone."""
+def test_curve_from_2pt_floor_cancelling_slope_gamma_bounds_and_convexity():
+    """_curve_from_2pt cancels additive chaos floors, recovers exact linear slope & diagnostic gamma, and stays strictly convex."""
     m_lo, m_hi = 0.0355, 0.00116
 
-    # 1) Exact synthetic depth-varying power laws: L0 (gamma=0.45) vs L_last (gamma=0.90)
+    # 1) Exact floor-cancelling linear slope recovery with and without additive chaos floor
+    for true_slope, c_chaos in ((0.80, 0.0), (0.80, 0.02), (2.40, 0.15)):
+        kl_lo = c_chaos + true_slope * m_lo
+        kl_hi = c_chaos + true_slope * m_hi
+        curve, _ = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
+        for w in WIDTH_ORDER:
+            assert curve[w] == pytest.approx(round(true_slope * WIDTH_MSE[w], 10), abs=1e-12)
+        marginals = [
+            (curve[w0] - curve[w1]) / (WIDTH_BITS[w1] - WIDTH_BITS[w0])
+            for w0, w1 in zip(WIDTH_ORDER, WIDTH_ORDER[1:])
+        ]
+        assert all(a > b > 0.0 for a, b in zip(marginals, marginals[1:])), f"non-convex curve: {curve}"
+
+    # 2) Diagnostic gamma recovery on synthetic power-law inputs + strict convexity of output curve
     for true_gamma, coeff in ((0.45, 0.12), (0.90, 0.08)):
         kl_lo = coeff * (m_lo ** true_gamma)
         kl_hi = coeff * (m_hi ** true_gamma)
         curve, g_est = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
         assert g_est == pytest.approx(true_gamma, abs=1e-9)
+        expected_slope = (kl_lo - kl_hi) / (m_lo - m_hi)
         for w in WIDTH_ORDER:
-            expected = coeff * (WIDTH_MSE[w] ** true_gamma)
-            assert curve[w] == pytest.approx(expected, rel=1e-6, abs=1e-9)
+            assert curve[w] == pytest.approx(round(expected_slope * WIDTH_MSE[w], 10), abs=1e-12)
         vals = [curve[w] for w in WIDTH_ORDER]
-        assert all(a >= b for a, b in zip(vals, vals[1:])), f"non-monotone curve: {curve}"
+        assert all(a > b for a, b in zip(vals, vals[1:])), f"non-monotone curve: {curve}"
 
-    # 2) Flat unit fallback (kl_lo <= 1.01 * kl_hi -> gamma = 0.50)
+    # 3) Flat unit fallback (kl_lo <= 1.01 * kl_hi -> diagnostic gamma = 0.50, still monotone & convex)
     c_flat, g_flat = probe_math._curve_from_2pt(0.001005, m_lo, 0.001000, m_hi)
     assert g_flat == pytest.approx(probe_math.GAMMA_DEFAULT, abs=1e-12)
     assert all(c_flat[a] >= c_flat[b] for a, b in zip(WIDTH_ORDER, WIDTH_ORDER[1:]))
 
-    # 3) Clipping bounds [0.25, 1.35]
+    # 4) Diagnostic gamma clipping bounds [0.25, 1.35]
     _, g_low = probe_math._curve_from_2pt(0.001 * ((m_lo / m_hi) ** 0.05), m_lo, 0.001, m_hi)
     _, g_high = probe_math._curve_from_2pt(0.001 * ((m_lo / m_hi) ** 2.50), m_lo, 0.001, m_hi)
     assert g_low == pytest.approx(probe_math.GAMMA_MIN, abs=1e-12)
     assert g_high == pytest.approx(probe_math.GAMMA_MAX, abs=1e-12)
 
-    # 4) Exact zero input yields all zeros cleanly
+    # 5) Exact zero input yields all zeros cleanly
     c_zero, g_zero = probe_math._curve_from_2pt(0.0, m_lo, 0.0, m_hi)
     assert g_zero == pytest.approx(probe_math.GAMMA_DEFAULT, abs=1e-12)
     assert all(v == 0.0 for v in c_zero.values())
@@ -382,9 +395,9 @@ def test_a8_layer_context_parity_and_exact_zero_a8_floor():
 
 # ---------------------------------------------------------------------------------------------------- 4. Multi-archetype sweep
 @pytest.mark.parametrize("archetype", ["dense", "moe", "looped_moe"])
-def test_2pt_a8_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monkeypatch, archetype: str):
-    """End-to-end 2pt-a8 + 1pt-legacy across Dense, MoE, and Looped MoE, proving direct L_{N-1} with 0 downstream
-    builds, independent experts.down vs gate_up streams, zero A8 floor, and bit-exact 2-shard merge."""
+def test_2pt_fp32_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monkeypatch, archetype: str):
+    """End-to-end 2pt-fp32 + 1pt-legacy across Dense, MoE, and Looped MoE, proving direct L_{N-1} with 0 downstream
+    builds, independent experts.down vs gate_up streams, zero FP32 floor, chaos_floor_by_unit, and bit-exact 2-shard merge."""
     import fitq.convert.arch as conv_arch
 
     n_layers = 4
@@ -403,22 +416,25 @@ def test_2pt_a8_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monkey
         arch_kind = "moe"
         I_dim = 32
 
-    # 1) Run 2pt-a8 single-shard
+    # 1) Run 2pt-fp32 single-shard
     Arch2pt, builds_2pt = _make_synth_arch(arch_kind, n_layers=n_layers, D=32, I=I_dim, V=64, E=4, sched=sched)
     monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: Arch2pt())
     res_2pt = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, tmp_path / f"out_2pt_{archetype}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-        sensitivity_mode="2pt-a8",
+        sensitivity_mode="2pt-fp32",
     )
     doc = res_2pt["document"]
     assert doc["format"] == "fitq-sensitivity/1"
-    assert doc["method"] == "rotated_standin_2pt_a8_fp32_submapinterp"
-    assert doc["activation_route"] == "a8"
-    assert doc["sensitivity_mode"] == "2pt-a8"
+    assert doc["method"] == "rotated_standin_2pt_fp32_submapinterp"
+    assert doc["activation_route"] == "fp32"
+    assert doc["sensitivity_mode"] == "2pt-fp32"
     assert doc["probe_points"] == {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"}
     assert "gamma_by_unit" in doc and len(doc["gamma_by_unit"]) == len(doc["units"]) - 1  # all trunk units (excl. head)
+    assert "chaos_floor_by_unit" in doc and set(doc["chaos_floor_by_unit"]) == set(doc["gamma_by_unit"])
     for uid, g_val in doc["gamma_by_unit"].items():
         assert probe_math.GAMMA_MIN <= g_val <= probe_math.GAMMA_MAX, (uid, g_val)
+    for uid, cf_val in doc["chaos_floor_by_unit"].items():
+        assert math.isfinite(cf_val) and cf_val >= 0.0, (uid, cf_val)
     for uid, curve in doc["units"].items():
         assert all(math.isfinite(v) and v >= 0.0 for v in curve.values())
     if archetype == "dense":
@@ -445,21 +461,21 @@ def test_2pt_a8_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monkey
     assert "gamma_by_unit" not in doc_leg
     assert set(doc_leg["units"].keys()) == set(doc["units"].keys())
 
-    # 3) Multi-shard (0/2 + 1/2) with shared clean-cache MUST match 1-shard 2pt-a8 bit-exactly!
+    # 3) Multi-shard (0/2 + 1/2) with shared clean-cache MUST match 1-shard 2pt-fp32 bit-exactly!
     cc_dir = tmp_path / f"cc_{archetype}"
     for sh in ("0/2", "1/2"):
         ArchSh, _ = _make_synth_arch(arch_kind, n_layers=n_layers, D=32, I=I_dim, V=64, E=4, sched=sched)
         monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchSh())
         auto_sensitivity.run_auto_sensitivity(
             mdir, cdir, tmp_path / f"sh_{archetype}_{sh[0]}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-            shard=sh, clean_cache_dir=cc_dir, sensitivity_mode="2pt-a8",
+            shard=sh, clean_cache_dir=cc_dir, sensitivity_mode="2pt-fp32",
         )
     merged = auto_sensitivity.merge_shards(
         [tmp_path / f"sh_{archetype}_0", tmp_path / f"sh_{archetype}_1"], tmp_path / f"merged_{archetype}",
     )["document"]
-    assert merged == doc, f"{archetype}: 2-shard merged 2pt-a8 differs from 1-shard baseline!"
+    assert merged == doc, f"{archetype}: 2-shard merged 2pt-fp32 differs from 1-shard baseline!"
 
-    # 4) Planted-fault RED control: cross-mode clean-cache reuse (1pt-legacy reading 2pt-a8 cache) MUST fail!
+    # 4) Planted-fault RED control: cross-mode clean-cache reuse (1pt-legacy reading 2pt-fp32 cache) MUST fail!
     ArchBad, _ = _make_synth_arch(arch_kind, n_layers=n_layers, D=32, I=I_dim, V=64, E=4, sched=sched)
     monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchBad())
     with pytest.raises(auto_sensitivity.AutoSensitivityError, match="signature mismatch"):
@@ -468,7 +484,7 @@ def test_2pt_a8_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monkey
             shard="1/2", clean_cache_dir=cc_dir, sensitivity_mode="1pt-legacy",
         )
 
-    # 5) automap.generate consumes BOTH 2pt-a8 and 1pt-legacy sensitivity.json with 0 unmatched units!
+    # 5) automap.generate consumes BOTH 2pt-fp32 and 1pt-legacy sensitivity.json with 0 unmatched units!
     gen_2pt = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=tmp_path / f"out_2pt_{archetype}", allow_lowbit=True)
     gen_leg = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=tmp_path / f"out_leg_{archetype}", allow_lowbit=True)
     assert gen_2pt["summary"]["sensitivity_unmatched_units"] == 0
@@ -487,12 +503,12 @@ def test_probe_pair_ablation_arms_and_direct_last_layer_zero_downstream(tmp_path
         monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchP())
         doc = auto_sensitivity.run_auto_sensitivity(
             mdir, cdir, tmp_path / f"out_{pair_name}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-            sensitivity_mode="2pt-a8", probe_pair=pair_name,
+            sensitivity_mode="2pt-fp32", probe_pair=pair_name,
         )["document"]
         assert doc["probe_pair"] == pair_name
         assert doc["probe_points"] == want_pts
 
-    # Planted-fault control: identity stand-in gives exact 0.0 KL across every trunk unit (zero A8 floor bias!)
+    # Planted-fault control: identity stand-in gives exact 0.0 KL across every trunk unit (zero floor bias!)
     ArchId, _ = _make_synth_arch("moe", n_layers=4, D=32, I=32, V=64, E=4)
     monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchId())
     monkeypatch.setattr(
@@ -501,7 +517,7 @@ def test_probe_pair_ablation_arms_and_direct_last_layer_zero_downstream(tmp_path
     )
     doc_id = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir, tmp_path / "out_identity", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-        sensitivity_mode="2pt-a8",
+        sensitivity_mode="2pt-fp32",
     )["document"]
     for uid in ("L0.experts.down", "L1.experts.down", "L3.experts.down", "L3.experts.gate_up", "head"):
         assert all(v == 0.0 for v in doc_id["units"][uid].values()), f"non-zero identity KL on {uid}: {doc_id['units'][uid]}"
@@ -590,21 +606,21 @@ def test_sensitivity_mode_cli_wiring_across_plan_quantize_and_auto_sensitivity(t
     mdir = _make_dense_headers(tmp_path / "m_cli", n_layers=2, D=32, I=64, V=64)
     cdir = _make_calib_dir(tmp_path / "c_cli", rows=4, seq_len=16, vocab=64)
 
-    # Defaults are 2pt-a8 and t2p5_t5 everywhere
+    # Defaults are 2pt-fp32 and t2p5_t5 everywhere
     pa_def = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0"])
     qa_def = quant_mod.parser().parse_args([
         "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir), "--bpw", "4.0", "--dry-run",
     ])
     sa_def = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "s_def")])
-    assert pa_def.sensitivity_mode == qa_def.sensitivity_mode == sa_def.sensitivity_mode == "2pt-a8"
+    assert pa_def.sensitivity_mode == qa_def.sensitivity_mode == sa_def.sensitivity_mode == "2pt-fp32"
     assert pa_def.probe_pair == qa_def.probe_pair == sa_def.probe_pair == "t2p5_t5"
 
     p_plan = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(pa_def))
     q_plan_2pt = quant_mod.build_plan(qa_def)
-    assert p_plan["sensitivity_mode"] == q_plan_2pt["sensitivity_mode"] == "2pt-a8"
+    assert p_plan["sensitivity_mode"] == q_plan_2pt["sensitivity_mode"] == "2pt-fp32"
     sens_stage_2pt = next(s for s in q_plan_2pt["stages"] if s["name"] == "sensitivity")
     assert "--sensitivity-mode" in sens_stage_2pt["argv"]
-    assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--sensitivity-mode") + 1] == "2pt-a8"
+    assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--sensitivity-mode") + 1] == "2pt-fp32"
     assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--probe-pair") + 1] == "t2p5_t5"
 
     # Switching to 1pt-legacy propagates cleanly and changes plan_signature!

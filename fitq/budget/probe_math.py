@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Pure-math stand-in quantization, 2-point power-law curve fitting, and regime interpolation for auto_sensitivity."""
+"""Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
 import math
@@ -11,8 +11,8 @@ import torch
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
 
 TRUNK_PROBE_BITS = 5
-SENSITIVITY_MODES: tuple[str, ...] = ("2pt-a8", "1pt-legacy")
-DEFAULT_SENSITIVITY_MODE = "2pt-a8"
+SENSITIVITY_MODES: tuple[str, ...] = ("2pt-fp32", "1pt-legacy")
+DEFAULT_SENSITIVITY_MODE = "2pt-fp32"
 
 # Gaussian-sigma clipped rotated stand-in probe specs: name -> (qmax, clip_sigma)
 PROBE_SPECS: dict[str, tuple[float, float]] = {
@@ -302,22 +302,33 @@ def _curve_from_probe(kl_probe: float, mse_probe: float | None = None) -> dict[s
     return curve
 
 
+def _slope_from_2pt(kl_l: float, ml: float, kl_h: float, mh: float) -> float:
+    """Floor-cancelling linear KL/MSE slope from non-negative 2-point ``(low, high)`` measurements."""
+    dm = ml - mh
+    dkl = kl_l - kl_h
+    if dm > 1e-12 and dkl > 1e-15:
+        return dkl / dm
+    if kl_h > 1e-15 and mh > 1e-12:
+        return kl_h / mh
+    if kl_l > 1e-15 and ml > 1e-12:
+        return kl_l / ml
+    return 0.0
+
+
 def _curve_from_2pt(kl_lo: float, m_lo: float, kl_hi: float, m_hi: float) -> tuple[dict[str, float], float]:
-    """Reconstruct monotone KL(w) across WIDTH_ORDER and slope ``gamma`` from 2-point ``(low, high)`` measurements."""
-    kl_l, kl_h = max(0.0, float(kl_lo)), max(0.0, float(kl_hi))
+    """Reconstruct strictly convex floor-cancelled KL(w) across WIDTH_ORDER and diagnostic ``gamma``."""
+    raw_kl_l, raw_kl_h = float(kl_lo), float(kl_hi)
     ml, mh = float(m_lo), float(m_hi)
-    if not (math.isfinite(kl_l) and math.isfinite(kl_h) and math.isfinite(ml) and math.isfinite(mh)):
+    if not (math.isfinite(raw_kl_l) and math.isfinite(raw_kl_h) and math.isfinite(ml) and math.isfinite(mh)):
         raise ValueError(f"non-finite 2-point probe inputs: kl=({kl_lo}, {kl_hi}), mse=({m_lo}, {m_hi})")
+    kl_l, kl_h = max(0.0, raw_kl_l), max(0.0, raw_kl_h)
     if mh <= 1e-12 or ml <= mh * 1.01 or kl_h <= 1e-15 or kl_l <= 1.01 * kl_h:
         gamma = GAMMA_DEFAULT
     else:
         raw_gamma = math.log(kl_l / kl_h) / math.log(ml / mh)
         gamma = max(GAMMA_MIN, min(GAMMA_MAX, raw_gamma))
-    if kl_h <= 1e-15 and kl_l > 0.0 and ml > 1e-12:
-        base_kl, base_mse = kl_l, ml
-    else:
-        base_kl, base_mse = kl_h, (mh if mh > 1e-12 else WIDTH_MSE["t5"])
-    curve = {w: round(base_kl * ((WIDTH_MSE[w] / base_mse) ** gamma), 10) for w in WIDTH_ORDER}
+    slope = _slope_from_2pt(kl_l, ml, kl_h, mh)
+    curve = {w: round(slope * WIDTH_MSE[w], 10) for w in WIDTH_ORDER}
     run = None
     for w in WIDTH_ORDER:
         run = curve[w] if run is None else min(run, curve[w])
@@ -518,10 +529,11 @@ def _assemble_sensitivity_doc_2pt(
     route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
     sensitivity_format: str = "fitq-sensitivity/1",
 ) -> dict:
-    """Assemble 2-point A8 ``fitq-sensitivity/1`` document with role-separated anchor streams and ``gamma_by_unit``."""
+    """Assemble floor-cancelling 2-point FP32 ``fitq-sensitivity/1`` document with role-separated anchor streams."""
     domain_curves: dict[str, dict[str, dict[str, float]]] = {}
     layer_gains_by_domain: dict[str, dict[int, float]] = {}
     gamma_accum: dict[str, list[float]] = {u["uid"]: [] for u in units_meta}
+    chaos_floor_accum: dict[str, list[float]] = {u["uid"]: [] for u in units_meta}
     all_uids = [u["uid"] for u in units_meta] + (["head"] if head_curve_by_domain else [])
 
     for d in domains:
@@ -550,18 +562,24 @@ def _assemble_sensitivity_doc_2pt(
             kl_lo, m_lo = res_lo[uid]
             kl_hi, m_hi = res_hi[uid]
             curve, gamma = _curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
+            kl_l_cl, kl_h_cl = max(0.0, float(kl_lo)), max(0.0, float(kl_hi))
+            slope = _slope_from_2pt(kl_l_cl, float(m_lo), kl_h_cl, float(m_hi))
             dc[uid] = curve
             gamma_accum[uid].append(gamma)
+            chaos_floor_accum[uid].append(max(0.0, kl_h_cl - slope * float(m_hi)))
         if head_curve_by_domain and d in head_curve_by_domain:
             dc["head"] = {w: head_curve_by_domain[d][w] for w in _sorted_width_keys(head_curve_by_domain[d])}
         domain_curves[d] = dc
 
     doc: dict[str, Any] = {
         "format": sensitivity_format, "model": str(model_path),
-        "method": "rotated_standin_2pt_a8_fp32_submapinterp",
-        "activation_route": "a8", "sensitivity_mode": "2pt-a8",
+        "method": "rotated_standin_2pt_fp32_submapinterp",
+        "activation_route": "fp32", "sensitivity_mode": "2pt-fp32",
         "probe_pair": str(probe_pair), "probe_points": dict(PROBE_PAIRS[probe_pair]),
         "gamma_by_unit": {uid: round(sum(gs) / float(len(gs)), 6) for uid, gs in sorted(gamma_accum.items()) if gs},
+        "chaos_floor_by_unit": {
+            uid: round(sum(fs) / float(len(fs)), 10) for uid, fs in sorted(chaos_floor_accum.items()) if fs
+        },
         "rows": int(rows), "seq_len": int(seq_len), "seed": int(seed),
         "domains": list(domains),
         "layer_gains": {str(l): round(sum(layer_gains_by_domain[d].get(l, 1.0) for d in domains) / float(max(1, len(domains))), 10)
