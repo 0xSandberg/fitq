@@ -5,9 +5,9 @@
 Generates model-matched calibration corpora against any OpenAI-compatible
 ``/v1/chat/completions`` server, enforcing quality and diversity gates:
 
-  - Balanced 6-domain prompt mix (20% code, 20% tools, 15% math,
-    15% multilingual, 15% chat, 15% structured) from bundled leak-disjoint
-    prompt seeds or a custom JSONL/JSONL.GZ prompt file.
+  - Balanced 7-domain prompt mix (20% agentic, 16% code, 15% chat,
+    14% multilingual, 13% stem, 12% long_context, 10% structured) from
+    bundled leak-disjoint prompt seeds or a custom JSONL/JSONL.GZ prompt file.
   - Native OpenAI ``tools`` schema forwarding and full preservation of
     ``reasoning_content``, ``tool_calls``, ``tools``, ``category``,
     ``sub_lang``, ``thinking_mode``, and ``finish_reason``.
@@ -1148,7 +1148,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--prompts",
         default=None,
-        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 1,296-prompt 6-domain seed bank)",
+        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 2,100-prompt 7-domain seed bank)",
     )
     p.add_argument(
         "--preset",
@@ -1166,7 +1166,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            f"Explicit number of on-policy prompts to generate across the 6 domains "
+            f"Explicit number of on-policy prompts to generate across the 7 domains "
             f"(cannot be combined with --preset; default: --preset {DEFAULT_PRESET} = {DEFAULT_COUNT})"
         ),
     )

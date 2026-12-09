@@ -1825,7 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--orig", required=True, help="Original Hugging Face model directory or Hub repo ID")
     p.add_argument("--quant", required=True, help="Quantized FITQ model folder or standalone .fitq file")
     p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
-                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 6-domain held-out set)")
+                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 7-domain held-out set)")
     p.add_argument("--domain-weights", default=None, metavar="SPEC",
                    help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
     p.add_argument("--preset", choices=list(EVAL_PRESETS.keys()), default=None,

@@ -158,7 +158,7 @@ fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 32k
 ### 2. Quantize a model end-to-end
 
 ```bash
-# Quick start: 4.0 bpw at default maximum quality using the bundled offline 6-domain calibration corpus
+# Quick start: 4.0 bpw at default maximum quality using the bundled offline 7-domain calibration corpus
 fitq quantize --model Qwen/Qwen3-8B --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
 
 # Fit a specific VRAM budget + context length with custom calibration data
@@ -181,7 +181,7 @@ Key options:
 - **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
 - **Quality tiers (`--quality`):** **`max` *(default)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.7 × max + 0.3 × mean` across domains) paired with an automatic clean MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, two-sided `H_in` + `H_out` Hessians, and `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired; omitting `--quality` with fixed `--bits` or `--width-map` resolves cleanly to fixed-width two-sided Hessians + `2x` effort without a sensitivity scan). Opt down for quicker runs with **`--quality standard`** (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) or **`--quality fast`** (one-sided `H_in` only, `1x` effort).
 - **Fast exact Hessian math:** uses single-pass exact FP64 reverse Cholesky (`FITQ_HINV_MODE=auto|fp64|stock`, `~2×` faster than 3-pass Cholesky) and exact IEEE FP32 lower-triangle Triton SYRK (`FITQ_SYRK=auto|triton|torch`) automatically when available for faster quantization with zero precision loss.
-- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v3 6-domain calibration corpus** (`3,351` records, `~6.4M–7.0M` permissive-license tokens, `1,191` unbroken `≥ 2,048`-token documents and `113+` `8K–16K` long documents across `code` [7 balanced languages], `tools` [600/600 native OpenAI schemas], `math`, `multilingual` [10 balanced languages], `chat`, and `structured` with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
+- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v4 7-domain calibration corpus** (`6,956` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%`, `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
 - **Storage & special blocks:** `--embedding int8row|exact` (`int8row` default, or `exact` to keep token embeddings uncompressed), `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default).
 - **Resumable & memory-bounded:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts, or `--low-disk` on tight storage to delete each `work/layers/*.pt` checkpoint right after copying it into `model.fitq` at the cost of disabling crash-resume during final assembly). For giant MoE layers whose routed experts exceed GPU VRAM, `--offload-experts auto` *(default)* automatically streams expert chunks (`--offload-expert-chunk N`) from host RAM with zero overhead when layers fit on GPU.
 - **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
@@ -191,8 +191,8 @@ Key options:
 > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its **model-card sampling settings** (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`) — **never** a quantized checkpoint. Generating calibration text from a quantized model bakes quantization drift into the Hessian statistics.
 
 ```bash
-# Generate an on-policy 6-domain corpus from an OpenAI-compatible server running the unquantized BF16/FP16 model
-# (uses the bundled leak-disjoint 1,296-prompt seed bank across 6 domains, 7 coding languages, and 10 human languages;
+# Generate an on-policy 7-domain corpus from an OpenAI-compatible server running the unquantized BF16/FP16 model
+# (uses the bundled leak-disjoint 2,100-prompt seed bank across 7 domains and 21 sub-domains;
 #  enforces >=95% natural-EOS and loop/empty gates, blends 20% external non-thinking anchors by default, and supports --resume)
 fitq self-calib \
   --base-url http://127.0.0.1:8000/v1 \
@@ -216,8 +216,8 @@ fitq verify ./Qwen3-8B-FITQ-4.0bpw
 
 # Measure Forward & Reverse KL divergence, equal-row macro averages, top-1/top-5 agreement, perplexity,
 # and Teacher BF16 noise floor (unpacked single docs with assistant-only masking on chats;
-#  omitting --text uses the bundled strictly disjoint 6-domain eval set: 48 rows default, or
-#  --preset fast [24 rows] / --preset full [180 rows]; pass --no-teacher-noise to skip the BF16 floor)
+#  omitting --text uses the bundled strictly disjoint 7-domain eval set: 56 rows default, or
+#  --preset fast [28 rows] / --preset full [210 rows]; pass --no-teacher-noise to skip the BF16 floor)
 fitq eval \
   --orig Qwen/Qwen3-8B \
   --quant ./Qwen3-8B-FITQ-4.0bpw \

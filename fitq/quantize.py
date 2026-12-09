@@ -503,8 +503,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if used_default_text:
         if used_bundled_default:
             print(
-                "[fitq quantize] no --text supplied; using bundled 6-domain default calibration corpus "
-                "(code/tools/math/multilingual/chat/structured; pass --text for custom data)",
+                "[fitq quantize] no --text supplied; using bundled 7-domain default calibration corpus "
+                "(agentic/code/chat/multilingual/stem/long_context/structured; pass --text for custom data)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -961,7 +961,7 @@ def parser() -> argparse.ArgumentParser:
     g_io.add_argument("--out", required=True, help="Output FITQ model folder (model.fitq + tokenizer/configs)")
     g_io.add_argument("--text", action="append", default=None, metavar="SRC",
                       help="Calibration text: packed dir, .jsonl/.jsonl.gz/.txt file, dir, category=path.jsonl, or hf:dataset "
-                           "(repeatable; default: bundled 6-domain calibration corpus)")
+                           "(repeatable; default: bundled 7-domain calibration corpus)")
 
     g_hw = p.add_argument_group("Target Serving Hardware / Size")
     g_exec = p.add_argument_group("Conversion Execution")
