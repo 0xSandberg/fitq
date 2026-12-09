@@ -730,7 +730,8 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     assert len(calib_sds) == sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
     assert set(code_sl.keys()) == {"python", "cpp", "rust", "typescript", "go", "sql_shell", "java"}
     assert set(multi_sl.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
-    assert agentic_tools_valid == calib_cats["agentic"] == 1093
+    assert agentic_tools_valid == calib_cats["agentic"] == 1049
+    assert calib_cats["long_context"] == 116
 
     # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
     eval_bodies: list[str] = []

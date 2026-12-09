@@ -4,16 +4,16 @@
   "built_utc": "2026-12-08T07:30:54Z",
   "calib": {
     "file": "default_calib_v4.jsonl.gz",
-    "sha256": "9401febafcbabf48262bcfbf5dffc66e8d0353ca9cb90de3c111606df73a47fc",
-    "bytes": 12664395,
+    "sha256": "3a3b211f0ce9a43931f147a671655f493dd70170330e4ff9d43176d325614092",
+    "bytes": 12682357,
     "records": 6956,
     "records_by_domain": {
-      "agentic": 1093,
+      "agentic": 1049,
       "code": 1641,
       "chat": 1209,
       "multilingual": 756,
       "stem": 1160,
-      "long_context": 72,
+      "long_context": 116,
       "structured": 1025
     },
     "records_by_sub_domain": {
@@ -100,8 +100,8 @@
   },
   "self_calib_seeds": {
     "file": "self_calib_seeds_v4.jsonl.gz",
-    "sha256": "aaf4ba1cd5803db47278111386ef5cfaf57606792ece9ac5177a0a205874007e",
-    "bytes": 5019979,
+    "sha256": "86566a971ef35745b58e7c26544b51c9b2e7656956a51e21357112860f439405",
+    "bytes": 5023983,
     "records": 2100,
     "records_by_domain": {
       "agentic": 300,
@@ -121,7 +121,6 @@
       "extraction_conversion": 90,
       "factual_knowledge": 75,
       "json_schema": 105,
-      "long_agentic_swe": 75,
       "long_code_trees": 105,
       "long_papers": 105,
       "long_qa_synthesis": 90,
@@ -132,7 +131,7 @@
       "tools_multistep": 90,
       "tools_nocall": 60,
       "tools_parallel": 45,
-      "tools_single": 30
+      "tools_single": 105
     }
   },
   "hygiene_and_spdx_audit": {
@@ -286,21 +285,21 @@
       "eval_tools_template_fallbacks": 0,
       "calib_total_tokens": 10642846,
       "calib_tokens_by_domain": {
-        "agentic": 2104017,
+        "agentic": 1611497,
         "code": 1694314,
         "chat": 1578978,
         "multilingual": 1502730,
         "stem": 1369711,
-        "long_context": 1340454,
+        "long_context": 1832974,
         "structured": 1052642
       },
       "calib_shares_by_domain": {
-        "agentic": 0.1977,
+        "agentic": 0.1514,
         "code": 0.1592,
         "chat": 0.1484,
         "multilingual": 0.1412,
         "stem": 0.1287,
-        "long_context": 0.1259,
+        "long_context": 0.1722,
         "structured": 0.0989
       },
       "calib_packed_512x2048_shares": {
@@ -522,21 +521,21 @@
       "eval_tools_template_fallbacks": 0,
       "calib_total_tokens": 10719071,
       "calib_tokens_by_domain": {
-        "agentic": 2223492,
+        "agentic": 1725286,
         "code": 1677919,
         "chat": 1569057,
         "multilingual": 1500061,
         "stem": 1363659,
-        "long_context": 1340322,
+        "long_context": 1838528,
         "structured": 1044561
       },
       "calib_shares_by_domain": {
-        "agentic": 0.2074,
+        "agentic": 0.161,
         "code": 0.1565,
         "chat": 0.1464,
         "multilingual": 0.1399,
         "stem": 0.1272,
-        "long_context": 0.125,
+        "long_context": 0.1715,
         "structured": 0.0974
       },
       "calib_packed_512x2048_shares": {
@@ -758,21 +757,21 @@
       "eval_tools_template_fallbacks": 0,
       "calib_total_tokens": 11778187,
       "calib_tokens_by_domain": {
-        "agentic": 2353768,
+        "agentic": 1799882,
         "code": 1989103,
         "chat": 1670458,
         "multilingual": 1742914,
         "stem": 1446195,
-        "long_context": 1426321,
+        "long_context": 1980207,
         "structured": 1149428
       },
       "calib_shares_by_domain": {
-        "agentic": 0.1998,
+        "agentic": 0.1528,
         "code": 0.1689,
         "chat": 0.1418,
         "multilingual": 0.148,
         "stem": 0.1228,
-        "long_context": 0.1211,
+        "long_context": 0.1681,
         "structured": 0.0976
       },
       "calib_packed_512x2048_shares": {
@@ -994,21 +993,21 @@
       "eval_tools_template_fallbacks": 0,
       "calib_total_tokens": 10610564,
       "calib_tokens_by_domain": {
-        "agentic": 2044452,
+        "agentic": 1566295,
         "code": 1554581,
         "chat": 1548389,
         "multilingual": 1806173,
         "stem": 1330444,
-        "long_context": 1319861,
+        "long_context": 1798018,
         "structured": 1006664
       },
       "calib_shares_by_domain": {
-        "agentic": 0.1927,
+        "agentic": 0.1476,
         "code": 0.1465,
         "chat": 0.1459,
         "multilingual": 0.1702,
         "stem": 0.1254,
-        "long_context": 0.1244,
+        "long_context": 0.1695,
         "structured": 0.0949
       },
       "calib_packed_512x2048_shares": {
