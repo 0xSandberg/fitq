@@ -86,6 +86,7 @@ ROLE_IMPORTANCE_MOE: dict[str, float] = {
     "ple_proj": 8.0,
     "lm_head": 6.0,
     "attn": 5.2,
+    "indexer": 5.0,
     "shared": 4.8,
     "linear_attn": 4.4,
     "mlp": 1.4,
@@ -97,6 +98,7 @@ ROLE_IMPORTANCE_DENSE: dict[str, float] = {
     "lm_head": 4.0,
     "shared": 2.5,
     "attn": 2.0,
+    "indexer": 1.9,
     "linear_attn": 1.8,
     "mlp": 1.0,
     "experts": 1.0,
@@ -235,7 +237,9 @@ def _fallback_classify(name: str) -> tuple[str, str]:
         if "in_proj_a" in lo or "in_proj_b" in lo:
             return "other", "exact"
         return "linear_attn", "packed"
-    if any(k in lo for k in ("self_attn", "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "indexer")):
+    if "indexer" in lo:
+        return "indexer", "packed"
+    if any(k in lo for k in ("self_attn", "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj")):
         return "attn", "packed"
     if any(k in lo for k in (".mlp.", "gate_proj", "up_proj", "down_proj", "gate_up_proj", "fc1", "fc2")):
         return "mlp", "packed"
@@ -253,8 +257,10 @@ def _map_settings_role(st_role: str) -> str:
         return "mtp"
     if st_role == "table":
         return "table"
-    if st_role in ("attn", "indexer"):
+    if st_role == "attn":
         return "attn"
+    if st_role == "indexer":
+        return "indexer"
     if st_role == "linear_attn":
         return "linear_attn"
     if st_role == "shared":
@@ -467,7 +473,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             m_lay = _LAYER_RX.match(name)
             layer = int(m_lay.group(2)) if m_lay else None
             layer_pfx = m_lay.group(1) if m_lay else None
-            mappable = (role in ("attn", "linear_attn", "shared", "mixer", "ple_proj", "mlp", "experts")) and (
+            mappable = (role in ("attn", "indexer", "linear_attn", "shared", "mixer", "ple_proj", "mlp", "experts")) and (
                 layer is not None
             )
 
@@ -833,6 +839,8 @@ def _unit_aliases(
                     _add_grp(f"L{u.layer}.{suf}", u.uid)
         elif u.role == "ple_proj":
             _add_grp(f"L{u.layer}.ple", u.uid)
+        elif u.role == "indexer":
+            _add_grp(f"L{u.layer}.idx", u.uid)
         elif u.role == "experts":
             _add_grp(f"L{u.layer}.{'ex_down' if u.uid.endswith('.down') else 'ex_gate_up'}", u.uid)
     return direct, groups

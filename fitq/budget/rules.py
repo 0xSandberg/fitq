@@ -77,7 +77,8 @@ HEAD_SENSITIVITY_ALLOWED_CALC: str = "6p,8"
 
 # Pinned roles (never quantized below their contract):
 #   - exact: routers, norms, DeltaNet linear_gate (in_proj_a/b), conv1d/A_log/dt_bias, mixer_inject, mixer_final
-#   - plain8: mixer & ple_proj (engine-fused readout kernel constraint on Flash-Next; models without mixers are unaffected)
+#   - plain8: mixer, ple_proj (engine-fused readout kernel contract on Flash-Next; models without mixers are unaffected),
+#             and standalone sparse-attention indexer (blind to <=1K sensitivity because top-k >= 2048 selects all tokens)
 EXACT_PINNED_ROLES: frozenset[str] = frozenset({
     "router",
     "norms",
@@ -87,7 +88,7 @@ EXACT_PINNED_ROLES: frozenset[str] = frozenset({
     "exact_misc",
     "table_const",
 })
-PLAIN8_PINNED_ROLES: frozenset[str] = frozenset({"mixer", "ple_proj"})
+PLAIN8_PINNED_ROLES: frozenset[str] = frozenset({"mixer", "ple_proj", "indexer"})
 
 # Universal --protect defaults (used whenever a model settings file has protect=None so tiny-exact
 # ALWAYS protects tiny every-token bottlenecks on ALL architectures, including generic HF fallback).
@@ -112,7 +113,7 @@ END_LAYER_SOFT_FLOOR_BITS: float = 3.5
 # Canonical role allowed-width strings for `fitq.budget.cli` (replaces stale hardcoded head="8", experts="3,4").
 DEFAULT_ALLOWED_CLI: dict[str, str] = {
     "attn": "3.5,4,5,6p,8",
-    "indexer": "3.5,4,5,6p,8",
+    "indexer": "8",
     "linear_attn": "3.5,4,5,6p,8",
     "mlp": "2,2.5,3,3.5,4,5,6p,8",
     "shared": "4,5,6p,8",

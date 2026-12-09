@@ -488,3 +488,32 @@ def test_hout_kl_mask_sampled_grad_planted_control_and_resume_signature(tmp_path
     man_mp = json.loads((out_mp / "manifest.json").read_text())
     assert man_mp["kl_mask_sha256"] == kl_mask_sha256(km)
     assert man_mp["position_weights"] == posw_obj["rec"]
+
+
+# ---------------------------------------------------------------------------------------------------- EXT-10 Indexer
+def test_standalone_sparse_indexer_pinned_plain8_while_grouped_qwen4_stays_attn():
+    """Standalone sparse-attention indexers (DeepSeek-V4.1 / GLM-5.3-Flash indexer.wq_b / wk) are
+    pinned to plain8 even under --prefer-speed and zero sensitivity, while Qwen4's engine-grouped
+    attn_in ([q_proj, k_proj, v_proj, index_qk_proj]) stays role='attn'."""
+    from fitq.budget import automap, rules
+
+    assert "indexer" in rules.PLAIN8_PINNED_ROLES
+    assert rules.allowed_widths_for_unit(
+        "indexer", 0, 40, is_moe=True, prefer_speed=True, alloc="sensitivity"
+    ) == ("8",)
+    assert rules.allowed_widths_for_unit(
+        "indexer", 5, 40, is_moe=True, prefer_speed=False, alloc="fast"
+    ) == ("8",)
+    assert rules.allowed_widths_for_unit(
+        "indexer", 5, 40, is_moe=False, prefer_speed=False, alloc="sensitivity"
+    ) == ("8",)
+    assert automap._map_settings_role("indexer") == "indexer"
+    assert automap._fallback_classify("model.layers.3.self_attn.indexer.wq_b.weight") == ("indexer", "packed")
+
+    # Precedence inside mixed engine_group (Qwen4 attn_in: q/k/v + index_qk_proj): attn > indexer
+    assert automap.ROLE_IMPORTANCE_MOE["attn"] > automap.ROLE_IMPORTANCE_MOE["indexer"]
+    assert automap.ROLE_IMPORTANCE_DENSE["attn"] > automap.ROLE_IMPORTANCE_DENSE["indexer"]
+    mixed_roles = ["attn", "attn", "attn", "indexer"]
+    assert max(mixed_roles, key=lambda r: automap.ROLE_IMPORTANCE_MOE.get(r, 1.0)) == "attn"
+    standalone_roles = ["indexer", "indexer"]
+    assert max(standalone_roles, key=lambda r: automap.ROLE_IMPORTANCE_MOE.get(r, 1.0)) == "indexer"
