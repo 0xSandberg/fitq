@@ -89,6 +89,7 @@ def _load_eval_tokens(
     include_sub_domains: set[str] | tuple[str, ...] | None = None,
     exclude_sub_domains: set[str] | tuple[str, ...] | None = None,
     per_sub_domain: int | None = None,
+    override_category: str | None = None,
     _preloaded: tuple[list[dict], list[StructuredDoc]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
     """Load held-out evaluation token IDs ``[rows, seq_len]`` plus ``(valid_mask, score_mask, info)``.
@@ -524,7 +525,8 @@ def _load_eval_tokens(
         valid_mask[row_i, : dlen - 1] = True
         for ps, pe in scored_spans:
             score_mask[row_i, ps:pe] = True
-        row_cats.append(cat)
+        eff_cat = str(override_category) if override_category is not None else cat
+        row_cats.append(eff_cat)
         row_sub_domains.append(sub_dom)
         row_sub_langs_out.append(sub_lang)
         row_lengths.append(dlen)
@@ -532,7 +534,7 @@ def _load_eval_tokens(
             n_chat_rows += 1
         if asst_masked:
             n_asst_masked_rows += 1
-        if cat == "long_context" and was_trunc:
+        if eff_cat == "long_context" and was_trunc:
             n_trunc_long_ctx += 1
 
     if len(src_meta) == 1 and isinstance(src_meta[0].get("sha256"), str):

@@ -365,10 +365,12 @@ fitq eval \
 `fitq verify` proves your `.fitq` file is mathematically intact and uncorrupted. **`fitq eval`** measures how close its actual next-token predictions stay to the original BF16 model.
 
 ```bash
-# Zero-flag default: evaluates on the bundled strictly disjoint 7-domain held-out set (Overall + By Domain)
+# Zero-flag default: evaluates on the bundled strictly disjoint 7-domain held-out set (Overall + By Domain;
+# pass --gpus auto on multi-GPU machines for bit-exact multi-GPU row sharding)
 fitq eval \
   --orig Qwen/Qwen3-0.6B \
   --quant ./Qwen3-0.6B-FITQ-4.0bpw \
+  --gpus auto \
   --out ./eval_report.json
 
 # Custom multi-domain evaluation (auto-balances rows evenly across named domains and prints a By Domain table)
@@ -406,7 +408,7 @@ FITQ Held-Out Evaluation Report
 
 | Goal | Recommended Volume | Notes |
 |---|---|---|
-| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--text` is omitted: `12`/domain across the `6` standard domains (`17` sub-domains) at `4K` plus `3`/sub-domain across the `4` long sub-domains (`long_code_trees`, `long_papers`, `long_qa_synthesis`, `agentic_swe`) at `16K`. Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`). |
+| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--text` is omitted: `12`/domain across the `6` pure-4K standard domains (`17` sub-domains) at `4K` plus `3`/sub-domain across the `4` `long_context` sub-domains (`long_agentic_swe`, `long_code_trees`, `long_papers`, `long_qa_synthesis`) at `16K` (so all `6` standard domains stay identical with or without `--no-long`). Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`), and `--gpus auto` to shard across multiple GPUs bit-exactly. |
 | **Tight A/B comparison / publishing receipts (`--preset full`)** | **`340` rows @ `4,096` + `80` rows @ `16,384` (`420` rows total)** | Exact `20` docs in every single one of all `21` bundled sub-domains (`sub_lang`-stratified). High-confidence flips are rare on strong quants (`< 1` in `10,000` confident tokens), so `--preset full` gives tight per-sub-domain confidence intervals. |
 | **Custom `--text` single-pass** | **`16–64+` rows × `4,096` tok** (explicit `--rows` / `--seq-len`) | Named domains (`code=`, `math=`, etc.) are balanced evenly by default (override with `--domain-weights`). `fitq eval` flags any domain with `< 8,192` tokens. |
 
@@ -472,7 +474,8 @@ FITQ Held-Out Evaluation Report
 | `--text` | Bundled v4 7-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows) |
 | `--preset` | *(none)* | Evaluation preset (mutually exclusive with `--rows`): `full` (`340` rows @ `4K` + `80` rows @ `16K` = `420` rows, `20`/sub-domain across all `21` sub-domains; default without `--preset` is `72` @ `4K` + `12` @ `16K` = `84` rows) |
 | `--rows` / `--seq-len` | dual-pass `72@4K + 12@16K` (bundled) / `72@4096` (custom) | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
-| `--no-long` | off | Skip the `16K` long-context & `agentic_swe` pass (runs only the `17` standard sub-domains at `4K`: `72` rows default, `340` rows with `--preset full`) |
+| `--no-long` | off | Skip the `16K` `long_context` pass (runs only the `6` pure-4K standard domains / `17` sub-domains at `4K`: `72` rows default, `340` rows with `--preset full`) |
+| `--gpus` | single device | Shard rows bit-exactly across multiple GPUs: `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`); single-GPU specs run in-process with zero subprocess overhead |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
 | `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
 | `--no-teacher-noise` | off (floor ON) | Skip the unquantized BF16 `bs=1` vs. batch noise-floor reference pass |

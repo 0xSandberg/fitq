@@ -68,6 +68,14 @@ from fitq.format.header import (
     unpack_signs,
     untile,
 )
+from fitq.eval_shards import (
+    OOM_PASS2_WARNING,
+    batch_size_from_free_bytes as _batch_size_from_free_bytes,
+    parse_eval_gpus,
+    resolve_single_gpu_device as _resolve_single_gpu_device,
+    run_eval_shard_worker as _run_eval_shard_worker,
+    run_sharded_eval as _run_sharded_eval,
+)
 from fitq.eval_text import (
     SCORE_TOKEN_MODES,
     EvalError,
@@ -104,10 +112,10 @@ DEFAULT_EVAL_ROWS = 72
 DEFAULT_LONG_EVAL_ROWS = 12
 FULL_EVAL_PER_SUB_DOMAIN = 20
 LONG_EVAL_SUB_DOMAINS: tuple[str, ...] = (
+    "long_agentic_swe",
     "long_code_trees",
     "long_papers",
     "long_qa_synthesis",
-    "agentic_swe",
 )
 STANDARD_EVAL_DOMAINS: tuple[str, ...] = (
     "agentic",
@@ -180,13 +188,7 @@ def _effective_batch_size(batch_size: int | None, seq_len: int, *, device: torch
     """Resolve layer forward batch size: explicit positive int, or VRAM-aware auto cap."""
     if batch_size is not None and int(batch_size) > 0:
         return int(batch_size)
-    sl = max(1, int(seq_len))
-    free_gib = _free_vram_bytes(device) / float(1 << 30)
-    if free_gib >= 48.0:
-        return max(1, min(16, 32768 // sl))
-    if free_gib >= 24.0:
-        return max(1, min(8, 16384 // sl))
-    return max(1, min(4, 8192 // sl))
+    return _batch_size_from_free_bytes(batch_size, seq_len, _free_vram_bytes(device))
 
 
 def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
@@ -909,6 +911,7 @@ def _run_eval_pass(
     quant_name: str = "",
     dev_str: str = "",
     quiet: bool = False,
+    noise_idx_override: list[int] | None = None,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     eff_bs = _effective_batch_size(batch_size, int(ids.shape[1]), device=dev)
@@ -959,7 +962,13 @@ def _run_eval_pass(
 
         noise_idx: list[int] = []
         noise_ids = noise_row_lens = None
-        if bool(teacher_noise) and dtype == "bf16" and int(ids.shape[0]) >= 2 and eff_bs >= 2 and int(teacher_noise_rows) > 0:
+        if noise_idx_override is not None:
+            noise_idx = [int(i) for i in noise_idx_override]
+            if noise_idx:
+                noise_h = orig_h.index_select(0, torch.tensor(noise_idx, dtype=torch.long, device=orig_h.device)).clone()
+                noise_ids = ids[noise_idx].contiguous()
+                noise_row_lens = [row_lens[i] for i in noise_idx]
+        elif bool(teacher_noise) and dtype == "bf16" and int(ids.shape[0]) >= 2 and eff_bs >= 2 and int(teacher_noise_rows) > 0:
             tn_groups = text_info.get(teacher_noise_group_key)
             if not isinstance(tn_groups, list) or len(tn_groups) < int(ids.shape[0]) or not any(tn_groups):
                 tn_groups = text_info.get("row_categories")
@@ -1113,237 +1122,28 @@ def _run_eval_pass(
             free_cuda_mem(dev)
 
 
-@torch.no_grad()
-def evaluate_checkpoint(
-    orig_model: str | Path,
-    quant_model: str | Path,
-    text_specs: list[str],
+def _build_eval_report(
     *,
-    rows: int | None = None,
-    preset: str | None = None,
-    seq_len: int | None = None,
-    no_long: bool = False,
-    batch_size: int | None = None,
-    logit_chunk: int = 256,
-    domain_weights: str | dict[str, float] | None = None,
-    score_tokens: str = "auto",
-    activation: str = "a8",
-    device: str = "auto",
-    dtype: str = "bf16",
-    model_settings: str | Path | None = None,
-    trust_remote_code: bool = False,
-    tokenizer: Any = None,
-    teacher_noise: bool = True,
-    teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
-    quiet: bool = False,
+    r1: dict[str, Any],
+    r2: dict[str, Any] | None,
+    ids_1: torch.Tensor,
+    ids_2: torch.Tensor | None,
+    text_info_1: dict[str, Any],
+    text_info_2: dict[str, Any] | None,
+    orig_dir: Path,
+    quant_path: Path,
+    dev_str: str,
+    dtype: str,
+    activation: str,
+    preset_key: str | None,
+    in_sample_warning: bool,
+    layers_evaluated: int,
+    eval_warnings: list[str],
+    warn_fn,
+    t0: float,
+    gpus: list[str] | None = None,
 ) -> dict:
-    """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
-    t0 = time.time()
-    eff_rows = resolve_eval_rows(rows, preset)
-    preset_key = str(preset).strip().lower() if preset is not None else None
-    activation = str(activation).strip().lower()
-    if activation not in ACTIVATION_ROUTES:
-        raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
-    score_mode = str(score_tokens).strip().lower()
-    if score_mode not in SCORE_TOKEN_MODES:
-        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
-    if trust_remote_code:
-        os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
-
-    try:
-        orig_dir = resolve_model_dir(orig_model)
-    except PlanError as e:
-        raise EvalError(str(e)) from None
-
-    quant_path = resolve_weights_path(quant_model)
-    if not quant_path.is_file():
-        raise EvalError(f"FITQ weights file not found: {quant_path}")
-
-    dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    dev = torch.device(dev_str)
-    dt = torch.bfloat16 if dtype == "bf16" else torch.float32
-
-    is_bundled = _is_bundled_default_eval(text_specs)
-    want_dual_pass = (
-        is_bundled
-        and seq_len is None
-        and rows is None
-        and domain_weights is None
-        and not bool(no_long)
-    )
-    bundled_standard_only = (
-        is_bundled
-        and bool(no_long)
-        and domain_weights is None
-    )
-
-    preloaded: tuple[list[dict], list[StructuredDoc]] | None = None
-    has_v4_long = False
-    if want_dual_pass or bundled_standard_only:
-        try:
-            parsed_b = parse_text_specs(text_specs)
-            src_meta_b, plan_items_b = _fingerprint_sources(parsed_b)
-            max_chars_b = max(64 << 20, FULL_EVAL_PER_SUB_DOMAIN * 21 * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
-            docs_b = _load_plan_structured_documents(plan_items_b, max_chars_per_source=max_chars_b)
-            preloaded = (src_meta_b, docs_b)
-            long_set = set(LONG_EVAL_SUB_DOMAINS)
-            has_v4_long = any(d.sub_domain in long_set for d in docs_b) and any(
-                d.sub_domain not in long_set for d in docs_b
-            )
-        except IngestError as e:
-            raise EvalError(f"Failed to ingest evaluation text: {e}") from None
-
-    dual_pass = want_dual_pass and has_v4_long
-    tok_cached = (
-        tokenizer
-        if tokenizer is not None
-        else (
-            _load_tokenizer(orig_dir, trust_remote_code=trust_remote_code)
-            if dual_pass
-            else None
-        )
-    )
-
-    pass1_seq_cap = DEFAULT_EVAL_SEQ_LEN if seq_len is None else int(seq_len)
-    pass2_seq_cap = DEFAULT_LONG_EVAL_SEQ_LEN
-    if dual_pass or (bundled_standard_only and has_v4_long):
-        if rows is None and preset_key == "full":
-            p1_per_sd: int | None = FULL_EVAL_PER_SUB_DOMAIN
-            p1_max_rows = FULL_EVAL_PER_SUB_DOMAIN * 17
-        else:
-            p1_per_sd = None
-            p1_max_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p1_max_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p1_per_sd,
-            _preloaded=preloaded,
-        )
-    else:
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=eff_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=domain_weights,
-            score_tokens=score_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            _preloaded=preloaded,
-        )
-
-    ids_2: torch.Tensor | None = None
-    score_mask_2: torch.Tensor | None = None
-    text_info_2: dict | None = None
-    if dual_pass:
-        p2_per_sd = (
-            FULL_EVAL_PER_SUB_DOMAIN
-            if preset_key == "full"
-            else max(1, DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS))
-        )
-        p2_max_rows = p2_per_sd * len(LONG_EVAL_SUB_DOMAINS)
-        ids_2, _vm_2, score_mask_2, text_info_2 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p2_max_rows,
-            seq_len=pass2_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            include_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p2_per_sd,
-            _preloaded=preloaded,
-        )
-
-    from fitq.convert.arch import load_arch
-
-    arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
-    takes_app = "app" in inspect.signature(arch.run_layer).parameters
-    schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
-
-    eval_warnings: list[str] = []
-
-    def _warn(msg: str) -> None:
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
-
-    if not text_info_1.get("unpacked_single_doc", False):
-        _warn(
-            "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
-            "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
-            "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
-        )
-    if (skipped_na_1 := int(text_info_1.get("skipped_no_asst_docs") or 0)) > 0:
-        _warn(
-            f"Skipped {skipped_na_1} chat document(s) whose prompt exceeded --seq-len {pass1_seq_cap} "
-            "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
-        )
-    if (trunc_lc_1 := int(text_info_1.get("truncated_long_context_docs") or 0)) > 0 and pass1_seq_cap < DEFAULT_LONG_EVAL_SEQ_LEN:
-        _warn(
-            f"Truncated {trunc_lc_1} long_context document(s) to --seq-len {pass1_seq_cap} "
-            "(pass --seq-len 8192 or 16384 to evaluate full long-context spans)."
-        )
-
-    with HxFile(quant_path, device=dev) as hx:
-        in_sample_warning = _check_calib_overlap(
-            quant_path, text_info_1["sha256"], ids_sha256=text_info_1.get("ids_sha256"),
-            trimmed_ids_sha256=text_info_1.get("trimmed_ids_sha256"), hx_meta=hx.header.get("meta"),
-        )
-        if in_sample_warning and not quiet:
-            print(
-                "WARNING: evaluation text hash matches the checkpoint's calibration text (results are in-sample, not held-out).",
-                file=sys.stderr,
-            )
-        lin_names = hx.linear_names()
-
-        r1 = _run_eval_pass(
-            arch, hx, lin_names,
-            takes_app=takes_app, schedule=schedule,
-            ids=ids_1, score_mask=score_mask_1, text_info=text_info_1,
-            batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
-            dev=dev, dt=dt, dtype=dtype,
-            teacher_noise=teacher_noise, teacher_noise_rows=int(teacher_noise_rows),
-            teacher_noise_group_key="row_categories",
-            pass_name=("standard_4k" if dual_pass else None),
-            orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
-        )
-
-        r2: dict[str, Any] | None = None
-        if dual_pass and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None:
-            if (skipped_na_2 := int(text_info_2.get("skipped_no_asst_docs") or 0)) > 0:
-                _warn(
-                    f"Skipped {skipped_na_2} chat document(s) in 16K pass whose prompt exceeded {pass2_seq_cap} tokens."
-                )
-            p2_tn_rows = min(int(teacher_noise_rows), DEFAULT_LONG_TEACHER_NOISE_ROWS) if int(teacher_noise_rows) > 0 else 0
-            try:
-                r2 = _run_eval_pass(
-                    arch, hx, lin_names,
-                    takes_app=takes_app, schedule=schedule,
-                    ids=ids_2, score_mask=score_mask_2, text_info=text_info_2,
-                    batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
-                    dev=dev, dt=dt, dtype=dtype,
-                    teacher_noise=teacher_noise, teacher_noise_rows=p2_tn_rows,
-                    teacher_noise_group_key="row_sub_domains",
-                    pass_name="long_16k",
-                    orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
-                )
-            except torch.cuda.OutOfMemoryError:
-                free_cuda_mem(dev)
-                _warn(
-                    "Skipped 16K long-context pass due to CUDA OOM; returning 4K results only "
-                    "(pass --no-long to skip explicitly)."
-                )
-                r2 = None
-
+    """Assemble a ``fitq-eval/1`` report from Pass 1 (and optional Pass 2) metric arrays."""
     tensors_applied = int(r1["tensors_applied"])
     a8_matrices = int(r1["a8_matrices"])
     eff_bs = int(r1["eff_bs"])
@@ -1353,7 +1153,7 @@ def evaluate_checkpoint(
             if st_name not in skipped_tables:
                 skipped_tables.append(st_name)
     if skipped_tables:
-        _warn(
+        warn_fn(
             f"{len(skipped_tables)} quantized host-side table tensor(s) ({skipped_tables[0]}"
             + (", ..." if len(skipped_tables) > 1 else "")
             + ") are evaluated via original host lookup; table quantization error is not included in these logits."
@@ -1569,11 +1369,12 @@ def evaluate_checkpoint(
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
         "scored_tokens": int(n_tokens), "total_valid_tokens": int(text_info["total_valid_tokens"]),
         "text": {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS},
-        "in_sample_warning": in_sample_warning, "layers_evaluated": len(schedule),
+        "in_sample_warning": in_sample_warning, "layers_evaluated": int(layers_evaluated),
         "tensors_applied": tensors_applied, "tokens_evaluated": n_tokens,
         "metrics": overall, "elapsed_s": round(time.time() - t0, 2),
     }
     for rk, rv in (
+        ("gpus", gpus if gpus and len(gpus) > 1 else None),
         ("preset", preset_key),
         ("teacher_noise_floor", teacher_noise_report),
         ("warnings", eval_warnings or None),
@@ -1584,6 +1385,326 @@ def evaluate_checkpoint(
         if rv is not None:
             report[rk] = rv
     return report
+
+
+@torch.no_grad()
+def evaluate_checkpoint(
+    orig_model: str | Path,
+    quant_model: str | Path,
+    text_specs: list[str],
+    *,
+    rows: int | None = None,
+    preset: str | None = None,
+    seq_len: int | None = None,
+    no_long: bool = False,
+    batch_size: int | None = None,
+    logit_chunk: int = 256,
+    domain_weights: str | dict[str, float] | None = None,
+    score_tokens: str = "auto",
+    activation: str = "a8",
+    device: str = "auto",
+    gpus: str | None = None,
+    dtype: str = "bf16",
+    model_settings: str | Path | None = None,
+    trust_remote_code: bool = False,
+    tokenizer: Any = None,
+    teacher_noise: bool = True,
+    teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
+    quiet: bool = False,
+    shard_tmp_dir: str | Path | None = None,
+) -> dict:
+    """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
+    t0 = time.time()
+    eff_rows = resolve_eval_rows(rows, preset)
+    preset_key = str(preset).strip().lower() if preset is not None else None
+    activation = str(activation).strip().lower()
+    if activation not in ACTIVATION_ROUTES:
+        raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
+    score_mode = str(score_tokens).strip().lower()
+    if score_mode not in SCORE_TOKEN_MODES:
+        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
+    if batch_size is not None and int(batch_size) < 1:
+        raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+    gpu_ids = parse_eval_gpus(gpus, device=device)
+    if trust_remote_code:
+        os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
+
+    try:
+        orig_dir = resolve_model_dir(orig_model)
+    except PlanError as e:
+        raise EvalError(str(e)) from None
+
+    quant_path = resolve_weights_path(quant_model)
+    if not quant_path.is_file():
+        raise EvalError(f"FITQ weights file not found: {quant_path}")
+
+    dt = torch.bfloat16 if dtype == "bf16" else torch.float32
+
+    is_bundled = _is_bundled_default_eval(text_specs)
+    want_dual_pass = (
+        is_bundled
+        and seq_len is None
+        and rows is None
+        and domain_weights is None
+        and not bool(no_long)
+    )
+    bundled_standard_only = (
+        is_bundled
+        and bool(no_long)
+        and domain_weights is None
+    )
+
+    preloaded: tuple[list[dict], list[StructuredDoc]] | None = None
+    has_v4_long = False
+    if want_dual_pass or bundled_standard_only:
+        try:
+            parsed_b = parse_text_specs(text_specs)
+            src_meta_b, plan_items_b = _fingerprint_sources(parsed_b)
+            max_chars_b = max(64 << 20, FULL_EVAL_PER_SUB_DOMAIN * 21 * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
+            docs_b = _load_plan_structured_documents(plan_items_b, max_chars_per_source=max_chars_b)
+            preloaded = (src_meta_b, docs_b)
+            long_set = set(LONG_EVAL_SUB_DOMAINS)
+            has_v4_long = any(d.sub_domain in long_set for d in docs_b) and any(
+                d.sub_domain not in long_set for d in docs_b
+            )
+        except IngestError as e:
+            raise EvalError(f"Failed to ingest evaluation text: {e}") from None
+
+    dual_pass = want_dual_pass and has_v4_long
+    tok_cached = (
+        tokenizer
+        if tokenizer is not None
+        else (
+            _load_tokenizer(orig_dir, trust_remote_code=trust_remote_code)
+            if dual_pass
+            else None
+        )
+    )
+
+    pass1_seq_cap = DEFAULT_EVAL_SEQ_LEN if seq_len is None else int(seq_len)
+    pass2_seq_cap = DEFAULT_LONG_EVAL_SEQ_LEN
+    if dual_pass or (bundled_standard_only and has_v4_long):
+        if rows is None and preset_key == "full":
+            p1_per_sd: int | None = FULL_EVAL_PER_SUB_DOMAIN
+            p1_max_rows = FULL_EVAL_PER_SUB_DOMAIN * 17
+        else:
+            p1_per_sd = None
+            p1_max_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
+        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
+            text_specs,
+            orig_dir,
+            max_rows=p1_max_rows,
+            seq_len=pass1_seq_cap,
+            domain_weights=None,
+            score_tokens=score_mode,
+            trust_remote_code=trust_remote_code,
+            tokenizer=tok_cached,
+            exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
+            per_sub_domain=p1_per_sd,
+            _preloaded=preloaded,
+        )
+    else:
+        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
+            text_specs,
+            orig_dir,
+            max_rows=eff_rows,
+            seq_len=pass1_seq_cap,
+            domain_weights=domain_weights,
+            score_tokens=score_mode,
+            trust_remote_code=trust_remote_code,
+            tokenizer=tok_cached,
+            _preloaded=preloaded,
+        )
+
+    ids_2: torch.Tensor | None = None
+    score_mask_2: torch.Tensor | None = None
+    text_info_2: dict | None = None
+    if dual_pass:
+        p2_per_sd = (
+            FULL_EVAL_PER_SUB_DOMAIN
+            if preset_key == "full"
+            else max(1, DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS))
+        )
+        p2_max_rows = p2_per_sd * len(LONG_EVAL_SUB_DOMAINS)
+        ids_2, _vm_2, score_mask_2, text_info_2 = _load_eval_tokens(
+            text_specs,
+            orig_dir,
+            max_rows=p2_max_rows,
+            seq_len=pass2_seq_cap,
+            domain_weights=None,
+            score_tokens=score_mode,
+            trust_remote_code=trust_remote_code,
+            tokenizer=tok_cached,
+            include_sub_domains=LONG_EVAL_SUB_DOMAINS,
+            per_sub_domain=p2_per_sd,
+            override_category="long_context",
+            _preloaded=preloaded,
+        )
+
+    eval_warnings: list[str] = []
+
+    def _warn(msg: str) -> None:
+        eval_warnings.append(msg)
+        if not quiet:
+            print(f"WARNING: {msg}", file=sys.stderr)
+
+    if not text_info_1.get("unpacked_single_doc", False):
+        _warn(
+            "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
+            "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
+            "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
+        )
+    if (skipped_na_1 := int(text_info_1.get("skipped_no_asst_docs") or 0)) > 0:
+        _warn(
+            f"Skipped {skipped_na_1} chat document(s) whose prompt exceeded --seq-len {pass1_seq_cap} "
+            "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
+        )
+    if (trunc_lc_1 := int(text_info_1.get("truncated_long_context_docs") or 0)) > 0 and pass1_seq_cap < DEFAULT_LONG_EVAL_SEQ_LEN:
+        _warn(
+            f"Truncated {trunc_lc_1} long_context document(s) to --seq-len {pass1_seq_cap} "
+            "(pass --seq-len 8192 or 16384 to evaluate full long-context spans)."
+        )
+    if dual_pass and text_info_2 is not None and (skipped_na_2 := int(text_info_2.get("skipped_no_asst_docs") or 0)) > 0:
+        _warn(
+            f"Skipped {skipped_na_2} chat document(s) in 16K pass whose prompt exceeded {pass2_seq_cap} tokens."
+        )
+
+    if len(gpu_ids) >= 2:
+        sharded = _run_sharded_eval(
+            gpu_ids=gpu_ids,
+            orig_dir=orig_dir,
+            quant_path=quant_path,
+            ids_1=ids_1,
+            score_mask_1=score_mask_1,
+            text_info_1=text_info_1,
+            ids_2=ids_2,
+            score_mask_2=score_mask_2,
+            text_info_2=text_info_2,
+            dual_pass=dual_pass,
+            batch_size=batch_size,
+            logit_chunk=logit_chunk,
+            activation=activation,
+            dtype=dtype,
+            model_settings=model_settings,
+            trust_remote_code=trust_remote_code,
+            teacher_noise=teacher_noise,
+            teacher_noise_rows=int(teacher_noise_rows),
+            long_teacher_noise_rows=DEFAULT_LONG_TEACHER_NOISE_ROWS,
+            select_noise_fn=_select_teacher_noise_indices,
+            extract_row_lens_fn=_extract_row_lens,
+            quiet=quiet,
+            shard_tmp_dir=shard_tmp_dir,
+        )
+        if sharded is not None:
+            r1_s, r2_s, merge_warns, in_sample_s, layers_eval_s, eff_shards = sharded
+            for w_m in merge_warns:
+                _warn(w_m)
+            if in_sample_s and not quiet:
+                print(
+                    "WARNING: evaluation text hash matches the checkpoint's calibration text (results are in-sample, not held-out).",
+                    file=sys.stderr,
+                )
+            used_gpus = list(gpu_ids[:eff_shards])
+            return _build_eval_report(
+                r1=r1_s,
+                r2=r2_s,
+                ids_1=ids_1,
+                ids_2=ids_2,
+                text_info_1=text_info_1,
+                text_info_2=text_info_2,
+                orig_dir=orig_dir,
+                quant_path=quant_path,
+                dev_str=f"cuda:{','.join(used_gpus)}",
+                dtype=dtype,
+                activation=activation,
+                preset_key=preset_key,
+                in_sample_warning=in_sample_s,
+                layers_evaluated=layers_eval_s,
+                eval_warnings=eval_warnings,
+                warn_fn=_warn,
+                t0=t0,
+                gpus=used_gpus,
+            )
+
+    if gpu_ids:
+        if not torch.cuda.is_available():
+            raise EvalError(
+                f"--gpus {gpus!r} requested CUDA execution, but torch.cuda.is_available() is False"
+            )
+        dev_str = _resolve_single_gpu_device(gpu_ids[0])
+    else:
+        dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    dev = torch.device(dev_str)
+
+    from fitq.convert.arch import load_arch
+
+    arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
+    takes_app = "app" in inspect.signature(arch.run_layer).parameters
+    schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
+
+    with HxFile(quant_path, device=dev) as hx:
+        in_sample_warning = _check_calib_overlap(
+            quant_path, text_info_1["sha256"], ids_sha256=text_info_1.get("ids_sha256"),
+            trimmed_ids_sha256=text_info_1.get("trimmed_ids_sha256"), hx_meta=hx.header.get("meta"),
+        )
+        if in_sample_warning and not quiet:
+            print(
+                "WARNING: evaluation text hash matches the checkpoint's calibration text (results are in-sample, not held-out).",
+                file=sys.stderr,
+            )
+        lin_names = hx.linear_names()
+
+        r1 = _run_eval_pass(
+            arch, hx, lin_names,
+            takes_app=takes_app, schedule=schedule,
+            ids=ids_1, score_mask=score_mask_1, text_info=text_info_1,
+            batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
+            dev=dev, dt=dt, dtype=dtype,
+            teacher_noise=teacher_noise, teacher_noise_rows=int(teacher_noise_rows),
+            teacher_noise_group_key="row_categories",
+            pass_name=("standard_4k" if dual_pass else None),
+            orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+        )
+
+        r2: dict[str, Any] | None = None
+        if dual_pass and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None:
+            p2_tn_rows = min(int(teacher_noise_rows), DEFAULT_LONG_TEACHER_NOISE_ROWS) if int(teacher_noise_rows) > 0 else 0
+            try:
+                r2 = _run_eval_pass(
+                    arch, hx, lin_names,
+                    takes_app=takes_app, schedule=schedule,
+                    ids=ids_2, score_mask=score_mask_2, text_info=text_info_2,
+                    batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
+                    dev=dev, dt=dt, dtype=dtype,
+                    teacher_noise=teacher_noise, teacher_noise_rows=p2_tn_rows,
+                    teacher_noise_group_key="row_sub_domains",
+                    pass_name="long_16k",
+                    orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                )
+            except torch.cuda.OutOfMemoryError:
+                free_cuda_mem(dev)
+                _warn(OOM_PASS2_WARNING)
+                r2 = None
+
+    return _build_eval_report(
+        r1=r1,
+        r2=r2,
+        ids_1=ids_1,
+        ids_2=ids_2,
+        text_info_1=text_info_1,
+        text_info_2=text_info_2,
+        orig_dir=orig_dir,
+        quant_path=quant_path,
+        dev_str=dev_str,
+        dtype=dtype,
+        activation=activation,
+        preset_key=preset_key,
+        in_sample_warning=in_sample_warning,
+        layers_evaluated=len(schedule),
+        eval_warnings=eval_warnings,
+        warn_fn=_warn,
+        t0=t0,
+    )
 
 
 def format_eval_report(r: dict) -> str:
@@ -1738,8 +1859,8 @@ def build_parser() -> argparse.ArgumentParser:
                    ))
     p.add_argument("--no-long", action="store_true",
                    help=(
-                       f"Skip the {DEFAULT_LONG_EVAL_SEQ_LEN}-token long-context & agentic_swe pass "
-                       f"(evaluates the 17 standard sub-domains at {DEFAULT_EVAL_SEQ_LEN} only)"
+                       f"Skip the {DEFAULT_LONG_EVAL_SEQ_LEN}-token long_context pass "
+                       f"(evaluates the 6 standard 4K domains / 17 sub-domains at {DEFAULT_EVAL_SEQ_LEN} only)"
                    ))
     p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
                    help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
@@ -1753,16 +1874,64 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-noise-rows", type=int, default=DEFAULT_TEACHER_NOISE_ROWS,
                    help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})")
     p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, cuda:0, or cpu")
+    p.add_argument("--gpus", default=None, metavar="SPEC",
+                   help="GPUs to shard evaluation across: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
     p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
     p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
     p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
+    p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_quiet", action="store_true", help=argparse.SUPPRESS)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
+    if a._shard is not None:
+        try:
+            if not a._shard_out:
+                raise EvalError("--_shard requires --_shard-out PATH")
+            if not a._shard_plan:
+                raise EvalError("--_shard requires --_shard-plan PATH")
+            if a.trust_remote_code:
+                os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
+            try:
+                orig_dir = resolve_model_dir(a.orig)
+            except PlanError as e:
+                raise EvalError(str(e)) from None
+            quant_path = resolve_weights_path(a.quant)
+            if not quant_path.is_file():
+                raise EvalError(f"FITQ weights file not found: {quant_path}")
+            dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+            dev = torch.device(dev_str)
+            dt = torch.bfloat16 if a.dtype == "bf16" else torch.float32
+            with torch.no_grad():
+                _run_eval_shard_worker(
+                    shard_spec=a._shard,
+                    shard_out=Path(a._shard_out),
+                    shard_plan=Path(a._shard_plan),
+                    orig_dir=orig_dir,
+                    quant_path=quant_path,
+                    activation=str(a.activation).strip().lower(),
+                    dtype=a.dtype,
+                    dev=dev,
+                    dt=dt,
+                    dev_str=dev_str,
+                    logit_chunk=a.logit_chunk,
+                    model_settings=a.model_settings,
+                    quiet=bool(a._quiet or a.json),
+                    run_pass_fn=_run_eval_pass,
+                    check_overlap_fn=_check_calib_overlap,
+                    free_cuda_fn=free_cuda_mem,
+                )
+            return 0
+        except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
+            print(f"fitq eval: error: {e}", file=sys.stderr)
+            return 2
+
     text_specs = a.text
     eff_domain_weights = a.domain_weights
     if not text_specs:
@@ -1783,9 +1952,10 @@ def main(argv: list[str] | None = None) -> int:
             a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
             no_long=bool(a.no_long),
             batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens, activation=a.activation, device=a.device, dtype=a.dtype,
+            score_tokens=a.score_tokens, activation=a.activation, device=a.device, gpus=a.gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
-            teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows, quiet=a.json,
+            teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
+            quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)

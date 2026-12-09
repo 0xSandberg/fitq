@@ -217,11 +217,14 @@ fitq verify ./Qwen3-8B-FITQ-4.0bpw
 # Measure Forward & Reverse KL divergence, equal-row macro averages, top-1/top-5 agreement, perplexity,
 # and Teacher BF16 noise floor (unpacked single docs with assistant-only masking on chats;
 #  omitting --text runs the bundled strictly disjoint v4 7-domain dual-pass eval:
-#  72 rows @ 4K + 12 rows @ 16K [84 rows total] default, or --preset full [340 @ 4K + 80 @ 16K = 420 rows,
-#  20/sub-domain across all 21 sub-domains]; pass --no-long to skip the 16K pass or --no-teacher-noise to skip the BF16 floor)
+#  72 rows @ 4K across 6 pure-4K domains + 12 rows @ 16K across long_context [84 rows total] default,
+#  or --preset full [340 @ 4K + 80 @ 16K = 420 rows, 20/sub-domain across all 21 sub-domains];
+#  pass --gpus auto to shard rows bit-exactly across multiple GPUs, --no-long to skip the 16K pass,
+#  or --no-teacher-noise to skip the BF16 floor)
 fitq eval \
   --orig Qwen/Qwen3-8B \
   --quant ./Qwen3-8B-FITQ-4.0bpw \
+  --gpus auto \
   --out ./eval_report.json
 
 # Run paired statistical comparison (paired bootstrap CIs + Wilcoxon signed-rank test on per-row KL)

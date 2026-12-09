@@ -32,7 +32,6 @@ CANONICAL_V4_2K_DOMAINS: tuple[str, ...] = (
 # Canonical v4 21 sub-domains grouped by top-level domain.
 CANONICAL_V4_SUB_DOMAINS: dict[str, tuple[str, ...]] = {
     "agentic": (
-        "agentic_swe",
         "tools_multistep",
         "tools_nocall",
         "tools_parallel",
@@ -49,6 +48,7 @@ CANONICAL_V4_SUB_DOMAINS: dict[str, tuple[str, ...]] = {
         "code_gen",
     ),
     "long_context": (
+        "long_agentic_swe",
         "long_code_trees",
         "long_papers",
         "long_qa_synthesis",

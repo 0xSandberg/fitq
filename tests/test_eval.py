@@ -1037,7 +1037,8 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert DEFAULT_TEACHER_NOISE_ROWS == 12
     assert EVAL_PRESETS == {"full": 420}
     assert "fast" not in EVAL_PRESETS
-    assert set(LONG_EVAL_SUB_DOMAINS) == {"long_code_trees", "long_papers", "long_qa_synthesis", "agentic_swe"}
+    assert set(LONG_EVAL_SUB_DOMAINS) == {"long_agentic_swe", "long_code_trees", "long_papers", "long_qa_synthesis"}
+    assert set(LONG_EVAL_SUB_DOMAINS) == set(CANONICAL_V4_SUB_DOMAINS["long_context"])
     assert set(STANDARD_EVAL_DOMAINS) == {"agentic", "code", "chat", "multilingual", "stem", "structured"}
 
     assert resolve_eval_rows(None, None) == 72
@@ -1069,7 +1070,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert rc_conflict != 0
 
     # Verify REAL bundled default_eval.jsonl.gz draws exact expected counts for BOTH default (72+12=84)
-    # and --preset full (340+80=420, EXACTLY 20 in every single one of all 21 sub-domains, 0 skipped agentic_swe)!
+    # and --preset full (340+80=420, EXACTLY 20 in every single one of all 21 sub-domains, 0 skipped long_agentic_swe)!
     # Use a 4-char/token BPE-like tokenizer wrapper over _ByteChatTok so realistic token lengths are exercised.
     class _Chunk4ChatTok(_ByteChatTok):
         def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -1108,7 +1109,8 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
             combined_def_doms[k] = combined_def_doms.get(k, 0) + v
     assert sum(combined_def_doms.values()) == 84
     assert set(combined_def_doms.keys()) == set(CANONICAL_V4_DOMAINS)
-    assert combined_def_doms["agentic"] == 15 and combined_def_doms["long_context"] == 9
+    assert combined_def_doms["agentic"] == 12 and combined_def_doms["long_context"] == 12
+    assert info_d2["domains"] == {"long_context": 12}
     assert set(info_d1["sub_domains"].keys()) | set(info_d2["sub_domains"].keys()) == all_v4_sds
 
     # Sub-lang stratification check: 6 code_gen draws in default Pass 1 hit 6 distinct programming languages
@@ -1133,7 +1135,10 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert set(info_f1["sub_domains"].keys()) == std_v4_sds
     assert all(cnt == 20 for cnt in info_f1["sub_domains"].values())
     assert info_f1["skipped_no_asst_docs"] == 0
+    assert info_f1["domains"]["agentic"] == 80
+    assert "long_context" not in info_f1["domains"]
     assert info_f2["rows"] == 80
+    assert info_f2["domains"] == {"long_context": 80}
     assert set(info_f2["sub_domains"].keys()) == set(LONG_EVAL_SUB_DOMAINS)
     assert all(cnt == 20 for cnt in info_f2["sub_domains"].values())
     assert info_f2["skipped_no_asst_docs"] == 0
@@ -1427,7 +1432,7 @@ def test_eval_v4_seven_domains_21_subdomains_and_v2_compat(tmp_path: Path):
     assert canonical_compare_domain("code") == "code"
     assert hc_threshold_for_sub_domain("code_gen") == pytest.approx(0.70)
     assert hc_threshold_for_sub_domain("code_edit") == pytest.approx(0.70)
-    assert hc_threshold_for_sub_domain("agentic_swe") == pytest.approx(0.90)
+    assert hc_threshold_for_sub_domain("long_agentic_swe") == pytest.approx(0.90)
     assert hc_threshold_for_sub_domain("stem_math") == pytest.approx(0.90)
     assert set(default_calib_domain_weights_for(CANONICAL_V4_DOMAINS).keys()) == set(CANONICAL_V4_DOMAINS)
     assert set(default_calib_domain_weights_for(["code", "tools", "math", "multilingual", "chat", "structured"]).keys()) == {
@@ -1635,8 +1640,8 @@ def test_eval_mixed_length_long_context_and_older_qwen3_empty_tool_call_spans(tm
 
     q3_tok = _OlderQwen3ToolTok()
     tc_rec = {
-        "category": "agentic",
-        "sub_domain": "agentic_swe",
+        "category": "long_context",
+        "sub_domain": "long_agentic_swe",
         "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
         "messages": [
             {"role": "user", "content": "Inspect the repo files now."},
@@ -1744,7 +1749,7 @@ def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
     base_v4 = [
         {"row": 0, "domain": "code", "sub_domain": "code_gen", "tokens": 200, "kl_mean": 0.10, "rev_kl": 0.12},
         {"row": 1, "domain": "code", "sub_domain": "code_edit", "tokens": 150, "kl_mean": 0.08, "rev_kl": 0.09},
-        {"row": 2, "domain": "agentic", "sub_domain": "agentic_swe", "tokens": 300, "kl_mean": 0.20, "rev_kl": 0.22},
+        {"row": 2, "domain": "long_context", "sub_domain": "long_agentic_swe", "tokens": 300, "kl_mean": 0.20, "rev_kl": 0.22},
         {"row": 3, "domain": "stem", "sub_domain": "stem_math", "tokens": 250, "kl_mean": 0.15, "rev_kl": 0.16},
     ]
     cand_v4 = [
@@ -1755,7 +1760,7 @@ def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
     ]
     cmp_v4 = compare_eval_reports(_mk(base_v4), _mk(cand_v4), n_boot=200, seed=0)
     assert "by_sub_domain" in cmp_v4
-    assert sorted(cmp_v4["by_sub_domain"].keys()) == ["agentic_swe", "code_edit", "code_gen", "stem_math"]
+    assert sorted(cmp_v4["by_sub_domain"].keys()) == ["code_edit", "code_gen", "long_agentic_swe", "stem_math"]
     assert cmp_v4["by_sub_domain"]["code_gen"]["domain"] == "code"
     assert cmp_v4["by_sub_domain"]["code_gen"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
     assert cmp_v4["by_sub_domain"]["code_edit"]["pooled"]["delta_pct"] == pytest.approx(+50.0, abs=1e-9)
@@ -1773,7 +1778,7 @@ def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
     ]
     cand_v4_alias = [
         {"row": 0, "domain": "code", "sub_domain": "code_gen", "tokens": 200, "kl_mean": 0.09},
-        {"row": 1, "domain": "agentic", "sub_domain": "agentic_swe", "tokens": 300, "kl_mean": 0.16},
+        {"row": 1, "domain": "agentic", "sub_domain": "tools_single", "tokens": 300, "kl_mean": 0.16},
         {"row": 2, "domain": "stem", "sub_domain": "stem_math", "tokens": 250, "kl_mean": 0.12},
     ]
     cmp_alias = compare_eval_reports(_mk(base_v2), _mk(cand_v4_alias), n_boot=200, seed=0)
@@ -1781,7 +1786,7 @@ def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
     assert sorted(cmp_alias["by_domain"].keys()) == ["agentic", "code", "stem"]
     assert cmp_alias["by_domain"]["agentic"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
     assert cmp_alias["by_domain"]["stem"]["pooled"]["delta_pct"] == pytest.approx(-20.0, abs=1e-9)
-    assert sorted(cmp_alias["by_sub_domain"].keys()) == ["agentic_swe", "code_gen", "stem_math"]
+    assert sorted(cmp_alias["by_sub_domain"].keys()) == ["code_gen", "stem_math", "tools_single"]
 
     # 3. Planted-fault controls: real domain mismatch and sub_domain mismatch MUST refuse!
     bad_dom = [dict(cand_v4_alias[0], domain="stem"), cand_v4_alias[1], cand_v4_alias[2]]
@@ -1838,13 +1843,13 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
 
     # Synthetic v4 corpus covering all 7 domains and all 21 sub-domains:
     # - 17 standard sub-domains: short docs (~70-110 tokens)
-    # - 4 long sub-domains (incl. chat-style agentic_swe): long docs (~2,200 tokens, crossing 2K bucket!)
+    # - 4 long sub-domains (incl. chat-style long_agentic_swe): long docs (~2,200 tokens, crossing 2K bucket!)
     synth_v4 = tmp_path / "default_eval_synth_v4.jsonl"
     recs: list[dict] = []
     for dom, sds in CANONICAL_V4_SUB_DOMAINS.items():
         for sd_i, sd_name in enumerate(sds):
             for k in range(3):
-                if sd_name == "agentic_swe":
+                if sd_name == "long_agentic_swe":
                     recs.append({
                         "category": dom,
                         "sub_domain": sd_name,
@@ -1893,8 +1898,9 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert rep_p8["text"]["passes"][1]["seq_len"] > 2048
     assert rep_p8["text"]["seq_len"] == rep_p8["text"]["passes"][1]["seq_len"]
     assert sorted(rep_p8["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
-    assert rep_p8["by_domain"]["long_context"]["doc_count"] == 3
-    assert rep_p8["by_domain"]["agentic"]["doc_count"] == 3  # 2 std + 1 agentic_swe
+    assert rep_p8["by_domain"]["long_context"]["doc_count"] == 4  # all 4 16K sub-domains incl. long_agentic_swe
+    assert rep_p8["by_domain"]["agentic"]["doc_count"] == 2  # pure 4K (identical to --no-long)
+    assert rep_p8["by_sub_domain"]["long_agentic_swe"]["domain"] == "long_context"
     assert set(LONG_EVAL_SUB_DOMAINS).issubset(set(rep_p8["by_sub_domain"].keys()))
     assert all(rep_p8["by_sub_domain"][sd]["doc_count"] == 1 for sd in LONG_EVAL_SUB_DOMAINS)
     assert "by_position" in rep_p8 and list(rep_p8["by_position"].keys()) == ["0-2K", "2K-8K"]
@@ -1927,6 +1933,14 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert "FITQ Paired Evaluation Comparison" in format_compare_report(cmp)
 
     # 3. --no-long skips Pass 2, keeps only the 6 standard domains, and emits 0 long-context truncation warnings
+    rep_nolong_bf16 = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], no_long=True, batch_size=2,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
+    )
+    # Clean 6x4K + 1x16K separation: all 6 standard domains (incl. agentic) are bit-identical with or without --no-long!
+    for std_dom in STANDARD_EVAL_DOMAINS:
+        assert rep_p8["by_domain"][std_dom] == rep_nolong_bf16["by_domain"][std_dom]
+
     rep_nolong = evaluate_checkpoint(
         orig_dir, q_p8, [str(synth_v4)], no_long=True, batch_size=2,
         device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
@@ -1991,3 +2005,380 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
             orig_dir, q_p8, [str(synth_v4)], preset="fast",
             device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
         )
+
+
+def test_eval_multi_gpu_sharding_bit_exact_parity_single_and_dual_pass(tmp_path: Path, monkeypatch):
+    """Bit-exact 2-shard == 1-shard parity across BOTH single-pass AND 2-pass (4K + 16K) evals,
+    including overall metrics, quantiles, by_domain, domain_macro, by_sub_domain, by_position,
+    per_row, trimmed_ids_sha256, teacher_noise_floor, eval-compare (0.0 delta), and zero temp-dir leaks."""
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    import fitq.eval as fq_eval
+    import fitq.eval_shards as fq_shards
+    from fitq.eval import LONG_EVAL_SUB_DOMAINS, evaluate_checkpoint
+    from fitq.eval_compare import compare_eval_reports
+    from fitq.text.schema import CANONICAL_V4_SUB_DOMAINS
+
+    orig_dir = tmp_path / "tiny_qwen3_shard"
+    torch.manual_seed(321)
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=4096,
+        tie_word_embeddings=False,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    orig_dir.mkdir()
+    cfg.save_pretrained(orig_dir)
+    (orig_dir / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (orig_dir / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}\n', encoding="utf-8")
+    sd = {k: v.detach().to(torch.float32).contiguous() for k, v in model.state_dict().items()}
+    save_file(sd, str(orig_dir / "model.safetensors"))
+
+    q_p8 = tmp_path / "fitq_shard_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+
+    # Run real worker subprocesses strictly on CPU (CUDA_VISIBLE_DEVICES="") so GPU hosts are never touched
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(fq_shards, "_default_worker_device_and_env", lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}))
+    monkeypatch.setattr(fq_shards, "query_min_free_vram_bytes", lambda gpu_ids: 0)
+
+    shard_tmp = tmp_path / "shard_scratch"
+    shard_tmp.mkdir()
+    tok = _ByteChatTok()
+
+    def _assert_bit_exact_reports(r1: dict, r2: dict, *, check_pos: bool = False) -> None:
+        assert r2["gpus"] == ["0", "1"]
+        assert r1["tokens_evaluated"] == r2["tokens_evaluated"]
+        assert r1["tensors_applied"] == r2["tensors_applied"]
+        assert r1["a8_matrices"] == r2["a8_matrices"]
+        assert r1["layers_evaluated"] == r2["layers_evaluated"]
+        assert r1["in_sample_warning"] == r2["in_sample_warning"]
+        assert r1["batch_size"] == r2["batch_size"]
+        assert r1["text"]["trimmed_ids_sha256"] == r2["text"]["trimmed_ids_sha256"]
+        assert r1["text"]["ids_sha256"] == r2["text"]["ids_sha256"]
+        assert r1["text"]["rows"] == r2["text"]["rows"]
+        assert r1["text"].get("passes") == r2["text"].get("passes")
+
+        # Overall metrics: exact bit-for-bit equality (0.0 diff across mean, quantiles, max, top1/5, HC, PPL)
+        assert r1["metrics"] == r2["metrics"]
+        assert r1.get("by_domain") == r2.get("by_domain")
+        assert r1.get("domain_macro") == r2.get("domain_macro")
+        assert r1.get("by_sub_domain") == r2.get("by_sub_domain")
+        assert r1.get("per_row") == r2.get("per_row")
+        assert r1.get("teacher_noise_floor") == r2.get("teacher_noise_floor")
+        if check_pos:
+            assert "by_position" in r1 and r1["by_position"] == r2["by_position"]
+
+        # fitq eval-compare accepts (1-shard, 2-shard) with exact 0.0 delta everywhere
+        cmp = compare_eval_reports(r1, r2, base_label="1gpu", cand_label="2gpu", n_boot=100, seed=0)
+        assert cmp["pooled"]["delta"] == 0.0
+        assert cmp["pooled"]["delta_pct"] == 0.0
+        assert cmp["macro"]["delta"] == 0.0
+        assert cmp["macro"]["delta_pct"] == 0.0
+        assert cmp["docs"]["improved"] == 0 and cmp["docs"]["regressed"] == 0 and cmp["docs"]["tied"] == cmp["doc_count"]
+        if cmp.get("by_domain"):
+            for dm in cmp["by_domain"].values():
+                assert dm["pooled"]["delta"] == 0.0
+        if cmp.get("by_sub_domain"):
+            for sdm in cmp["by_sub_domain"].values():
+                assert sdm["pooled"]["delta"] == 0.0
+
+    # --- A. Single-pass multi-domain JSONL (bf16 + teacher_noise) ---
+    single_jsonl = tmp_path / "single_eval.jsonl"
+    s_recs = [
+        {"category": "code", "sub_domain": "code_gen", "text": f"def f{i}(x): return x * {i + 2}  # " + ("py " * 14)}
+        for i in range(4)
+    ] + [
+        {"category": "stem", "sub_domain": "stem_math", "text": f"Solve eq {i}: " + ("2x+3=7; " * 12)}
+        for i in range(4)
+    ]
+    single_jsonl.write_text("\n".join(json.dumps(r) for r in s_recs) + "\n", encoding="utf-8")
+
+    rep_1p_1s = evaluate_checkpoint(
+        orig_dir, q_p8, [str(single_jsonl)], rows=8, seq_len=64, batch_size=2,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4, quiet=True,
+    )
+    rep_1p_2s = evaluate_checkpoint(
+        orig_dir, q_p8, [str(single_jsonl)], rows=8, seq_len=64, batch_size=2,
+        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4,
+        quiet=True, shard_tmp_dir=shard_tmp,
+    )
+    assert "teacher_noise_floor" in rep_1p_1s and rep_1p_1s["teacher_noise_floor"]["rows"] == 4
+    _assert_bit_exact_reports(rep_1p_1s, rep_1p_2s)
+    assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
+
+    # --- B. Dual-pass 4K + 16K (all 7 domains, 21 sub-domains, long_agentic_swe under long_context) ---
+    synth_v4 = tmp_path / "default_eval_shard_v4.jsonl"
+    recs: list[dict] = []
+    for dom, sds in CANONICAL_V4_SUB_DOMAINS.items():
+        for sd_i, sd_name in enumerate(sds):
+            for k in range(2):
+                if sd_name == "long_agentic_swe":
+                    recs.append({
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "sub_lang": ("python", "rust")[k],
+                        "messages": [
+                            {"role": "user", "content": f"SWE trace {k}: " + ("ctx_line_ab " * 150)},
+                            {"role": "assistant", "content": f"Fix {k}: " + ("return ok\n" * 16)},
+                        ],
+                    })
+                elif sd_name in LONG_EVAL_SUB_DOMAINS:
+                    recs.append({
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "text": f"Long {sd_name} #{k}: " + (f"LONG{sd_i}{k}_" * 300),
+                    })
+                else:
+                    recs.append({
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "text": f"Std {dom}/{sd_name} #{k}: " + (chr(65 + ((sd_i + k) % 20)) * 36),
+                    })
+    synth_v4.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(fq_eval, "default_eval_source", lambda: str(synth_v4))
+    monkeypatch.setattr(fq_eval, "DEFAULT_EVAL_ROWS", 12)
+    monkeypatch.setattr(fq_eval, "DEFAULT_LONG_EVAL_ROWS", 4)
+
+    rep_2p_1s = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], batch_size=2,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6, quiet=True,
+    )
+    rep_2p_2s = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], batch_size=2,
+        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6,
+        quiet=True, shard_tmp_dir=shard_tmp,
+    )
+    assert rep_2p_2s["text"]["rows"] == 16
+    assert rep_2p_2s["by_domain"]["long_context"]["doc_count"] == 4
+    assert rep_2p_2s["by_domain"]["agentic"]["doc_count"] == 2
+    assert rep_2p_2s["by_sub_domain"]["long_agentic_swe"]["domain"] == "long_context"
+    assert rep_2p_2s["teacher_noise_floor"]["rows"] == 10
+    _assert_bit_exact_reports(rep_2p_1s, rep_2p_2s, check_pos=True)
+    assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
+
+
+def test_eval_multi_gpu_sharding_planted_faults_oom_and_zero_leak(tmp_path: Path, monkeypatch):
+    """Planted-fault RED controls for --gpus validation, shard merge mismatches, Pass-2 OOM resilience,
+    batch-aligned partitioning, stagger parsing, and zero temp-dir leaks on worker crash."""
+    import numpy as np
+    from fitq.eval import EvalError, build_parser
+    from fitq.eval_shards import (
+        EVAL_SHARD_FORMAT,
+        OOM_PASS2_WARNING,
+        compute_batch_aligned_ranges,
+        load_shard_payload,
+        merge_shard_payloads,
+        parse_eval_gpus,
+        parse_shard_spec,
+        parse_stagger_seconds,
+        resolve_single_gpu_device,
+        run_sharded_eval,
+        save_shard_payload,
+    )
+
+    # 1. CLI --gpus parsing + validation RED controls
+    p = build_parser()
+    assert p.parse_args(["--orig", "m", "--quant", "q", "--gpus", "0,1"]).gpus == "0,1"
+    assert p.parse_args(["--orig", "m", "--quant", "q", "--gpus", "auto"]).gpus == "auto"
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert parse_eval_gpus(None) == []
+    assert parse_eval_gpus("0,1") == ["0", "1"]
+    assert parse_eval_gpus("2", device="cuda:2") == ["2"]
+    assert resolve_single_gpu_device("2") == "cuda:2"
+
+    for bad_spec, dev_arg, pat in (
+        ("", "auto", "cannot be empty"),
+        ("foo", "auto", "invalid GPU ID"),
+        ("-1", "auto", "invalid GPU ID"),
+        ("0,0", "auto", "duplicate GPU ID"),
+        ("0,1", "cpu", "Cannot combine --gpus"),
+        ("0", "cpu", "Cannot combine --gpus"),
+        ("0,1", "cuda:0", "Cannot combine multi-GPU"),
+        ("1", "cuda:0", "Conflicting --gpus"),
+    ):
+        with pytest.raises(EvalError, match=pat):
+            parse_eval_gpus(bad_spec, device=dev_arg)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(EvalError, match="CUDA_VISIBLE_DEVICES is empty"):
+        parse_eval_gpus("auto")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert parse_eval_gpus("auto") == ["2", "3"]
+    assert parse_eval_gpus("0") == ["2"]
+    assert resolve_single_gpu_device("2") == "cuda:0"
+    assert resolve_single_gpu_device("3") == "cuda:1"
+    with pytest.raises(EvalError, match="out of range"):
+        parse_eval_gpus("2")
+
+    # 2. Shard spec & stagger validation
+    assert parse_shard_spec("0/2") == (0, 2)
+    assert parse_shard_spec("1/2") == (1, 2)
+    for bad_s in ("0", "2/2", "-1/2", "a/2", "0/0"):
+        with pytest.raises(EvalError, match="Invalid --_shard"):
+            parse_shard_spec(bad_s)
+
+    monkeypatch.delenv("FITQ_SHARD_STAGGER_S", raising=False)
+    assert parse_stagger_seconds() == 0.0
+    monkeypatch.setenv("FITQ_SHARD_STAGGER_S", "0.25")
+    assert parse_stagger_seconds() == pytest.approx(0.25)
+    for bad_st in ("abc", "-0.5", "nan", "inf"):
+        monkeypatch.setenv("FITQ_SHARD_STAGGER_S", bad_st)
+        with pytest.raises(EvalError, match="FITQ_SHARD_STAGGER_S"):
+            parse_stagger_seconds()
+    monkeypatch.delenv("FITQ_SHARD_STAGGER_S", raising=False)
+
+    # 3. Batch-aligned row partitioning invariants
+    for n, m, bs in ((12, 2, 2), (7, 2, 2), (4, 4, 2), (4, 2, 4), (72, 4, 8), (340, 8, 8)):
+        rngs = compute_batch_aligned_ranges(n, m, bs)
+        assert len(rngs) == m
+        covered: list[int] = []
+        for a, b in rngs:
+            assert 0 <= a <= b <= n
+            if b < n and b > a:
+                assert a % bs == 0 and b % bs == 0
+            covered.extend(range(a, b))
+        assert covered == list(range(n))
+
+    # 4. Synthetic 2-shard payloads + planted merge faults + Pass-2 OOM resilience
+    def _mk_shard(
+        s_idx: int,
+        *,
+        r0: int,
+        r1: int,
+        p1_sha: str = "a" * 64,
+        act: str = "a8",
+        orig: str = "/m/orig",
+        sig: str = "s" * 64,
+        p2_status: str | None = None,
+        bad_kl: float | None = None,
+    ) -> tuple[dict, dict[str, np.ndarray]]:
+        rows_l = list(range(r0, r1))
+        n_tok = len(rows_l) * 3
+        r_vec = np.repeat(np.asarray(rows_l, dtype=np.int32), 3)
+        p_vec = np.tile(np.asarray([0, 1, 2], dtype=np.int32), len(rows_l))
+        kl_v = np.full(n_tok, 0.05, dtype=np.float64)
+        if bad_kl is not None:
+            kl_v[0] = bad_kl
+        arrs: dict[str, np.ndarray] = {
+            "p1_row_idx": r_vec, "p1_pos_idx": p_vec,
+            "p1_kl": kl_v, "p1_rev_kl": np.full(n_tok, 0.04, dtype=np.float64),
+            "p1_top1": np.ones(n_tok, dtype=np.bool_), "p1_top5": np.ones(n_tok, dtype=np.bool_),
+            "p1_hc_mask": np.ones(n_tok, dtype=np.bool_), "p1_hc_flip": np.zeros(n_tok, dtype=np.bool_),
+            "p1_nll_o": np.full(n_tok, 1.5, dtype=np.float64), "p1_nll_q": np.full(n_tok, 1.55, dtype=np.float64),
+            "p1_top1_prob": np.full(n_tok, 0.95, dtype=np.float32),
+        }
+        passes: dict = {
+            "pass1": {
+                "pass_name": "standard_4k" if p2_status is not None else None,
+                "status": "ok", "total_rows": 4, "seq_len": 4, "eff_bs": 2,
+                "trimmed_ids_sha256": p1_sha, "row_range": [r0, r1], "orig_row_indices": rows_l,
+                "row_token_sha256": f"rsha_{s_idx}", "row_lengths": [4] * len(rows_l),
+                "row_categories": None, "row_sub_domains": None, "row_sub_langs": None,
+                "scored_tokens": n_tok, "noise_orig_indices": [], "noise_scored_tokens": 0,
+            }
+        }
+        if p2_status is not None:
+            passes["pass2"] = {
+                "pass_name": "long_16k", "status": p2_status, "total_rows": 4, "seq_len": 4, "eff_bs": 2,
+                "trimmed_ids_sha256": "b" * 64, "row_range": [r0, r1], "orig_row_indices": rows_l,
+                "row_token_sha256": f"r2sha_{s_idx}", "row_lengths": [4] * len(rows_l),
+                "row_categories": None, "row_sub_domains": None, "row_sub_langs": None,
+                "scored_tokens": n_tok if p2_status == "ok" else 0, "noise_orig_indices": [], "noise_scored_tokens": 0,
+            }
+            if p2_status == "ok":
+                for k_a, v_a in list(arrs.items()):
+                    arrs["p2_" + k_a[3:]] = v_a.copy()
+        meta = {
+            "format": EVAL_SHARD_FORMAT, "shard_idx": s_idx, "num_shards": 2,
+            "plan_signature": sig, "orig_model": orig, "quant_model": "/m/quant.fitq",
+            "activation": act, "dtype": "bf16", "score_tokens_mode": "auto",
+            "layers_evaluated": 2, "tensors_applied": 14, "a8_matrices": 10,
+            "skipped_tables": [], "in_sample_warning": False, "warnings": [], "passes": passes,
+        }
+        return meta, arrs
+
+    s0_p, s1_p = tmp_path / "s0.npz", tmp_path / "s1.npz"
+    save_shard_payload(s0_p, *_mk_shard(0, r0=0, r1=2))
+    save_shard_payload(s1_p, *_mk_shard(1, r0=2, r1=4))
+    r1_ok, r2_ok, warns_ok, _, _ = merge_shard_payloads([s0_p, s1_p])
+    assert r2_ok is None and warns_ok == [] and int(r1_ok["score_mask_np"].sum()) == 12
+
+    # Missing shard
+    with pytest.raises(EvalError, match="Missing eval shard"):
+        merge_shard_payloads([s0_p, tmp_path / "nonexistent.npz"])
+    # Wrong shard count
+    with pytest.raises(EvalError, match="shard count mismatch"):
+        merge_shard_payloads([s0_p])
+    # Corrupt shard
+    bad_f = tmp_path / "corrupt.npz"
+    bad_f.write_bytes(b"not a zip file")
+    with pytest.raises(EvalError, match="Failed to read eval shard"):
+        load_shard_payload(bad_f)
+    # Mismatched trimmed_ids_sha256
+    s1_bad = tmp_path / "s1_bad.npz"
+    save_shard_payload(s1_bad, *_mk_shard(1, r0=2, r1=4, p1_sha="f" * 64))
+    with pytest.raises(EvalError, match="trimmed_ids_sha256 mismatch"):
+        merge_shard_payloads([s0_p, s1_bad])
+    # Mismatched activation
+    save_shard_payload(s1_bad, *_mk_shard(1, r0=2, r1=4, act="a16"))
+    with pytest.raises(EvalError, match="metadata mismatch on 'activation'"):
+        merge_shard_payloads([s0_p, s1_bad])
+    # Mismatched orig_model
+    save_shard_payload(s1_bad, *_mk_shard(1, r0=2, r1=4, orig="/other/orig"))
+    with pytest.raises(EvalError, match="metadata mismatch on 'orig_model'"):
+        merge_shard_payloads([s0_p, s1_bad])
+    # Non-finite KL in shard
+    save_shard_payload(s1_bad, *_mk_shard(1, r0=2, r1=4, bad_kl=float("nan")))
+    with pytest.raises(EvalError, match="non-finite values"):
+        merge_shard_payloads([s0_p, s1_bad])
+    # Overlapping row indices
+    save_shard_payload(s1_bad, *_mk_shard(1, r0=1, r1=4))
+    with pytest.raises(EvalError, match="Duplicate row index"):
+        merge_shard_payloads([s0_p, s1_bad])
+
+    # Pass 2 OOM in shard 1 -> clean Pass 1 intact + loud OOM warning
+    s0_oom, s1_oom = tmp_path / "s0_oom.npz", tmp_path / "s1_oom.npz"
+    save_shard_payload(s0_oom, *_mk_shard(0, r0=0, r1=2, p2_status="ok"))
+    save_shard_payload(s1_oom, *_mk_shard(1, r0=2, r1=4, p2_status="oom"))
+    r1_m, r2_m, warns_m, _, _ = merge_shard_payloads([s0_oom, s1_oom])
+    assert r2_m is None
+    assert int(r1_m["score_mask_np"].sum()) == 12
+    assert OOM_PASS2_WARNING in warns_m
+
+    # 5. Planted worker failure raises EvalError loudly AND leaves ZERO temp-dir leaks!
+    fail_tmp = tmp_path / "fail_scratch"
+    fail_tmp.mkdir()
+    ids_dummy = torch.ones((4, 8), dtype=torch.int64)
+    mask_dummy = torch.ones((4, 7), dtype=torch.bool)
+    ti_dummy = {
+        "rows": 4, "seq_len": 8, "sha256": "a" * 64, "ids_sha256": "b" * 64,
+        "trimmed_ids_sha256": "b" * 64, "score_tokens_mode": "auto", "unpacked_single_doc": True,
+        "row_lengths": [8, 8, 8, 8],
+    }
+    with pytest.raises(EvalError, match="failed with exit code"):
+        run_sharded_eval(
+            gpu_ids=["0", "1"],
+            orig_dir=tmp_path / "missing_orig_dir",
+            quant_path=tmp_path / "missing_quant.fitq",
+            ids_1=ids_dummy, score_mask_1=mask_dummy, text_info_1=ti_dummy,
+            ids_2=None, score_mask_2=None, text_info_2=None,
+            dual_pass=False, batch_size=2, logit_chunk=64, activation="a8", dtype="fp32",
+            model_settings=None, trust_remote_code=False,
+            teacher_noise=False, teacher_noise_rows=0, long_teacher_noise_rows=0,
+            select_noise_fn=lambda n, g, m: [], extract_row_lens_fn=lambda x, ti: [8] * int(x.shape[0]),
+            quiet=True, shard_tmp_dir=fail_tmp,
+            worker_device_env_fn=lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}),
+            query_free_vram_fn=lambda gids: 0,
+        )
+    assert list(fail_tmp.glob("fitq_eval_shards_*")) == []
+

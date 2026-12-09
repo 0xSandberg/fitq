@@ -4,8 +4,8 @@
   "built_utc": "2026-12-08T07:30:54Z",
   "calib": {
     "file": "default_calib_v4.jsonl.gz",
-    "sha256": "026fd0e6030ae7d7c99dffdcc330c7a40f225fd66c8e352e5df0a0a45cecf575",
-    "bytes": 12664295,
+    "sha256": "9401febafcbabf48262bcfbf5dffc66e8d0353ca9cb90de3c111606df73a47fc",
+    "bytes": 12664395,
     "records": 6956,
     "records_by_domain": {
       "agentic": 1093,
@@ -17,7 +17,6 @@
       "structured": 1025
     },
     "records_by_sub_domain": {
-      "agentic_swe": 44,
       "chat_general": 302,
       "code_edit": 957,
       "code_gen": 684,
@@ -26,6 +25,7 @@
       "extraction_conversion": 134,
       "factual_knowledge": 121,
       "json_schema": 561,
+      "long_agentic_swe": 44,
       "long_code_trees": 25,
       "long_papers": 25,
       "long_qa_synthesis": 22,
@@ -53,20 +53,19 @@
   },
   "eval": {
     "file": "default_eval_v4.jsonl.gz",
-    "sha256": "f68776a0a0ad711ee222e7555b6ae8173042737380cb277c7b0491edfdfdb0ae",
-    "bytes": 4512558,
+    "sha256": "2d41f469d90e76b053fc2a9c330445da1a740b1ac565633d4df950d88593ccd8",
+    "bytes": 4512752,
     "records": 1131,
     "records_by_domain": {
-      "agentic": 252,
+      "agentic": 185,
       "code": 140,
       "chat": 169,
       "multilingual": 160,
       "stem": 130,
-      "long_context": 105,
+      "long_context": 172,
       "structured": 175
     },
     "records_by_sub_domain": {
-      "agentic_swe": 67,
       "chat_general": 42,
       "code_edit": 70,
       "code_gen": 70,
@@ -75,6 +74,7 @@
       "extraction_conversion": 45,
       "factual_knowledge": 42,
       "json_schema": 68,
+      "long_agentic_swe": 67,
       "long_code_trees": 35,
       "long_papers": 35,
       "long_qa_synthesis": 35,
@@ -100,8 +100,8 @@
   },
   "self_calib_seeds": {
     "file": "self_calib_seeds_v4.jsonl.gz",
-    "sha256": "4e6d1497dbfeb200b88339a835a5730a2ad8b35033a54b4c767e979b303a31d6",
-    "bytes": 5019922,
+    "sha256": "aaf4ba1cd5803db47278111386ef5cfaf57606792ece9ac5177a0a205874007e",
+    "bytes": 5019979,
     "records": 2100,
     "records_by_domain": {
       "agentic": 300,
@@ -113,7 +113,6 @@
       "structured": 300
     },
     "records_by_sub_domain": {
-      "agentic_swe": 75,
       "chat_general": 90,
       "code_edit": 135,
       "code_gen": 165,
@@ -122,6 +121,7 @@
       "extraction_conversion": 90,
       "factual_knowledge": 75,
       "json_schema": 105,
+      "long_agentic_swe": 75,
       "long_code_trees": 105,
       "long_papers": 105,
       "long_qa_synthesis": 90,
@@ -313,7 +313,6 @@
         "structured": 0.0996
       },
       "calib_tokens_by_sub_domain": {
-        "agentic_swe": 492520,
         "chat_general": 473724,
         "code_edit": 757092,
         "code_gen": 937222,
@@ -322,6 +321,7 @@
         "extraction_conversion": 315204,
         "factual_knowledge": 395071,
         "json_schema": 368476,
+        "long_agentic_swe": 492520,
         "long_code_trees": 466193,
         "long_papers": 467474,
         "long_qa_synthesis": 406787,
@@ -354,7 +354,7 @@
         "sql_shell": 0.0999
       },
       "code_max_lang_share": 0.1996,
-      "agentic_swe_shares_by_sub_lang": {
+      "long_agentic_swe_shares_by_sub_lang": {
         "python": 0.1077,
         "typescript": 0.2163,
         "cpp": 0.2085,
@@ -363,7 +363,7 @@
         "java": 0.1374,
         "sql_shell": 0.0
       },
-      "agentic_swe_python_share": 0.1077,
+      "long_agentic_swe_python_share": 0.1077,
       "multilingual_tokens_by_sub_lang": {
         "zh": 208346,
         "ar": 206777,
@@ -410,11 +410,6 @@
         "long_qa_synthesis": 22
       },
       "eval_sub_domain_stats": {
-        "agentic_swe": {
-          "n": 67,
-          "eff_n": 52.98,
-          "scored_tokens": 40153
-        },
         "chat_general": {
           "n": 42,
           "eff_n": 37.34,
@@ -454,6 +449,11 @@
           "n": 68,
           "eff_n": 58.46,
           "scored_tokens": 38474
+        },
+        "long_agentic_swe": {
+          "n": 67,
+          "eff_n": 52.98,
+          "scored_tokens": 40153
         },
         "long_code_trees": {
           "n": 35,
@@ -549,7 +549,6 @@
         "structured": 0.0996
       },
       "calib_tokens_by_sub_domain": {
-        "agentic_swe": 498206,
         "chat_general": 471808,
         "code_edit": 746565,
         "code_gen": 931354,
@@ -558,6 +557,7 @@
         "extraction_conversion": 315204,
         "factual_knowledge": 395071,
         "json_schema": 362305,
+        "long_agentic_swe": 498206,
         "long_code_trees": 466193,
         "long_papers": 467474,
         "long_qa_synthesis": 406655,
@@ -590,7 +590,7 @@
         "sql_shell": 0.0999
       },
       "code_max_lang_share": 0.1996,
-      "agentic_swe_shares_by_sub_lang": {
+      "long_agentic_swe_shares_by_sub_lang": {
         "python": 0.1077,
         "typescript": 0.2162,
         "cpp": 0.2085,
@@ -599,7 +599,7 @@
         "java": 0.1373,
         "sql_shell": 0.0
       },
-      "agentic_swe_python_share": 0.1077,
+      "long_agentic_swe_python_share": 0.1077,
       "multilingual_tokens_by_sub_lang": {
         "zh": 207817,
         "ar": 206844,
@@ -646,11 +646,6 @@
         "long_qa_synthesis": 22
       },
       "eval_sub_domain_stats": {
-        "agentic_swe": {
-          "n": 67,
-          "eff_n": 53.17,
-          "scored_tokens": 40634
-        },
         "chat_general": {
           "n": 42,
           "eff_n": 37.34,
@@ -690,6 +685,11 @@
           "n": 68,
           "eff_n": 58.46,
           "scored_tokens": 38474
+        },
+        "long_agentic_swe": {
+          "n": 67,
+          "eff_n": 53.17,
+          "scored_tokens": 40634
         },
         "long_code_trees": {
           "n": 35,
@@ -785,7 +785,6 @@
         "structured": 0.0996
       },
       "calib_tokens_by_sub_domain": {
-        "agentic_swe": 553886,
         "chat_general": 505112,
         "code_edit": 899078,
         "code_gen": 1090025,
@@ -794,6 +793,7 @@
         "extraction_conversion": 343214,
         "factual_knowledge": 409519,
         "json_schema": 440241,
+        "long_agentic_swe": 553886,
         "long_code_trees": 504671,
         "long_papers": 490749,
         "long_qa_synthesis": 430901,
@@ -826,7 +826,7 @@
         "sql_shell": 0.096
       },
       "code_max_lang_share": 0.2044,
-      "agentic_swe_shares_by_sub_lang": {
+      "long_agentic_swe_shares_by_sub_lang": {
         "python": 0.1073,
         "typescript": 0.2213,
         "cpp": 0.2085,
@@ -835,7 +835,7 @@
         "java": 0.1364,
         "sql_shell": 0.0
       },
-      "agentic_swe_python_share": 0.1073,
+      "long_agentic_swe_python_share": 0.1073,
       "multilingual_tokens_by_sub_lang": {
         "zh": 277380,
         "ar": 229768,
@@ -882,11 +882,6 @@
         "long_qa_synthesis": 22
       },
       "eval_sub_domain_stats": {
-        "agentic_swe": {
-          "n": 67,
-          "eff_n": 53.18,
-          "scored_tokens": 44651
-        },
         "chat_general": {
           "n": 42,
           "eff_n": 37.45,
@@ -926,6 +921,11 @@
           "n": 68,
           "eff_n": 57.75,
           "scored_tokens": 44056
+        },
+        "long_agentic_swe": {
+          "n": 67,
+          "eff_n": 53.18,
+          "scored_tokens": 44651
         },
         "long_code_trees": {
           "n": 35,
@@ -1021,7 +1021,6 @@
         "structured": 0.0996
       },
       "calib_tokens_by_sub_domain": {
-        "agentic_swe": 478157,
         "chat_general": 461953,
         "code_edit": 683873,
         "code_gen": 870708,
@@ -1030,6 +1029,7 @@
         "extraction_conversion": 289630,
         "factual_knowledge": 392214,
         "json_schema": 360946,
+        "long_agentic_swe": 478157,
         "long_code_trees": 454101,
         "long_papers": 465552,
         "long_qa_synthesis": 400208,
@@ -1062,7 +1062,7 @@
         "sql_shell": 0.1033
       },
       "code_max_lang_share": 0.2029,
-      "agentic_swe_shares_by_sub_lang": {
+      "long_agentic_swe_shares_by_sub_lang": {
         "python": 0.1078,
         "typescript": 0.2154,
         "cpp": 0.2091,
@@ -1071,7 +1071,7 @@
         "java": 0.1376,
         "sql_shell": 0.0
       },
-      "agentic_swe_python_share": 0.1078,
+      "long_agentic_swe_python_share": 0.1078,
       "multilingual_tokens_by_sub_lang": {
         "zh": 225046,
         "ar": 249435,
@@ -1118,11 +1118,6 @@
         "long_qa_synthesis": 22
       },
       "eval_sub_domain_stats": {
-        "agentic_swe": {
-          "n": 67,
-          "eff_n": 21.96,
-          "scored_tokens": 13586
-        },
         "chat_general": {
           "n": 42,
           "eff_n": 37.22,
@@ -1162,6 +1157,11 @@
           "n": 68,
           "eff_n": 58.14,
           "scored_tokens": 38189
+        },
+        "long_agentic_swe": {
+          "n": 67,
+          "eff_n": 21.96,
+          "scored_tokens": 13586
         },
         "long_code_trees": {
           "n": 35,
