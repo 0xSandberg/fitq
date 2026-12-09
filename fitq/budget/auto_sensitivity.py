@@ -455,7 +455,9 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
 
 
 def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
-    if dev.type == "cuda" and sum(int(p.numel()) * int(p.element_size()) for p in params) <= _vram_budget_bytes(dev, reserve_gib=4.0):
+    tot_b = sum(int(p.numel()) * int(p.element_size()) for p in params)
+    # Require >= 2x tensor bytes + 8 GiB headroom so _rotated_standin_3d + forward never OOM on 512-expert layers.
+    if dev.type == "cuda" and (2 * tot_b) <= _vram_budget_bytes(dev, reserve_gib=8.0):
         return [p.data.detach().clone() for p in params]
     return [p.data.detach().cpu().clone() for p in params]
 
@@ -558,7 +560,13 @@ class _TensorSpillStore:
         tb = int(t.numel()) * int(t.element_size())
         if not first_wins:
             self.pop(key, keep_disk=overwrite_file)
-        if self.vram_dev is not None and _same_device(t.device, self.vram_dev) and (self._vram_bytes + tb <= self.vram_cap_bytes):
+        can_vram = (
+            self.vram_dev is not None
+            and _same_device(t.device, self.vram_dev)
+            and (self._vram_bytes + tb <= self.vram_cap_bytes)
+            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=8.0))
+        )
+        if can_vram:
             self._vram[key] = t.detach().clone()
             self._vram_bytes += tb
             return
@@ -1249,7 +1257,7 @@ def run_auto_sensitivity(
             except ValueError as e:
                 raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
         else:
-            stream_ram_cap_bytes = min(16 << 30, max(1 << 30, int(_available_host_ram_bytes() * 0.30) // max(1, num_shards)))
+            stream_ram_cap_bytes = min(64 << 30, max(1 << 30, int(_available_host_ram_bytes() * 0.30) // max(1, num_shards)))
         hist_ram_cap_bytes = max(2 << 30, (8 << 30) // max(1, num_shards))
         q_cache_cap_bytes = max(2 << 30, (16 << 30) // max(1, num_shards))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
@@ -1453,6 +1461,8 @@ def run_auto_sensitivity(
                         if need_anchor_here and first_layer_y_q is not None:
                             emit_stream("map", l, first_layer_y_q, pt=pt, l=l, start_app=l_apps[0])
                         del first_layer_y_q
+                    if q_cache is not None and not is_last_pt:
+                        q_cache.clear()
             finally:
                 if q_cache is not None:
                     q_cache.clear()

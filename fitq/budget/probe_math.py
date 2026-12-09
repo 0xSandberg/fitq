@@ -106,7 +106,19 @@ def _rotated_standin_3d(
     b_in, b_out = (pow2_block(K) if use_rot_in else 1), (pow2_block(N, 128) if use_rot_out else 1)
     H_in = hadamard_matrix(b_in, dev, torch.float32) if use_rot_in else None
     H_out = hadamard_matrix(b_out, dev, torch.float32) if use_rot_out else None
-    out = torch.empty_like(W3)
+    out_storage_dev = out_dev
+    if out_dev.type == "cuda":
+        need_b = int(W3.numel()) * int(W3.element_size())
+        try:
+            free_b, _ = torch.cuda.mem_get_info(out_dev)
+            if free_b < need_b + (6 << 30):
+                torch.cuda.empty_cache()
+                free_b, _ = torch.cuda.mem_get_info(out_dev)
+            if free_b < need_b + (4 << 30):
+                out_storage_dev = torch.device("cpu")
+        except Exception:
+            pass
+    out = torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev)
     err_vec = torch.empty(E, dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = max(1, int(expert_batch))
@@ -126,7 +138,7 @@ def _rotated_standin_3d(
         Q = ((Q_in.reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) * si[:, None, :]) if use_rot_in else Q_in
         norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         err_vec[e0:e1] = (Q - Wf).pow(2).sum(dim=(-2, -1), dtype=torch.float64)
-        out[e0:e1] = Q.to(out_dev, dtype=orig_dtype)
+        out[e0:e1] = Q.to(out_storage_dev, dtype=orig_dtype)
         del Wf, Wr_in, Wr, scale, Qr, Q_in, Q, si, so
     err_list, norm_list = err_vec.cpu().tolist(), norm_vec.cpu().tolist()
     return out, float(sum(err_list)), float(sum(norm_list)), [round(er / max(nr, 1e-30), 10) for er, nr in zip(err_list, norm_list)]
