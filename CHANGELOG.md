@@ -3,6 +3,30 @@
 All notable changes to the `fitq` converter and tooling are documented here.
 The **FITQ binary format (`FORMAT.md` v1.0)** remains frozen and 100% backward-compatible across all `1.0.x` releases.
 
+## [1.0.2] — 2026-12-10
+
+> **Binary format unchanged:** Every `.fitq` checkpoint created by `1.0.2` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines.
+
+### Quality Improvements (`+0 B` same or smaller file size)
+- **Floor-cancelling smooth 2-point FP32 sensitivity (`--sensitivity-mode 2pt-fp32`, now default):** Probes each unit at a low+high trellis pair (`t2p5`/`t5` on FP32 hidden states) and subtracts the shared perturbation noise floor so mixed-precision bit allocation measures true per-unit sensitivity rather than routing/numerical chaos floor. Eliminates early-layer `t2` collapse while cutting `t2` tensor counts by up to `56–63%` at equal or smaller GPU footprint.
+- **Verified `v4` 7-domain calibration & evaluation corpora (now default):** Upgraded bundled `default_calib.jsonl.gz` (`1,100` docs) and `default_eval.jsonl.gz` (`420` docs) to 7 balanced domains (`agentic`, `chat`, `code`, `long_context`, `multilingual`, `stem`, `structured`) across `21` sub-domains (`long_agentic_swe` grouped under `long_context` so short-context agentic scores are never confounded by truncation).
+- **Equal-byte end-to-end GPU proofs across all 3 architecture archetypes (default CLI, `0` extra bytes):**
+  - **Hybrid DeltaNet MoE (`Qwen4-35B-A3B 3.20 bpw`, `-13.6 MB` smaller GPU payload):** **`-27.59%` lower KL** vs `1.0.1` on `eval_v4` (`0.071358 → 0.051672`, `7/7` domains improved, Top-1 `92.81% → 93.36%`, HC flips `116 → 89`), **`-27.36%`** on `12×8K` long-context (`0.049447 → 0.035917`, Top-1 `93.80% → 94.41%`, HC flips `69 → 49`), **`-15.88%`** on legacy `eval_v2`, and **`-13.90%`** on held-out own-model responses (`hc_flips` `154 → 112`).
+  - **Looped Hybrid MoE (`Inkling-2-Mini 2.89 bpw`, equal bytes):** **`-14.77%` lower KL** vs `1.0.1` on `eval_v4` (`0.028402 → 0.024208`, RevKL `-21.14%`, Top-1 `95.94%`, HC flips `63 → 43`, `ΔPPL` `-49.51%`) and **`-17.48%`** on `eval_v2` (`6/6` domains improved).
+  - **Dense (`Nanbeige4.3-33B 3.20 bpw`, `-1,920 B` smaller):** **`-2.51%` lower KL** (`0.091407 → 0.089115`), **`-11.0%` fewer HC flips** (`308 → 274`), and **`-58.6%` smaller `ΔPPL`** (`+1.19% → +0.49%`), with `0/6` domain regressions.
+
+### Evaluation & Multi-GPU Tooling
+- **Unified 2-pass `4K + 16K` `fitq eval`:** Default preset runs `72 @ 4K + 12 @ 16K = 84` documents across all `7` domains and `21` sub-domains (with automatic Pass-2 OOM fallback and `--no-long` opt-out); `--preset full` evaluates all `420` documents (`340 @ 4K + 80 @ 16K` = exact `20` documents per sub-domain). Legacy `--preset fast` removed.
+- **Bit-exact multi-GPU `fitq eval --gpus auto|0,1,...`:** Row-shards evaluation across multiple GPUs with deterministic merge (`0.0` KL delta vs single-GPU reference).
+- **21-sub-domain reporting & `fitq eval-compare`:** Per-domain and per-sub-domain KL, Reverse KL, Top-1 agreement, high-confidence flips, and perplexity diffs.
+
+### Architecture, Memory & Reliability
+- **Declarative `FamilyAdapter` plugin architecture:** Refactored all custom model families onto `ModelCapabilities` + `FamilyAdapter` ABC with shared `_common` helpers, eliminating hardcoded family branches from core orchestration and enforcing plugin boundaries via automated contract tests.
+- **Wide-`d_ff` `H_out` & low-VRAM sensitivity hardening:** Accounted for `H_out` Gram accumulators and FP64 PSD scratch in `--segment auto`, scaled sensitivity VRAM reserves proportionally to card size, prevented 512-expert VRAM OOMs, resolved nested Linux `/proc/self/cgroup` memory caps, and capped aggregate sensitivity stream RAM cache `<= 32 GiB` across shards.
+- **Community memory fixes (`#9`, `#10`, `#11` by `0xSandberg`):** Released trailing expert sub-chunk buffers before the next tap group, formed `Rg` and the Hessian blend in place, and added opt-in `gc.collect()` + per-tap-group memory logging.
+- **Pre-flight advisories & defensive fixes:** Added linear-attention backend pre-flight advisory, guarded `hout.py` `_Rows.abort()` against partial-init `AttributeError` in `__del__`, extracted clean modular submodules (`runner.py`, `a8.py`, `solver.py`, `subprocess_orch.py`, `driver_workers.py`, `eval_text.py`, `eval_shards.py`), and added an anti-sprawl + hardening invariant test suite.
+- **Verified release gate:** `315` GPU+CPU pytest tests (`0` failed, `0` skipped), `19/19` `FORMAT.md` spec vectors (+ planted-fault RED), bit-exact 2-GPU `fitq eval` parity, and isolated wheel/sdist build verification.
+
 ## [1.0.1] — 2026-12-08
 
 > **Binary format unchanged:** Every `.fitq` checkpoint created by `1.0.1` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines.
