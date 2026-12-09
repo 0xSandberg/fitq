@@ -3,7 +3,7 @@
 Run: Ergo, fitq v1.0.1 (b2f7e38) plus the patches listed in `data/README.md`. One lead and five `--worker` processes,
 each on its own CMP 170HX (64 GB, sm_80), `--offload-experts always`, `--tap-chunk 16`, 376 GiB host RAM, two of the
 eight cards idle. Layer loads are serialised with the optional `FITQ_EXPERT_LOAD_LOCK` workaround
-(`patches/0102-ergo-expert-load-lock.patch`).
+(`data/patches/0102-ergo-expert-load-lock.patch`).
 
 ## lock-waits.csv
 

@@ -1,0 +1,80 @@
+From 6556af539f775719145563f90438ee7cd8de5bb8 Mon Sep 17 00:00:00 2001
+From: 0xSandberg <0xSandberg@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:56:28 -0600
+Subject: [PATCH] ergo: opt-in cross-process lock around the per-layer load
+ (FITQ_EXPERT_LOAD_LOCK)
+
+Workaround for multi-process runs on one host: with FITQ_EXPERT_LOAD_LOCK=<path>, ErgoArch.build_layer takes an exclusive flock before read_layer and releases it after the fill loop (the base build_mtp likewise), logging the wait. Unset: no change. POSIX only (fcntl).
+---
+ fitq/convert/arch.py          | 14 ++++++++++++++
+ fitq/convert/families/ergo.py | 15 +++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/fitq/convert/arch.py b/fitq/convert/arch.py
+index 3d99fa6..536c3ac 100644
+--- a/fitq/convert/arch.py
++++ b/fitq/convert/arch.py
+@@ -1009,6 +1009,17 @@ class Qwen35Arch:
+         m = m.to(self.dtype)
+         meta_params = dict(m.named_parameters())
+         offload_names, chunk_size = self._plan_layer_offload(meta_params, "MTP", prefix="layers.0.")
++        # FITQ_EXPERT_LOAD_LOCK (opt-in): as in ErgoArch.build_layer, one process at a time loads the MTP block
++        _lk_path = os.environ.get("FITQ_EXPERT_LOAD_LOCK")
++        _lk_fh = None
++        if _lk_path and offload_names:
++            import fcntl, time
++            _lk_t0 = time.monotonic()
++            _lk_fh = open(_lk_path, "a")
++            fcntl.flock(_lk_fh, fcntl.LOCK_EX)
++            _lk_waited = time.monotonic() - _lk_t0
++            _lk_log = getattr(self, "offload_log", None) or (lambda msg: print(msg, flush=True))
++            _lk_log(f"[expert-load-lock] MTP: acquired after {_lk_waited:.1f}s wait")
+         for pname, p in meta_params.items():
+             target_dev = torch.device("cpu") if pname in offload_names else self.dev
+             set_module_tensor(m, pname, torch.empty(p.shape, dtype=p.dtype, device=target_dev))
+@@ -1040,6 +1051,9 @@ class Qwen35Arch:
+             target_dev = torch.device("cpu") if rel in offload_names else self.dev
+             params[rel].data = t.to(target_dev, dst_dt)
+             filled.add(rel)
++        if _lk_fh is not None:
++            _lk_fh.close()
++            _lk_fh = None
+         missing = [n_ for n_ in params if n_ not in filled]
+         if missing:
+             raise KeyError(f"MTP: parameters without a checkpoint tensor: {missing}")
+diff --git a/fitq/convert/families/ergo.py b/fitq/convert/families/ergo.py
+index 5d4f089..18b1e15 100644
+--- a/fitq/convert/families/ergo.py
++++ b/fitq/convert/families/ergo.py
+@@ -417,6 +417,18 @@ class ErgoArch(BaseArch):
+     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+         from fitq.convert.arch import set_module_tensor
+         from fitq.format.blockfp_gpu import materialize_tensor
++        # FITQ_EXPERT_LOAD_LOCK=<path> (opt-in, POSIX): an exclusive flock held from read_layer through the fill loop,
++        # so processes sharing one host stage a layer one at a time instead of all at the same layer boundary
++        import os, fcntl, time
++        _lk_path = os.environ.get("FITQ_EXPERT_LOAD_LOCK")
++        _lk_fh = None
++        if _lk_path:
++            _lk_t0 = time.monotonic()
++            _lk_fh = open(_lk_path, "a")
++            fcntl.flock(_lk_fh, fcntl.LOCK_EX)
++            _lk_waited = time.monotonic() - _lk_t0
++            _lk_log = getattr(self, "offload_log", None) or (lambda msg: print(msg, flush=True))
++            _lk_log(f"[expert-load-lock] layer {l}: acquired after {_lk_waited:.1f}s wait")
+         raw = self.read_layer(l, self.read_pool) if raw is None else raw
+         offload_names, chunk_size = self._plan_layer_offload(raw, f"layer {l}")
+         with torch.device("meta"):
+@@ -433,6 +445,9 @@ class ErgoArch(BaseArch):
+             target_dev = torch.device("cpu") if name in offload_names else self.dev
+             set_module_tensor(layer, name, materialize_tensor(t, target_dev, target_dt, compute_device=self.dev))
+             filled.add(name)
++        if _lk_fh is not None:
++            _lk_fh.close()
++            _lk_fh = None
+         missing = [n for n, _ in layer.named_parameters() if n not in filled]
+         if missing:
+             raise KeyError(f"layer {l}: parameters without a checkpoint tensor: {missing}")
+-- 
+2.43.0
+
