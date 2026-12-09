@@ -1007,69 +1007,140 @@ def test_eval_reverse_kl_hallucination_vs_mode_drop_and_e2e(tmp_path: Path):
 
 
 def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
-    """Default rows=56 (8/domain), --preset fast=28 (4/domain), --preset full=210 (30/domain),
-    explicit --rows override works, and combining --preset with --rows refuses loudly."""
+    """Unified 2-pass defaults (72@4K + 12@16K = 84), --preset full (340@4K + 80@16K = 420,
+    exact 20/sub-domain across all 21 bundled sub-domains), --preset fast removed, and
+    combining --preset with --rows refuses loudly."""
     from fitq.eval import (
         DEFAULT_EVAL_ROWS,
+        DEFAULT_EVAL_SEQ_LEN,
+        DEFAULT_LONG_EVAL_ROWS,
+        DEFAULT_LONG_EVAL_SEQ_LEN,
+        DEFAULT_TEACHER_NOISE_ROWS,
         EVAL_PRESETS,
+        FULL_EVAL_PER_SUB_DOMAIN,
+        LONG_EVAL_SUB_DOMAINS,
+        STANDARD_EVAL_DOMAINS,
         EvalError,
         _load_eval_tokens,
         build_parser,
         main as eval_main,
         resolve_eval_rows,
     )
-    from fitq.text.ingest import DEFAULT_EVAL_DOMAIN_WEIGHTS, default_eval_source
+    from fitq.text.ingest import default_eval_source
+    from fitq.text.schema import CANONICAL_V4_DOMAINS, CANONICAL_V4_SUB_DOMAINS
 
-    assert DEFAULT_EVAL_ROWS == 56
-    assert EVAL_PRESETS == {"fast": 28, "full": 210}
+    assert DEFAULT_EVAL_SEQ_LEN == 4096
+    assert DEFAULT_LONG_EVAL_SEQ_LEN == 16384
+    assert DEFAULT_EVAL_ROWS == 72
+    assert DEFAULT_LONG_EVAL_ROWS == 12
+    assert FULL_EVAL_PER_SUB_DOMAIN == 20
+    assert DEFAULT_TEACHER_NOISE_ROWS == 12
+    assert EVAL_PRESETS == {"full": 420}
+    assert "fast" not in EVAL_PRESETS
+    assert set(LONG_EVAL_SUB_DOMAINS) == {"long_code_trees", "long_papers", "long_qa_synthesis", "agentic_swe"}
+    assert set(STANDARD_EVAL_DOMAINS) == {"agentic", "code", "chat", "multilingual", "stem", "structured"}
 
-    assert resolve_eval_rows(None, None) == 56
-    assert resolve_eval_rows(None, "fast") == 28
-    assert resolve_eval_rows(None, "full") == 210
+    assert resolve_eval_rows(None, None) == 72
+    assert resolve_eval_rows(None, "full") == 420
     assert resolve_eval_rows(12, None) == 12
 
-    # Planted fault: combining --preset and --rows MUST raise EvalError and CLI MUST return non-zero
-    with pytest.raises(EvalError, match="Cannot combine --preset"):
-        resolve_eval_rows(12, "fast")
-    with pytest.raises(EvalError, match="Cannot combine --preset"):
-        resolve_eval_rows(210, "full")
+    # Planted faults: removed --preset fast, unknown preset, and combining --preset with --rows MUST fail loudly
+    with pytest.raises(EvalError, match="Unsupported --preset"):
+        resolve_eval_rows(None, "fast")
     with pytest.raises(EvalError, match="Unsupported --preset"):
         resolve_eval_rows(None, "bogus")
+    with pytest.raises(EvalError, match="Cannot combine --preset"):
+        resolve_eval_rows(420, "full")
 
     p = build_parser()
     a_def = p.parse_args(["--orig", "m", "--quant", "q"])
-    assert a_def.rows is None and a_def.preset is None
-    assert resolve_eval_rows(a_def.rows, a_def.preset) == 56
-    a_fast = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "fast"])
-    assert resolve_eval_rows(a_fast.rows, a_fast.preset) == 28
+    assert a_def.rows is None and a_def.preset is None and a_def.seq_len is None and a_def.no_long is False
+    assert resolve_eval_rows(a_def.rows, a_def.preset) == 72
     a_full = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "full"])
-    assert resolve_eval_rows(a_full.rows, a_full.preset) == 210
+    assert resolve_eval_rows(a_full.rows, a_full.preset) == 420
+    a_nolong = p.parse_args(["--orig", "m", "--quant", "q", "--no-long"])
+    assert a_nolong.no_long is True
 
-    rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--preset", "fast", "--rows", "16"])
+    # CLI must reject removed --preset fast and conflicting --preset full + --rows
+    with pytest.raises(SystemExit) as exc_fast:
+        p.parse_args(["--orig", "m", "--quant", "q", "--preset", "fast"])
+    assert exc_fast.value.code != 0
+    rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--preset", "full", "--rows", "16"])
     assert rc_conflict != 0
 
-    # Verify bundled default_eval.jsonl.gz draws exact equal counts per domain for fast (4), default (8), full (30)
+    # Verify REAL bundled default_eval.jsonl.gz draws exact expected counts for BOTH default (72+12=84)
+    # and --preset full (340+80=420, EXACTLY 20 in every single one of all 21 sub-domains, 0 skipped agentic_swe)!
+    # Use a 4-char/token BPE-like tokenizer wrapper over _ByteChatTok so realistic token lengths are exercised.
+    class _Chunk4ChatTok(_ByteChatTok):
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            b = text.encode("utf-8", errors="replace")
+            return [max(1, (b[i] + b[min(i + 1, len(b) - 1)]) % 250) for i in range(0, len(b), 4)] if b else []
+
     def_src = default_eval_source()
     assert def_src is not None
-    tok = _ByteChatTok()
-    for preset_name, expected_total, expected_per_dom in (
-        ("fast", 28, 4),
-        (None, 56, 8),
-        ("full", 210, 30),
-    ):
-        n_rows = resolve_eval_rows(None, preset_name)
-        _, _, _, info = _load_eval_tokens(
-            [def_src],
-            tmp_path,
-            max_rows=n_rows,
-            seq_len=2048,
-            domain_weights=dict(DEFAULT_EVAL_DOMAIN_WEIGHTS),
-            score_tokens="all",
-            tokenizer=tok,
-        )
-        assert info["rows"] == expected_total
-        assert len(info["domains"]) == 7
-        assert all(cnt == expected_per_dom for cnt in info["domains"].values())
+    tok = _Chunk4ChatTok()
+    all_v4_sds = {sd for sds in CANONICAL_V4_SUB_DOMAINS.values() for sd in sds}
+    std_v4_sds = all_v4_sds - set(LONG_EVAL_SUB_DOMAINS)
+    assert len(all_v4_sds) == 21 and len(std_v4_sds) == 17
+
+    # 1. Default 2-pass selection: 72 @ 4096 (12/domain across 6 standard domains) + 12 @ 16384 (3/long sub-domain) = 84
+    _, _, _, info_d1 = _load_eval_tokens(
+        [def_src], tmp_path, max_rows=DEFAULT_EVAL_ROWS, seq_len=DEFAULT_EVAL_SEQ_LEN,
+        score_tokens="auto", tokenizer=tok, exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
+    )
+    _, _, _, info_d2 = _load_eval_tokens(
+        [def_src], tmp_path, max_rows=DEFAULT_LONG_EVAL_ROWS, seq_len=DEFAULT_LONG_EVAL_SEQ_LEN,
+        score_tokens="auto", tokenizer=tok, include_sub_domains=LONG_EVAL_SUB_DOMAINS,
+        per_sub_domain=DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS),
+    )
+    assert info_d1["rows"] == 72
+    assert sorted(info_d1["domains"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert all(cnt == 12 for cnt in info_d1["domains"].values())
+    assert set(info_d1["sub_domains"].keys()) == std_v4_sds
+    assert info_d1["skipped_no_asst_docs"] == 0
+    assert info_d2["rows"] == 12
+    assert set(info_d2["sub_domains"].keys()) == set(LONG_EVAL_SUB_DOMAINS)
+    assert all(cnt == 3 for cnt in info_d2["sub_domains"].values())
+    assert info_d2["skipped_no_asst_docs"] == 0
+    combined_def_doms: dict[str, int] = {}
+    for dmap in (info_d1["domains"], info_d2["domains"]):
+        for k, v in dmap.items():
+            combined_def_doms[k] = combined_def_doms.get(k, 0) + v
+    assert sum(combined_def_doms.values()) == 84
+    assert set(combined_def_doms.keys()) == set(CANONICAL_V4_DOMAINS)
+    assert combined_def_doms["agentic"] == 15 and combined_def_doms["long_context"] == 9
+    assert set(info_d1["sub_domains"].keys()) | set(info_d2["sub_domains"].keys()) == all_v4_sds
+
+    # Sub-lang stratification check: 6 code_gen draws in default Pass 1 hit 6 distinct programming languages
+    cg_langs = {
+        sl for sd, sl in zip(info_d1["row_sub_domains"], info_d1["row_sub_langs"])
+        if sd == "code_gen" and sl is not None
+    }
+    assert len(cg_langs) == 6
+
+    # 2. --preset full 2-pass selection: 340 @ 4096 (20 x 17) + 80 @ 16384 (20 x 4) = 420 (exact 20/sub-domain in all 21!)
+    _, _, _, info_f1 = _load_eval_tokens(
+        [def_src], tmp_path, max_rows=FULL_EVAL_PER_SUB_DOMAIN * 17, seq_len=DEFAULT_EVAL_SEQ_LEN,
+        score_tokens="auto", tokenizer=tok, exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
+        per_sub_domain=FULL_EVAL_PER_SUB_DOMAIN,
+    )
+    _, _, _, info_f2 = _load_eval_tokens(
+        [def_src], tmp_path, max_rows=FULL_EVAL_PER_SUB_DOMAIN * len(LONG_EVAL_SUB_DOMAINS),
+        seq_len=DEFAULT_LONG_EVAL_SEQ_LEN, score_tokens="auto", tokenizer=tok,
+        include_sub_domains=LONG_EVAL_SUB_DOMAINS, per_sub_domain=FULL_EVAL_PER_SUB_DOMAIN,
+    )
+    assert info_f1["rows"] == 340
+    assert set(info_f1["sub_domains"].keys()) == std_v4_sds
+    assert all(cnt == 20 for cnt in info_f1["sub_domains"].values())
+    assert info_f1["skipped_no_asst_docs"] == 0
+    assert info_f2["rows"] == 80
+    assert set(info_f2["sub_domains"].keys()) == set(LONG_EVAL_SUB_DOMAINS)
+    assert all(cnt == 20 for cnt in info_f2["sub_domains"].values())
+    assert info_f2["skipped_no_asst_docs"] == 0
+    combined_full_sds = {**info_f1["sub_domains"], **info_f2["sub_domains"]}
+    assert len(combined_full_sds) == 21
+    assert sum(combined_full_sds.values()) == 420
+    assert all(cnt == 20 for cnt in combined_full_sds.values())
 
 
 def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
@@ -1719,3 +1790,204 @@ def test_eval_compare_subdomains_and_legacy_v2_v4_alias_mapping():
     bad_sd = [dict(cand_v4[0], sub_domain="code_edit"), *cand_v4[1:]]
     with pytest.raises(EvalCompareError, match="Sub-domain mismatch"):
         compare_eval_reports(_mk(base_v4), _mk(bad_sd))
+
+
+def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Path, monkeypatch):
+    """End-to-end 2-pass eval (standard 4K + long 16K merge, eval-compare, --no-long,
+    explicit --seq-len/--rows single-pass, planted Pass 2 CUDA OOM graceful fallback,
+    and planted invalid --preset fast refusal)."""
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    import fitq.eval as fq_eval
+    from fitq.eval import (
+        EvalError,
+        LONG_EVAL_SUB_DOMAINS,
+        STANDARD_EVAL_DOMAINS,
+        evaluate_checkpoint,
+        format_eval_report,
+    )
+    from fitq.eval_compare import compare_eval_reports, format_compare_report
+    from fitq.text.schema import CANONICAL_V4_DOMAINS, CANONICAL_V4_SUB_DOMAINS
+
+    # Build a tiny Qwen3 checkpoint supporting >2K sequences so Pass 2 exercises real 0-2K + 2K-8K buckets
+    orig_dir = tmp_path / "tiny_qwen3_2pass"
+    torch.manual_seed(91)
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=4096,
+        tie_word_embeddings=False,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    orig_dir.mkdir()
+    cfg.save_pretrained(orig_dir)
+    (orig_dir / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (orig_dir / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}\n', encoding="utf-8")
+    sd = {k: v.detach().to(torch.float32).contiguous() for k, v in model.state_dict().items()}
+    save_file(sd, str(orig_dir / "model.safetensors"))
+
+    q_p8 = tmp_path / "fitq_2pass_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+    q_bad = tmp_path / "fitq_2pass_bad"
+    _write_fitq_from_sd(q_bad, orig_dir, sd, quantize_linears=True, corrupt_noise=0.4)
+
+    # Synthetic v4 corpus covering all 7 domains and all 21 sub-domains:
+    # - 17 standard sub-domains: short docs (~70-110 tokens)
+    # - 4 long sub-domains (incl. chat-style agentic_swe): long docs (~2,200 tokens, crossing 2K bucket!)
+    synth_v4 = tmp_path / "default_eval_synth_v4.jsonl"
+    recs: list[dict] = []
+    for dom, sds in CANONICAL_V4_SUB_DOMAINS.items():
+        for sd_i, sd_name in enumerate(sds):
+            for k in range(3):
+                if sd_name == "agentic_swe":
+                    recs.append({
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "sub_lang": ("python", "rust", "go")[k],
+                        "messages": [
+                            {"role": "user", "content": f"SWE repo trace {k}: " + ("context_line_abc " * 115)},
+                            {"role": "assistant", "content": f"Patch {k}: " + ("def fix(): return True\n" * 16)},
+                        ],
+                    })
+                elif sd_name in LONG_EVAL_SUB_DOMAINS:
+                    recs.append({
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "text": f"Long {sd_name} #{k}: " + (f"LONGSEG{sd_i}{k}_" * 220),
+                    })
+                else:
+                    rec: dict = {
+                        "category": dom,
+                        "sub_domain": sd_name,
+                        "text": f"Std {dom}/{sd_name} #{k}: " + (chr(65 + ((sd_i + k) % 20)) * 40),
+                    }
+                    if dom in ("code", "multilingual"):
+                        rec["sub_lang"] = ("python", "cpp", "rust")[k] if dom == "code" else ("es", "ja", "fr")[k]
+                    recs.append(rec)
+    synth_v4.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    # Point bundled default_eval_source to our synthetic v4 corpus and scale row targets for fast CPU e2e
+    monkeypatch.setattr(fq_eval, "default_eval_source", lambda: str(synth_v4))
+    monkeypatch.setattr(fq_eval, "DEFAULT_EVAL_ROWS", 12)       # 2/domain across 6 standard domains
+    monkeypatch.setattr(fq_eval, "DEFAULT_LONG_EVAL_ROWS", 4)   # 1/sub-domain across 4 long sub-domains
+    monkeypatch.setattr(fq_eval, "FULL_EVAL_PER_SUB_DOMAIN", 2) # 2/sub-domain -> 34 + 8 = 42
+
+    tok = _ByteChatTok()
+
+    # 1. End-to-end 2-pass default run (bf16 + teacher noise + full merge across Pass 1 and Pass 2)
+    rep_p8 = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], batch_size=2,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6, quiet=True,
+    )
+    assert rep_p8["text"]["rows"] == 16
+    assert "passes" in rep_p8["text"] and len(rep_p8["text"]["passes"]) == 2
+    assert rep_p8["text"]["passes"][0]["name"] == "standard_4k"
+    assert rep_p8["text"]["passes"][0]["rows"] == 12
+    assert rep_p8["text"]["passes"][1]["name"] == "long_16k"
+    assert rep_p8["text"]["passes"][1]["rows"] == 4
+    assert rep_p8["text"]["passes"][1]["seq_len"] > 2048
+    assert rep_p8["text"]["seq_len"] == rep_p8["text"]["passes"][1]["seq_len"]
+    assert sorted(rep_p8["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
+    assert rep_p8["by_domain"]["long_context"]["doc_count"] == 3
+    assert rep_p8["by_domain"]["agentic"]["doc_count"] == 3  # 2 std + 1 agentic_swe
+    assert set(LONG_EVAL_SUB_DOMAINS).issubset(set(rep_p8["by_sub_domain"].keys()))
+    assert all(rep_p8["by_sub_domain"][sd]["doc_count"] == 1 for sd in LONG_EVAL_SUB_DOMAINS)
+    assert "by_position" in rep_p8 and list(rep_p8["by_position"].keys()) == ["0-2K", "2K-8K"]
+    assert rep_p8["by_position"]["2K-8K"]["tokens_evaluated"] > 0
+    assert len(rep_p8["per_row"]) == 16
+    assert all("seq_len" in r and int(r["seq_len"]) >= 2 for r in rep_p8["per_row"])
+    assert sum(1 for r in rep_p8["per_row"] if r["seq_len"] > 2048) == 4
+    assert "teacher_noise_floor" in rep_p8 and rep_p8["teacher_noise_floor"]["rows"] == 10  # 6 std + 4 long
+    assert not any("Truncated" in w for w in rep_p8.get("warnings", []))
+
+    txt_p8 = format_eval_report(rep_p8)
+    p1_sl = rep_p8["text"]["passes"][0]["seq_len"]
+    p2_sl = rep_p8["text"]["passes"][1]["seq_len"]
+    assert f"16 rows (12x{p1_sl} + 4x{p2_sl})" in txt_p8
+    assert "By Domain:" in txt_p8
+    assert "By Sub-Domain:" in txt_p8
+    assert "By Position Bucket:" in txt_p8 and "2K-8K" in txt_p8
+
+    # 2. Second 2-pass report (corrupted quant) + fitq eval-compare between two 2-pass reports!
+    rep_bad = evaluate_checkpoint(
+        orig_dir, q_bad, [str(synth_v4)], batch_size=2,
+        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
+    )
+    assert rep_bad["text"]["trimmed_ids_sha256"] == rep_p8["text"]["trimmed_ids_sha256"]
+    cmp = compare_eval_reports(rep_p8, rep_bad, base_label="p8", cand_label="bad", n_boot=200, seed=0)
+    assert cmp["doc_count"] == 16
+    assert cmp["pooled"]["delta_pct"] > 50.0
+    assert sorted(cmp["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
+    assert set(LONG_EVAL_SUB_DOMAINS).issubset(set(cmp["by_sub_domain"].keys()))
+    assert "FITQ Paired Evaluation Comparison" in format_compare_report(cmp)
+
+    # 3. --no-long skips Pass 2, keeps only the 6 standard domains, and emits 0 long-context truncation warnings
+    rep_nolong = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], no_long=True, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_nolong["text"]["rows"] == 12
+    assert "passes" not in rep_nolong["text"]
+    assert sorted(rep_nolong["by_domain"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert "long_context" not in rep_nolong["by_domain"]
+    assert all(sd not in rep_nolong["by_sub_domain"] for sd in LONG_EVAL_SUB_DOMAINS)
+    assert rep_nolong["text"]["truncated_long_context_docs"] == 0
+    assert not any("Truncated" in w for w in rep_nolong.get("warnings", []))
+
+    # 4. Explicit --seq-len or explicit --rows runs single-pass (no dual-pass)
+    rep_seq = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], seq_len=128, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert "passes" not in rep_seq["text"]
+    assert rep_seq["text"]["seq_len"] <= 128
+
+    rep_rows = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], rows=7, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert "passes" not in rep_rows["text"]
+    assert rep_rows["text"]["rows"] == 7
+
+    # 5. Planted torch.cuda.OutOfMemoryError in Pass 2 degrades gracefully with warning and intact Pass 1 results
+    real_run_pass = fq_eval._run_eval_pass
+    call_count = {"n": 0}
+    freed = {"called": False}
+
+    def _oom_on_pass2(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise torch.cuda.OutOfMemoryError("simulated 16K OOM")
+        return real_run_pass(*args, **kwargs)
+
+    def _spy_free(dev, *args, **kwargs):
+        freed["called"] = True
+
+    monkeypatch.setattr(fq_eval, "_run_eval_pass", _oom_on_pass2)
+    monkeypatch.setattr(fq_eval, "free_cuda_mem", _spy_free)
+    rep_oom = evaluate_checkpoint(
+        orig_dir, q_p8, [str(synth_v4)], batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert call_count["n"] == 2
+    assert freed["called"] is True
+    assert rep_oom["text"]["rows"] == 12
+    assert "passes" not in rep_oom["text"]
+    assert sorted(rep_oom["by_domain"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert rep_oom["metrics"]["kl_mean"] == pytest.approx(rep_nolong["metrics"]["kl_mean"], rel=1e-9, abs=1e-12)
+    assert any(
+        "Skipped 16K long-context pass due to CUDA OOM; returning 4K results only (pass --no-long to skip explicitly)." in w
+        for w in rep_oom.get("warnings", [])
+    )
+
+    # 6. Planted invalid preset (--preset fast) fails loudly with EvalError
+    with pytest.raises(EvalError, match="Unsupported --preset"):
+        evaluate_checkpoint(
+            orig_dir, q_p8, [str(synth_v4)], preset="fast",
+            device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+        )

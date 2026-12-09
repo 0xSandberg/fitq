@@ -1,0 +1,623 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Held-out evaluation text loading, sub-domain/sub-language stratification, and overlap checks."""
+from __future__ import annotations
+
+from collections import Counter
+import hashlib
+import json
+import math
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from fitq.text.ingest import (
+    IngestError,
+    StructuredDoc,
+    _allocate_counts,
+    _encode_tokens,
+    _fingerprint_sources,
+    _has_reasoning_trace,
+    _load_plan_structured_documents,
+    _load_tokenizer,
+    _message_char_len,
+    _render_chat_messages,
+    _stratified_doc_order,
+    find_assistant_token_spans as _find_assistant_token_spans,
+    parse_domain_weights,
+    parse_text_specs,
+    resolve_pad_token_id as _resolve_pad_token_id,
+)
+
+SCORE_TOKEN_MODES = ("auto", "assistant", "all")
+
+
+class EvalError(ValueError):
+    """Raised on invalid eval inputs, mismatched checkpoints, or non-finite logits."""
+
+
+def _attach_tag_summaries(
+    info: dict,
+    *,
+    row_categories: list[str] | None = None,
+    row_sub_domains: list[str | None] | None = None,
+    row_sub_langs: list[str | None] | None = None,
+    n_rows: int | None = None,
+) -> None:
+    if row_categories is not None:
+        cats = [str(c) for c in (row_categories[:n_rows] if n_rows is not None else row_categories)]
+        info["row_categories"] = cats
+        info["domains"] = dict(sorted(Counter(cats).items()))
+    if row_sub_domains is not None:
+        sds = list(row_sub_domains[:n_rows] if n_rows is not None else row_sub_domains)
+        if any(sd is not None for sd in sds):
+            info["row_sub_domains"] = sds
+            info["sub_domains"] = dict(sorted(Counter(sd for sd in sds if sd is not None).items()))
+    if row_sub_langs is not None:
+        sls = list(row_sub_langs[:n_rows] if n_rows is not None else row_sub_langs)
+        if any(sl is not None for sl in sls):
+            info["row_sub_langs"] = sls
+
+
+def _combined_trimmed_sha256(
+    passes: list[tuple[torch.Tensor, list[int]]],
+) -> str:
+    """Deterministic SHA-256 across concatenated trimmed unpadded token rows of multiple passes."""
+    h = hashlib.sha256()
+    for p_ids, p_lens in passes:
+        arr = p_ids.detach().cpu().numpy()
+        for r_i, r_len in enumerate(p_lens):
+            ln = int(r_len)
+            h.update(ln.to_bytes(8, "little"))
+            h.update(arr[r_i, :ln].astype(np.int64, copy=False).tobytes())
+    return h.hexdigest()
+
+
+def _load_eval_tokens(
+    text_specs: list[str],
+    model_dir: Path,
+    *,
+    max_rows: int,
+    seq_len: int,
+    domain_weights: str | dict[str, float] | None = None,
+    score_tokens: str = "auto",
+    trust_remote_code: bool = False,
+    tokenizer: Any = None,
+    include_sub_domains: set[str] | tuple[str, ...] | None = None,
+    exclude_sub_domains: set[str] | tuple[str, ...] | None = None,
+    per_sub_domain: int | None = None,
+    _preloaded: tuple[list[dict], list[StructuredDoc]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+    """Load held-out evaluation token IDs ``[rows, seq_len]`` plus ``(valid_mask, score_mask, info)``.
+
+    For JSONL / chat / text / HF dataset inputs, each row contains at most ONE single document
+    (never concatenating unrelated documents across boundaries) with right-padding excluded via
+    ``valid_mask`` and optional assistant-turn selection via ``score_mask``.
+    Bare ``.pt`` tensors and pre-packed directories remain backward-compatible (all tokens scored).
+    """
+    if not text_specs:
+        raise EvalError(
+            "No held-out evaluation text specified. Pass --text FILE.jsonl, --text packed_dir/, "
+            "or --text hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
+        )
+    if int(max_rows) < 1:
+        raise EvalError(f"--rows must be >= 1, got {max_rows}")
+    if int(seq_len) < 2:
+        raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {seq_len}")
+    score_mode = str(score_tokens).strip().lower()
+    if score_mode not in SCORE_TOKEN_MODES:
+        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
+
+    if len(text_specs) == 1:
+        p = Path(text_specs[0])
+        is_pt = p.is_file() and p.suffix == ".pt"
+        is_dir = p.is_dir() and (p / "tokens.pt").is_file()
+        if is_pt or is_dir:
+            if score_mode == "assistant":
+                kind_s = "a bare token tensor" if is_pt else "pre-packed directory"
+                raise EvalError(f"--score-tokens assistant cannot be used with {kind_s} ({p}) that has no chat turn metadata")
+            tok_file = p if is_pt else (p / "tokens.pt")
+            ids = torch.load(tok_file, weights_only=True)
+            if is_pt and (not isinstance(ids, torch.Tensor) or ids.dim() != 2):
+                raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
+            ids = ids.to(torch.int64).contiguous()
+            sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
+            ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+            row_cats: list[str] | None = None
+            row_sub_doms: list[str | None] | None = None
+            row_sub_langs: list[str | None] | None = None
+            if is_pt:
+                if domain_weights is not None:
+                    raise EvalError(f"--domain-weights cannot be used with a bare token tensor ({p}) that has no domain tags")
+            else:
+                man_path = p / "manifest.json"
+                if man_path.is_file():
+                    try:
+                        man = json.loads(man_path.read_text(encoding="utf-8"))
+                        nr = int(ids.shape[0])
+                        def _opt_tags(key: str) -> list[str | None] | None:
+                            raw_t = man.get(key)
+                            if isinstance(raw_t, list) and len(raw_t) >= nr:
+                                return [(str(x).strip() if isinstance(x, str) and x.strip() else None) for x in raw_t[:nr]]
+                            return None
+                        rc = man.get("row_categories")
+                        if isinstance(rc, list) and len(rc) >= nr:
+                            row_cats = [str(c) for c in rc[:nr]]
+                        row_sub_doms, row_sub_langs = _opt_tags("row_sub_domains"), _opt_tags("row_sub_langs")
+                    except Exception:
+                        row_cats = row_sub_doms = row_sub_langs = None
+                if domain_weights is not None:
+                    if row_cats is None:
+                        raise EvalError(f"--domain-weights requested on packed directory {p}, but manifest.json has no row_categories")
+                    try:
+                        w_parsed = parse_domain_weights(domain_weights)
+                        by_cat_idx: dict[str, list[int]] = {}
+                        for idx_r, c_r in enumerate(row_cats):
+                            by_cat_idx.setdefault(c_r, []).append(idx_r)
+                        take = _allocate_counts({c: len(ix) for c, ix in by_cat_idx.items()}, min(int(max_rows), int(ids.shape[0])), w_parsed)
+                    except IngestError as e:
+                        raise EvalError(str(e)) from None
+                    picked = sorted(i for c_r in sorted(take) for i in by_cat_idx[c_r][: take[c_r]])
+                    ids = ids[picked].contiguous()
+                    row_cats = [row_cats[i] for i in picked]
+                    if row_sub_doms is not None:
+                        row_sub_doms = [row_sub_doms[i] for i in picked]
+                    if row_sub_langs is not None:
+                        row_sub_langs = [row_sub_langs[i] for i in picked]
+            trimmed, info = _trim_tokens(
+                ids, max_rows=max_rows, seq_len=seq_len, source=str(p), sha256=sha, ids_sha256=ids_sha,
+                row_categories=row_cats, row_sub_domains=row_sub_doms, row_sub_langs=row_sub_langs,
+                score_tokens_mode=score_mode,
+            )
+            full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
+            return trimmed, full_mask, full_mask.clone(), info
+
+    # Auto-balance rows evenly across categories when >= 2 explicitly named domains are passed (never dropping unnamed sources!)
+    try:
+        parsed = parse_text_specs(text_specs)
+    except IngestError as e:
+        raise EvalError(f"Failed to parse evaluation text specs: {e}") from None
+
+    eff_weights = domain_weights
+    if eff_weights is None:
+        named = list(dict.fromkeys(cat for cat, _ in parsed if cat is not None))
+        if len(named) >= 2:
+            all_cats = list(dict.fromkeys((cat or "general") for cat, _ in parsed))
+            eff_weights = {c: 1.0 for c in all_cats}
+
+    try:
+        weights = parse_domain_weights(eff_weights)
+        tok = tokenizer if tokenizer is not None else _load_tokenizer(model_dir, trust_remote_code=trust_remote_code)
+        if _preloaded is not None:
+            src_meta, raw_docs = _preloaded
+            docs = list(raw_docs)
+        else:
+            src_meta, plan_items = _fingerprint_sources(parsed)
+            max_chars_src = max(64 << 20, int(max_rows) * int(seq_len) * 16)
+            docs = _load_plan_structured_documents(plan_items, max_chars_per_source=max_chars_src)
+    except IngestError as e:
+        raise EvalError(f"Failed to ingest evaluation text: {e}") from None
+
+    if include_sub_domains is not None:
+        inc_set = {str(s) for s in include_sub_domains}
+        docs = [d for d in docs if d.sub_domain in inc_set]
+    if exclude_sub_domains is not None:
+        exc_set = {str(s) for s in exclude_sub_domains}
+        docs = [d for d in docs if d.sub_domain not in exc_set]
+    if not docs:
+        raise EvalError("Evaluation text produced 0 matching documents after sub-domain filtering")
+
+    pad_id = _resolve_pad_token_id(tok)
+    rng = random.Random(0)
+
+    # Per picked row: (doc_ids, scored_spans, is_chat, asst_masked, sub_domain, sub_lang, was_truncated)
+    PickedItem = tuple[list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool]
+    ExtraWin = tuple[list[list[int]], str | None, str | None]
+    skipped_no_asst = 0
+
+    def _encode_and_score_doc(d: StructuredDoc) -> tuple[PickedItem | None, ExtraWin | None]:
+        nonlocal skipped_no_asst
+        msgs, plain, tools = d.messages, d.text, d.tools
+        if msgs is not None:
+            want_thinking = _has_reasoning_trace(msgs)
+            full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking, tools=tools)
+            full_ids = _encode_tokens(tok, full_str)
+            has_asst_role = any(str(m.get("role", "")).strip().lower() == "assistant" for m in msgs)
+            asst_tok_spans = (
+                _find_assistant_token_spans(
+                    msgs, tok, full_str, full_ids, enable_thinking=want_thinking, tools=tools
+                )
+                if (has_asst_role and score_mode != "all")
+                else []
+            )
+            is_chat = True
+        else:
+            full_ids = _encode_tokens(tok, plain)
+            has_asst_role = False
+            asst_tok_spans = []
+            is_chat = False
+
+        was_trunc = len(full_ids) > int(seq_len)
+        doc_ids = full_ids[: int(seq_len)]
+        doc_len = len(doc_ids)
+        if doc_len < 2:
+            return None, None
+
+        asst_pred_spans: list[tuple[int, int]] = []
+        for ts, te in asst_tok_spans:
+            ps = max(0, ts - 1)
+            pe = min(doc_len - 1, te - 1)
+            if pe > ps:
+                asst_pred_spans.append((ps, pe))
+
+        if score_mode == "all":
+            scored_spans = [(0, doc_len - 1)]
+            asst_masked = False
+        elif score_mode == "assistant":
+            if not asst_pred_spans:
+                skipped_no_asst += 1
+                return None, None
+            scored_spans = asst_pred_spans
+            asst_masked = True
+        else:  # auto
+            if is_chat and has_asst_role:
+                if not asst_pred_spans:
+                    skipped_no_asst += 1
+                    return None, None
+                scored_spans = asst_pred_spans
+                asst_masked = True
+            else:
+                scored_spans = [(0, doc_len - 1)]
+                asst_masked = False
+
+        item: PickedItem = (doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc)
+        # For long continuous raw text documents (e.g., a single user .txt book/article), collect
+        # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
+        # the file has fewer distinct docs than requested rows.
+        extra: ExtraWin | None = None
+        if not is_chat and len(full_ids) >= 2 * int(seq_len):
+            n_full_w = len(full_ids) // int(seq_len)
+            extra = (
+                [full_ids[k * int(seq_len) : (k + 1) * int(seq_len)] for k in range(1, n_full_w)],
+                d.sub_domain,
+                d.sub_lang,
+            )
+        return item, extra
+
+    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool]] = []
+
+    if per_sub_domain is not None:
+        if int(per_sub_domain) < 1:
+            raise EvalError(f"per_sub_domain must be >= 1, got {per_sub_domain}")
+        by_sd: dict[str, list[StructuredDoc]] = {}
+        for doc in docs:
+            sd_key = doc.sub_domain if (isinstance(doc.sub_domain, str) and doc.sub_domain) else doc.category
+            by_sd.setdefault(sd_key, []).append(doc)
+        quota_sd = int(per_sub_domain)
+        for sd_key in sorted(by_sd):
+            sd_docs = by_sd[sd_key]
+            order, _ = _stratified_doc_order(len(sd_docs), [d.sub_lang for d in sd_docs], rng)
+            picked_sd: list[tuple[str, PickedItem]] = []
+            extra_raw_windows: list[tuple[str, ExtraWin]] = []
+            for idx in order:
+                d = sd_docs[idx]
+                item, extra = _encode_and_score_doc(d)
+                if item is None:
+                    continue
+                picked_sd.append((d.category, item))
+                if extra is not None:
+                    extra_raw_windows.append((d.category, extra))
+                if len(picked_sd) >= quota_sd:
+                    break
+            if len(picked_sd) < quota_sd and extra_raw_windows:
+                round_idx = 0
+                while len(picked_sd) < quota_sd:
+                    progressed = False
+                    for w_cat, (wins, w_sd, w_sl) in extra_raw_windows:
+                        if round_idx < len(wins):
+                            w_ids = wins[round_idx]
+                            picked_sd.append((w_cat, (w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False)))
+                            progressed = True
+                            if len(picked_sd) >= quota_sd:
+                                break
+                    if not progressed:
+                        break
+                    round_idx += 1
+            for w_cat, (doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc) in picked_sd:
+                selected.append((w_cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc))
+        if not selected:
+            if score_mode == "assistant" or skipped_no_asst > 0:
+                raise EvalError(
+                    f"Evaluation text produced 0 scoreable documents under --score-tokens {score_mode} "
+                    f"within --seq-len {seq_len} ({skipped_no_asst} chat document(s) had no assistant tokens within seq_len); "
+                    "increase --seq-len or pass --score-tokens all."
+                )
+            raise EvalError("Evaluation text sources produced 0 valid documents with >= 2 tokens")
+        rng.shuffle(selected)
+        if len(selected) > int(max_rows):
+            selected = selected[: int(max_rows)]
+    else:
+        # Group single documents by category; NEVER concatenate unrelated documents into the same eval row.
+        by_cat: dict[str, list[StructuredDoc]] = {}
+        for doc in docs:
+            by_cat.setdefault(doc.category, []).append(doc)
+
+        # Balance rows equally across surviving categories when a single multi-category file (e.g. JSONL
+        # with embedded "category" tags) is evaluated without explicit --domain-weights, matching bundled
+        # default_eval and multi-file cat=path inputs instead of skewing by raw character length.
+        auto_equal_cats = weights is None and len(by_cat) >= 2
+
+        cat_chars: dict[str, int] = {}
+        for cat, items in by_cat.items():
+            cat_chars[cat] = sum(
+                sum(_message_char_len(m) for m in d.messages) if d.messages is not None else len(d.text)
+                for d in items
+            )
+        tot_chars = max(1, sum(cat_chars.values()))
+
+        # Build two-level (sub_domain -> sub_lang) round-robin pullers per category so every draw
+        # stays balanced across sub-domains and languages even if individual chat prompts skip.
+        cat_state: dict[str, dict[str, Any]] = {}
+        for cat in sorted(by_cat):
+            cat_docs = by_cat[cat]
+            sd_groups: dict[str, list[int]] = {}
+            for i_d, d in enumerate(cat_docs):
+                k_sd = d.sub_domain if (isinstance(d.sub_domain, str) and d.sub_domain) else ""
+                sd_groups.setdefault(k_sd, []).append(i_d)
+            non_empty_sds = {k for k in sd_groups if k}
+            if len(non_empty_sds) >= 2:
+                sd_keys = sorted(sd_groups.keys())
+                ordered_groups: list[list[int]] = []
+                for k_sd in sd_keys:
+                    g = sd_groups[k_sd]
+                    sub_ord, _ = _stratified_doc_order(len(g), [cat_docs[i].sub_lang for i in g], rng)
+                    ordered_groups.append([g[j] for j in sub_ord])
+                perm = list(range(len(ordered_groups)))
+                rng.shuffle(perm)
+                ordered_groups = [ordered_groups[p_i] for p_i in perm]
+            else:
+                ord_all, _ = _stratified_doc_order(len(cat_docs), [d.sub_lang for d in cat_docs], rng)
+                ordered_groups = [ord_all]
+            cat_state[cat] = {
+                "docs": cat_docs,
+                "groups": ordered_groups,
+                "pos": [0] * len(ordered_groups),
+                "rr": 0,
+                "picked": [],
+                "extra_raw": [],
+                "extra_round": 0,
+                "extra_idx": 0,
+                "exhausted": False,
+            }
+
+        def _fill_cat(cat: str, target_n: int) -> None:
+            st = cat_state[cat]
+            picked_cat: list[PickedItem] = st["picked"]
+            if st["exhausted"] or len(picked_cat) >= target_n:
+                return
+            cat_docs: list[StructuredDoc] = st["docs"]
+            groups: list[list[int]] = st["groups"]
+            pos: list[int] = st["pos"]
+            extra_raw: list[ExtraWin] = st["extra_raw"]
+            n_g = len(groups)
+            while len(picked_cat) < target_n:
+                got_one = False
+                for step in range(n_g):
+                    g_i = (st["rr"] + step) % n_g
+                    g_list = groups[g_i]
+                    while pos[g_i] < len(g_list):
+                        doc_idx = g_list[pos[g_i]]
+                        pos[g_i] += 1
+                        item, extra = _encode_and_score_doc(cat_docs[doc_idx])
+                        if item is None:
+                            continue
+                        picked_cat.append(item)
+                        if extra is not None:
+                            extra_raw.append(extra)
+                        st["rr"] = (g_i + 1) % n_g
+                        got_one = True
+                        break
+                    if got_one:
+                        break
+                if not got_one:
+                    break
+
+            while len(picked_cat) < target_n and extra_raw:
+                progressed = False
+                while st["extra_idx"] < len(extra_raw):
+                    wins, w_sd, w_sl = extra_raw[st["extra_idx"]]
+                    st["extra_idx"] += 1
+                    if st["extra_round"] < len(wins):
+                        w_ids = wins[st["extra_round"]]
+                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False))
+                        progressed = True
+                        if len(picked_cat) >= target_n:
+                            break
+                if st["extra_idx"] >= len(extra_raw):
+                    st["extra_idx"] = 0
+                    st["extra_round"] += 1
+                if not progressed:
+                    if not any(st["extra_round"] < len(w[0]) for w in extra_raw):
+                        break
+            if len(picked_cat) < target_n:
+                st["exhausted"] = True
+
+        # Initial pull: draw tentative per-category quotas first to avoid scanning/skipping unneeded extra docs,
+        # then top up non-exhausted categories if any category ran short.
+        if weights is not None or auto_equal_cats:
+            tent_w = weights if weights is not None else {c: 1.0 / float(len(by_cat)) for c in sorted(by_cat)}
+            try:
+                init_caps = _allocate_counts({c: int(max_rows) for c in sorted(by_cat)}, int(max_rows), tent_w)
+            except IngestError as e:
+                raise EvalError(str(e)) from None
+            for cat in sorted(by_cat):
+                _fill_cat(cat, init_caps.get(cat, 0))
+            if sum(len(cat_state[c]["picked"]) for c in by_cat) < int(max_rows):
+                for cat in sorted(by_cat):
+                    if not cat_state[cat]["exhausted"]:
+                        _fill_cat(cat, int(max_rows))
+        else:
+            for cat in sorted(by_cat):
+                if len(by_cat) == 1:
+                    cap_c = int(max_rows)
+                else:
+                    share = float(cat_chars[cat]) / float(tot_chars)
+                    cap_c = min(int(max_rows), max(1, int(math.ceil(int(max_rows) * share * 1.5)) + 16))
+                _fill_cat(cat, cap_c)
+
+        rows_by_cat: dict[str, list[PickedItem]] = {}
+        any_capped_unweighted = False
+        for cat in sorted(by_cat):
+            picked_cat = cat_state[cat]["picked"]
+            if weights is None and len(by_cat) > 1 and not cat_state[cat]["exhausted"]:
+                any_capped_unweighted = True
+            if picked_cat:
+                rows_by_cat[cat] = picked_cat
+
+        avail = {c: len(rs) for c, rs in rows_by_cat.items()}
+        total_avail = sum(avail.values())
+        if total_avail == 0:
+            if score_mode == "assistant" or skipped_no_asst > 0:
+                raise EvalError(
+                    f"Evaluation text produced 0 scoreable documents under --score-tokens {score_mode} "
+                    f"within --seq-len {seq_len} ({skipped_no_asst} chat document(s) had no assistant tokens within seq_len); "
+                    "increase --seq-len or pass --score-tokens all."
+                )
+            raise EvalError("Evaluation text sources produced 0 valid documents with >= 2 tokens")
+
+        eff_alloc_weights = weights
+        if eff_alloc_weights is None and auto_equal_cats and len(avail) >= 2:
+            eff_alloc_weights = {c: 1.0 / float(len(avail)) for c in sorted(avail)}
+        elif eff_alloc_weights is None and any_capped_unweighted:
+            c_sum = float(sum(cat_chars[c] for c in avail))
+            eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
+
+        try:
+            take = _allocate_counts(avail, min(int(max_rows), total_avail), eff_alloc_weights)
+        except IngestError as e:
+            raise EvalError(str(e)) from None
+
+        for cat in sorted(take):
+            for doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc in rows_by_cat[cat][: take[cat]]:
+                selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc))
+        rng.shuffle(selected)
+
+    r = len(selected)
+    s = min(int(seq_len), max(len(item[1]) for item in selected))
+    ids = torch.full((r, s), pad_id, dtype=torch.int64)
+    valid_mask = torch.zeros((r, s - 1), dtype=torch.bool)
+    score_mask = torch.zeros((r, s - 1), dtype=torch.bool)
+    row_cats: list[str] = []
+    row_sub_domains: list[str | None] = []
+    row_sub_langs_out: list[str | None] = []
+    row_lengths: list[int] = []
+    n_chat_rows = 0
+    n_asst_masked_rows = 0
+    n_trunc_long_ctx = 0
+
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc) in enumerate(selected):
+        dlen = len(doc_ids)
+        ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
+        valid_mask[row_i, : dlen - 1] = True
+        for ps, pe in scored_spans:
+            score_mask[row_i, ps:pe] = True
+        row_cats.append(cat)
+        row_sub_domains.append(sub_dom)
+        row_sub_langs_out.append(sub_lang)
+        row_lengths.append(dlen)
+        if is_chat:
+            n_chat_rows += 1
+        if asst_masked:
+            n_asst_masked_rows += 1
+        if cat == "long_context" and was_trunc:
+            n_trunc_long_ctx += 1
+
+    if len(src_meta) == 1 and isinstance(src_meta[0].get("sha256"), str):
+        sha = str(src_meta[0]["sha256"])
+    else:
+        sha = hashlib.sha256(json.dumps(src_meta, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    scored_n = int(score_mask.sum().item())
+    valid_n = int(valid_mask.sum().item())
+
+    info: dict = {
+        "source": ", ".join(text_specs), "rows": r, "seq_len": s,
+        "tokens_evaluated": scored_n, "scored_tokens": scored_n, "total_valid_tokens": valid_n,
+        "score_tokens_mode": score_mode, "unpacked_single_doc": True,
+        "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
+        "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
+        "sha256": sha, "ids_sha256": ids_sha, "trimmed_ids_sha256": ids_sha, "row_lengths": row_lengths,
+    }
+    _attach_tag_summaries(info, row_categories=row_cats, row_sub_domains=row_sub_domains, row_sub_langs=row_sub_langs_out)
+    return ids, valid_mask, score_mask, info
+
+
+def _trim_tokens(
+    ids: torch.Tensor,
+    *,
+    max_rows: int,
+    seq_len: int,
+    source: str,
+    sha256: str,
+    ids_sha256: str | None = None,
+    row_categories: list[str] | None = None,
+    row_sub_domains: list[str | None] | None = None,
+    row_sub_langs: list[str | None] | None = None,
+    score_tokens_mode: str = "auto",
+) -> tuple[torch.Tensor, dict]:
+    if ids.dim() != 2 or ids.shape[0] < 1 or ids.shape[1] < 2:
+        raise EvalError(f"Evaluation tokens from {source!r} must have shape [rows>=1, seq_len>=2], got {tuple(ids.shape)}")
+    r, s = min(int(ids.shape[0]), int(max_rows)), min(int(ids.shape[1]), int(seq_len))
+    if s < 2:
+        raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {s}")
+    trimmed = ids[:r, :s].contiguous()
+    trimmed_ids_sha = hashlib.sha256(trimmed.numpy().tobytes()).hexdigest()
+    n_tok = r * (s - 1)
+    info: dict = {
+        "source": source, "rows": r, "seq_len": s, "tokens_evaluated": n_tok, "scored_tokens": n_tok,
+        "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "unpacked_single_doc": False,
+        "sha256": sha256, "ids_sha256": ids_sha256 or trimmed_ids_sha, "trimmed_ids_sha256": trimmed_ids_sha,
+        "row_lengths": [s] * r,
+    }
+    _attach_tag_summaries(info, row_categories=row_categories, row_sub_domains=row_sub_domains, row_sub_langs=row_sub_langs, n_rows=r)
+    return trimmed, info
+
+
+def _check_calib_overlap(
+    quant_path: Path,
+    text_sha256: str,
+    *,
+    ids_sha256: str | None = None,
+    trimmed_ids_sha256: str | None = None,
+    hx_meta: dict | None = None,
+) -> bool:
+    """Return True if the eval text hash matches the checkpoint's recorded calibration text hash."""
+    eval_hashes = {h for h in (text_sha256, ids_sha256, trimmed_ids_sha256) if isinstance(h, str) and h}
+    if isinstance(hx_meta, dict):
+        for txt_node in (
+            hx_meta.get("text"),
+            (hx_meta.get("signature_inputs") or {}).get("text") if isinstance(hx_meta.get("signature_inputs"), dict) else None,
+        ):
+            if isinstance(txt_node, dict):
+                for key in ("ids_sha256", "base_ids_sha256", "file_sha256", "sha256"):
+                    val = txt_node.get(key)
+                    if isinstance(val, str) and val in eval_hashes:
+                        return True
+    stats_candidates = [quant_path.parent / "fitq_stats.json"]
+    for cand in stats_candidates:
+        if cand.is_file():
+            try:
+                st = json.loads(cand.read_text(encoding="utf-8"))
+                sig = st.get("signature_inputs") or {}
+                txt = sig.get("text") or {}
+                if isinstance(txt, dict):
+                    for key in ("ids_sha256", "base_ids_sha256", "file_sha256", "sha256"):
+                        val = txt.get(key)
+                        if isinstance(val, str) and val in eval_hashes:
+                            return True
+            except Exception:
+                pass
+    return False
