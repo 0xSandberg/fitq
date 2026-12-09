@@ -3049,6 +3049,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    __syncwarp();
     if (lane == 0) {
       F->sci[7] = eb;
       F->sci[8] = bin_off[eb] + bin_cnt[eb];
