@@ -235,8 +235,8 @@ class _Rows:
             raise err
 
     def abort(self) -> None:
-        w, self._writer = self._writer, None
-        r, self._reader = self._reader, None
+        w, self._writer = getattr(self, "_writer", None), None
+        r, self._reader = getattr(self, "_reader", None), None
         for fn in ((lambda: w.__exit__(RuntimeError, None, None)) if w is not None else None,
                    r.close if r is not None else None):
             if fn is not None:
