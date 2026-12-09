@@ -788,3 +788,57 @@ def test_group_d_merge_shards_planted_fault_controls(tmp_path: Path):
     p1_bad_seed.write_text(json.dumps(bad_seed), encoding="utf-8")
     with pytest.raises(auto_sensitivity.AutoSensitivityError, match="seed"):
         auto_sensitivity.merge_shards([p0, p1_bad_seed], tmp_path / "merged_bad_seed")
+
+
+def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
+    """Nested systemd/Slurm cgroup v2 caps must be enforced via /proc/self/cgroup and stream cache capped <= 32 GiB aggregate."""
+    from fitq.convert.runner import available_host_ram_bytes
+
+    mi = tmp_path / "meminfo"
+    mi.write_text("MemTotal:       524288000 kB\nMemAvailable:   471859200 kB\n", encoding="utf-8")  # ~450 GiB free
+    v2_root = tmp_path / "cgv2"
+    (v2_root / "system.slice" / "job.scope").mkdir(parents=True)
+    # Root cgroup is uncapped ("max"), parent slice is 200 GiB, leaf scope is 40 GiB (10 GiB used -> 30 GiB headroom)
+    (v2_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (v2_root / "memory.current").write_text("0\n", encoding="utf-8")
+    (v2_root / "system.slice" / "memory.max").write_text(f"{200 << 30}\n", encoding="utf-8")
+    (v2_root / "system.slice" / "memory.current").write_text(f"{10 << 30}\n", encoding="utf-8")
+    (v2_root / "system.slice" / "job.scope" / "memory.max").write_text(f"{40 << 30}\n", encoding="utf-8")
+    (v2_root / "system.slice" / "job.scope" / "memory.current").write_text(f"{10 << 30}\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/system.slice/job.scope\n", encoding="utf-8")
+
+    avail = available_host_ram_bytes(
+        meminfo_path=mi,
+        cgroup_v2_max=v2_root / "memory.max",
+        cgroup_v2_cur=v2_root / "memory.current",
+        cgroup_v1_lim=tmp_path / "missing_v1_lim",
+        cgroup_v1_use=tmp_path / "missing_v1_use",
+        proc_cgroup_path=proc_cg,
+        cgroup_v2_root=v2_root,
+        cgroup_v1_mem_root=tmp_path / "missing_v1",
+    )
+    assert avail == (30 << 30), f"expected 30 GiB leaf scope headroom, got {avail}"
+
+    # Parent-slice tighter cap (16 GiB max, 4 GiB cur -> 12 GiB headroom) must win when leaf is uncapped
+    (v2_root / "system.slice" / "job.scope" / "memory.max").write_text("max\n", encoding="utf-8")
+    (v2_root / "system.slice" / "memory.max").write_text(f"{16 << 30}\n", encoding="utf-8")
+    (v2_root / "system.slice" / "memory.current").write_text(f"{4 << 30}\n", encoding="utf-8")
+    avail_parent = available_host_ram_bytes(
+        meminfo_path=mi,
+        cgroup_v2_max=v2_root / "memory.max",
+        cgroup_v2_cur=v2_root / "memory.current",
+        cgroup_v1_lim=tmp_path / "missing_v1_lim",
+        cgroup_v1_use=tmp_path / "missing_v1_use",
+        proc_cgroup_path=proc_cg,
+        cgroup_v2_root=v2_root,
+        cgroup_v1_mem_root=tmp_path / "missing_v1",
+    )
+    assert avail_parent == (12 << 30), f"expected 12 GiB parent slice headroom, got {avail_parent}"
+
+    # Aggregate stream RAM cap across shards on huge-RAM (450 GiB) box must stay <= 32 GiB total (old bug grabbed ~135 GiB!)
+    for n_shards in (1, 2, 4, 8):
+        per_shard = auto_sensitivity._default_stream_ram_cap_bytes(450 << 30, n_shards)
+        assert per_shard * n_shards <= (32 << 30), f"aggregate {per_shard * n_shards} exceeded 32 GiB for {n_shards} shards"
+    # Tight 8 GiB box with 4 shards stays bounded (<= 2 GiB aggregate)
+    assert auto_sensitivity._default_stream_ram_cap_bytes(8 << 30, 4) * 4 <= (2 << 30)

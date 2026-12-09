@@ -26,10 +26,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
-_CGROUP_V2_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
-_CGROUP_V2_CUR_PATH = Path("/sys/fs/cgroup/memory.current")
-_CGROUP_V1_LIM_PATH = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-_CGROUP_V1_USE_PATH = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+_PROC_CGROUP_PATH = Path("/proc/self/cgroup")
+_CGROUP_V2_ROOT = Path("/sys/fs/cgroup")
+_CGROUP_V1_MEM_ROOT = Path("/sys/fs/cgroup/memory")
+_CGROUP_V2_MAX_PATH = _CGROUP_V2_ROOT / "memory.max"
+_CGROUP_V2_CUR_PATH = _CGROUP_V2_ROOT / "memory.current"
+_CGROUP_V1_LIM_PATH = _CGROUP_V1_MEM_ROOT / "memory.limit_in_bytes"
+_CGROUP_V1_USE_PATH = _CGROUP_V1_MEM_ROOT / "memory.usage_in_bytes"
 
 
 def _cgroup_headroom(lim_p: Path, cur_p: Path) -> int | None:
@@ -45,10 +48,61 @@ def _cgroup_headroom(lim_p: Path, cur_p: Path) -> int | None:
     return None
 
 
+def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_name: str) -> list[int]:
+    """Collect headroom from ``leaf_dir`` up to ``root_dir`` (catches systemd scopes, Slurm jobs, and parent slices)."""
+    out: list[int] = []
+    try:
+        root_res = root_dir.resolve()
+        cur_dir = leaf_dir.resolve()
+    except OSError:
+        return out
+    seen: set[Path] = set()
+    while cur_dir not in seen:
+        seen.add(cur_dir)
+        if (hr := _cgroup_headroom(cur_dir / lim_name, cur_dir / cur_name)) is not None:
+            out.append(hr)
+        if cur_dir == root_res or cur_dir.parent == cur_dir:
+            break
+        try:
+            cur_dir.relative_to(root_res)
+        except ValueError:
+            break
+        cur_dir = cur_dir.parent
+    return out
+
+
+def _proc_self_cgroup_headrooms(
+    proc_cgroup_path: Path, v2_root: Path, v1_mem_root: Path,
+) -> list[int]:
+    """Parse ``/proc/self/cgroup`` and collect memory headroom along the process's actual v2/v1 cgroup ancestry."""
+    out: list[int] = []
+    try:
+        if not proc_cgroup_path.is_file():
+            return out
+        lines = proc_cgroup_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        parts = ln.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _hid, controllers, rel_raw = parts
+        rel = rel_raw.strip().lstrip("/")
+        if controllers == "":
+            leaf = (v2_root / rel) if rel else v2_root
+            out.extend(_walk_cgroup_headrooms(leaf, v2_root, "memory.max", "memory.current"))
+        elif "memory" in controllers.split(","):
+            leaf = (v1_mem_root / rel) if rel else v1_mem_root
+            out.extend(_walk_cgroup_headrooms(leaf, v1_mem_root, "memory.limit_in_bytes", "memory.usage_in_bytes"))
+    return out
+
+
 def available_host_ram_bytes(
     *, meminfo_path: Path | None = None, cgroup_v2_max: Path | None = None,
     cgroup_v2_cur: Path | None = None, cgroup_v1_lim: Path | None = None,
-    cgroup_v1_use: Path | None = None, fallback: int | None = 8 * (1 << 30),
+    cgroup_v1_use: Path | None = None, proc_cgroup_path: Path | None = None,
+    cgroup_v2_root: Path | None = None, cgroup_v1_mem_root: Path | None = None,
+    fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
 ) -> int | None:
     """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom)."""
@@ -64,6 +118,7 @@ def available_host_ram_bytes(
                     break
     except OSError:
         pass
+    explicit_cg_paths = any(p is not None for p in (cgroup_v2_max, cgroup_v2_cur, cgroup_v1_lim, cgroup_v1_use))
     for lp, cp in (
         (_CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max),
          _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)),
@@ -72,6 +127,12 @@ def available_host_ram_bytes(
     ):
         if (hr := _cgroup_headroom(lp, cp)) is not None:
             candidates.append(hr)
+    if (not explicit_cg_paths) or proc_cgroup_path is not None:
+        candidates.extend(_proc_self_cgroup_headrooms(
+            _PROC_CGROUP_PATH if proc_cgroup_path is None else Path(proc_cgroup_path),
+            _CGROUP_V2_ROOT if cgroup_v2_root is None else Path(cgroup_v2_root),
+            _CGROUP_V1_MEM_ROOT if cgroup_v1_mem_root is None else Path(cgroup_v1_mem_root),
+        ))
     if not candidates and use_sysconf_fallback:
         try:
             avail = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))

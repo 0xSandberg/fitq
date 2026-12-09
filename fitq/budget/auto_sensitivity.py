@@ -750,6 +750,12 @@ class _AttnMemo:
         self._vram_used = 0
 
 
+def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int) -> int:
+    """Cap aggregate sensitivity stream RAM cache to min(32 GiB, 25% available host RAM) divided across shards."""
+    agg_cap = min(32 << 30, int(max(0, int(avail_bytes)) * 0.25))
+    return max(256 << 20, agg_cap // max(1, int(num_shards)))
+
+
 def _clean_cache_sig(
     model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
     dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
@@ -1263,7 +1269,7 @@ def run_auto_sensitivity(
             except ValueError as e:
                 raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
         else:
-            stream_ram_cap_bytes = min(64 << 30, max(1 << 30, int(_available_host_ram_bytes() * 0.30) // max(1, num_shards)))
+            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(_available_host_ram_bytes(), num_shards)
         hist_ram_cap_bytes = max(2 << 30, (8 << 30) // max(1, num_shards))
         q_cache_cap_bytes = max(2 << 30, (16 << 30) // max(1, num_shards))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
