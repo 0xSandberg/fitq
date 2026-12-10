@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-// Blackwell (sm_120 / sm_121) beam Viterbi encoder for the FITQ 1.0 Q3 split-trellis codes (t4 / t5 / t6: L = 32,
-// kS_c = 8, 4 values / step). A second kernel beside pmsplit.cu, which stays the kernel of every other architecture
-// and code and the reference of this one: the search rule, the fp32 arithmetic and the tie order follow pmsplit.cu
-// (the error / coarse-word / warp-sort helpers are taken from it), and the stored states are bit-identical to
-// encode_pass / encode_pass_ref. Only the way the top-K successors are found differs:
+// Ampere+ (sm_80 and newer) beam Viterbi encoder for the FITQ 1.0 Q3 split-trellis codes (t4 / t5 / t6: L = 32,
+// kS_c = 8, 4 values / step). A second kernel beside pmsplit.cu, which stays the kernel for smaller beams (K < 512),
+// Q2 codes, generic / widened plans, and the reference of this one: the search rule, the fp32 arithmetic and the tie
+// order follow pmsplit.cu (the error / coarse-word / warp-sort helpers are taken from it), and the stored states are
+// bit-identical to encode_pass / encode_pass_ref. Only the way the top-K successors are found differs:
 //   - both tail-biting passes of a tile run in one launch (pass 1 on the sequence rolled by n / 2, pass 2 from / to
 //     the overlap group with the last 4 steps closed exactly), so a call is one launch instead of two plus glue;
 //   - the beam is kept unsorted; states are bucketed by their low group byte so that a run of states shares one
 //     list of symbols that can still pass the lane 0 + 1 bound, and warps evaluate (state, symbol) pairs in sub-runs;
 //   - the pruning threshold is predicted from histograms (beam costs x per-lane errors) instead of tightened in
 //     passes, and the top-K is selected with a 256-bin histogram refinement on (cost, group) instead of sorts;
-//   - shared-memory offsets are compile-time constants and the kernel arguments are __grid_constant__ (no local
-//     memory); the tables indexed per lane are read-only globals;
-//   - CTA geometry by (K, B, SM count): 1024 threads x 1 block / SM when the batch does not fill the card or
-//     K > 1024, else 512 threads x 2 blocks / SM;
+//   - shared-memory offsets are compile-time constants and the kernel arguments are __grid_constant__; the tables
+//     indexed per lane are read-only globals;
+//   - CTA geometry by (K, B, SM count): KM=512 uses 256 threads x up to 4 blocks / SM on large batches (512 threads x
+//     up to 2 blocks / SM for small batches); KM=1024 uses 512 threads x 2 blocks / SM (1024 threads x 1 block / SM
+//     when B <= SM count); KM=2048 uses 1024 threads x 1 block / SM;
 //   - when the batch exceeds the resident blocks, a persistent grid pulls tiles from a counter, with a per-stream
 //     backtrack pool sized for the resident blocks only (memory independent of B).
 // Tiles the kernel does not finish (non-finite or huge targets, a threshold search that does not converge, any
 // constant table other than the FITQ 1.0 one) are returned by index; the caller (pmvit.PMCode) encodes them with
-// pmsplit.cu, which also reports their status. Tuned and tested on sm_120 (RTX PRO 6000 Blackwell) and sm_121 (GB10).
+// pmsplit.cu, which also reports their status.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -121,8 +122,8 @@ template <int KM, int NT, int CAP>
 struct Lay {
   static constexpr int NW = NT / 32;
   static constexpr int BUF = 2 * KM;
-  static constexpr int HB = (KM == 1024) ? 10 : 11;
-  static constexpr int HHB = (KM == 1024) ? 11 : 12;
+  static constexpr int HB = (KM == 512) ? 9 : ((KM == 1024) ? 10 : 11);
+  static constexpr int HHB = HB + 1;
   static constexpr int RMAX = (BUF + NT - 1) / NT;
   static constexpr int RB = (KM + NT - 1) / NT;
   static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -264,24 +265,30 @@ __device__ __forceinline__ void predict_T(int Kcur, float target) {
     if (tid < 192) F->hist[tid] = 0;
     __syncthreads();
 
-    for (int i = tid; i < 2 * 2116; i += NT) {
-      const int pr = (i >= 2116) ? 1 : 0;
-      const int ii = i - pr * 2116;
-      const int c0 = (int)(((uint32_t)ii * 1425u) >> 16);  // exact ii / 46 for 0 <= ii < 2116
-      const int c1 = ii - c0 * 46;
-      const int v0 = pr * 2;
-      const float e = (F->tab_err[v0 * 64 + c0] - F->em[v0]) +
-                      (F->tab_err[v0 * 64 + 64 + c1] - F->em[v0 + 1]);
-      const float fa = e * inv;
-      if (fa < (float)NPB) {
-        atomicAdd(reinterpret_cast<unsigned*>(&F->hist[pr * 64 + (int)fa]),
-                  (unsigned)__ldg(&c_n3[c0]) * (unsigned)__ldg(&c_n3[c1]));
+    constexpr int P2_U = (2 * 2116 + NT - 1) & ~(NT - 1);
+    for (int i = tid; i < P2_U; i += NT) {
+      if (i < 2 * 2116) {
+        const int pr = (i >= 2116) ? 1 : 0;
+        const int ii = i - pr * 2116;
+        const int c0 = (int)(((uint32_t)ii * 1425u) >> 16);  // exact ii / 46 for 0 <= ii < 2116
+        const int c1 = ii - c0 * 46;
+        const int v0 = pr * 2;
+        const float e = (F->tab_err[v0 * 64 + c0] - F->em[v0]) +
+                        (F->tab_err[v0 * 64 + 64 + c1] - F->em[v0 + 1]);
+        const float fa = e * inv;
+        if (fa < (float)NPB) {
+          atomicAdd(reinterpret_cast<unsigned*>(&F->hist[pr * 64 + (int)fa]),
+                    (unsigned)__ldg(&c_n3[c0]) * (unsigned)__ldg(&c_n3[c1]));
+        }
       }
     }
     const float Mmin = F->Mmin;
-    for (int j = tid; j < Kcur; j += NT) {
-      const float fa = (L::bM()[j] - Mmin) * inv;
-      if (fa < (float)NPB) atomicAdd(&F->hist[128 + (int)fa], 1);
+    const int kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+    for (int j = tid; j < kcur_u; j += NT) {
+      if (j < Kcur) {
+        const float fa = (L::bM()[j] - Mmin) * inv;
+        if (fa < (float)NPB) atomicAdd(&F->hist[128 + (int)fa], 1);
+      }
     }
     __syncthreads();
 
@@ -377,9 +384,12 @@ __device__ __forceinline__ void build_rings(int Kcur) {
   const int tid = threadIdx.x;
   for (int hh = tid; hh < KM; hh += NT) L::head()[hh] = -1;
   __syncthreads();
-  for (int j = tid; j < Kcur; j += NT) {
-    const uint32_t bk = L::bG()[j] & 0xFFFFu;
-    L::ring()[j] = (uint16_t)atomicExch(&L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))], j);
+  const int kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+  for (int j = tid; j < kcur_u; j += NT) {
+    if (j < Kcur) {
+      const uint32_t bk = L::bG()[j] & 0xFFFFu;
+      L::ring()[j] = (uint16_t)atomicExch(&L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))], j);
+    }
   }
   __syncthreads();
   uint16_t rj[RB];
@@ -596,19 +606,27 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
   Fixed* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31;
 
+  // Round trip counts up to a multiple of NT so all 32 lanes of every warp execute the same number of outer
+  // iterations and exit converged before warp reductions and __syncthreads() (avoids divergent outer-loop exit
+  // across nested while/break convergence barriers on sm_80).
+  const int cnt_u = (cnt + NT - 1) & ~(NT - 1);
+
   if (!mate) {
     for (int h = tid; h < HS; h += NT) L::hhead()[h] = -1;
     __syncthreads();
-    for (int i = tid; i < cnt; i += NT) {
-      const uint32_t u = L::hit_u((uint32_t)L::buf()[i]);
-      L::nxt()[i] = (uint16_t)atomicExch(&L::hhead()[(int)((u * 0x9E3779B1u) >> (32 - HB))], i);
+    for (int i = tid; i < cnt_u; i += NT) {
+      if (i < cnt) {
+        const uint32_t u = L::hit_u((uint32_t)L::buf()[i]);
+        L::nxt()[i] = (uint16_t)atomicExch(&L::hhead()[(int)((u * 0x9E3779B1u) >> (32 - HB))], i);
+      }
     }
     __syncthreads();
 
     unsigned dropm = 0u;
     int nd = 0;
     uint32_t l_min = 0x7F800000u, l_max = 0u;
-    for (int i = tid, r = 0; i < cnt; i += NT, r++) {
+    for (int i = tid, r = 0; i < cnt_u; i += NT, r++) {
+      if (i >= cnt) continue;
       const unsigned long long kv = L::buf()[i];
       const uint32_t low = (uint32_t)kv;
       const uint32_t cost = (uint32_t)(kv >> 32);
@@ -649,6 +667,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
         l_max = max(l_max, cost);
       }
     }
+    __syncwarp(FULL);
     nd = __reduce_add_sync(FULL, nd);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -661,18 +680,20 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
       atomicMax(&F->umax, l_max);
     }
     __syncthreads();
-    for (int i = tid, r = 0; i < cnt; i += NT, r++) {
-      if ((dropm >> r) & 1u) L::buf()[i] = ~0ull;
+    for (int i = tid, r = 0; i < cnt_u; i += NT, r++) {
+      if (i < cnt && ((dropm >> r) & 1u)) L::buf()[i] = ~0ull;
     }
     __syncthreads();
     return cnt - F->ndrop;
   }
 
   uint32_t l_min = 0x7F800000u, l_max = 0u;
-  for (int i = tid; i < cnt; i += NT) {
-    const uint32_t uc = (uint32_t)(L::buf()[i] >> 32);
-    l_min = min(l_min, uc);
-    l_max = max(l_max, uc);
+  for (int i = tid; i < cnt_u; i += NT) {
+    if (i < cnt) {
+      const uint32_t uc = (uint32_t)(L::buf()[i] >> 32);
+      l_min = min(l_min, uc);
+      l_max = max(l_max, uc);
+    }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -870,7 +891,7 @@ __device__ __forceinline__ bool select_beam(int cnt, int nu, int K, uint32_t* __
         if (k < K) {
           L::bG()[k] = nu_[r];
           L::bM()[k] = __uint_as_float((uint32_t)(kk[r] >> 32));
-          bt_row[k] = (uint32_t)kk[r];
+          if (bt_row) bt_row[k] = (uint32_t)kk[r];
         }
       }
     }
@@ -879,9 +900,24 @@ __device__ __forceinline__ bool select_beam(int cnt, int nu, int K, uint32_t* __
   return (F->ecur == (all ? nu : K));
 }
 
+__device__ __forceinline__ void scan_ccur256(Fixed* const F, int lane) {
+  int acc = 0;
+  for (int b0 = 0; b0 < NBIN; b0 += 32) {
+    const int cc = F->ccur[b0 + lane];
+    int inc = cc;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int y = __shfl_up_sync(FULL, inc, off);
+      if (lane >= off) inc += y;
+    }
+    F->ccur[b0 + lane] = acc + (inc - cc);
+    acc += __shfl_sync(FULL, inc, 31);
+  }
+}
+
 template <int KM, int NT, int CAP, int UNR>
 __device__ __forceinline__ bool beam_steps(
-    const BeamArgs& a, int n, int n_loop, int shift, int st, int K,
+    const BeamArgs& a, int n, int n_loop, int shift, int st, int K, int bt_start,
     uint32_t* __restrict__ bt_tile) {
   using L = Lay<KM, NT, CAP>;
   constexpr int BUF = L::BUF;
@@ -925,8 +961,11 @@ __device__ __forceinline__ bool beam_steps(
       F->tab_err[tid] = best_e;
       best_e = warp_min(best_e);
       if (lane == 0) F->wmin[wid] = best_e;
-    } else if (tid < 512) {
-      F->ccur[tid - 256] = 0;
+      if constexpr (NT < 512) {
+        F->ccur[tid] = 0;
+      }
+    } else if constexpr (NT >= 512) {
+      if (tid < 512) F->ccur[tid - 256] = 0;
     }
     __syncthreads();
 
@@ -972,8 +1011,11 @@ __device__ __forceinline__ bool beam_steps(
       F->hist[64 + c0_a] = off_a;
       if (lane + 32 <= CMAX) F->hist[64 + c0_b] = off_b;
     }
+    const int kcur_u = (Kcur + NT - 1) & ~(NT - 1);
     if (Kcur > 1) {
-      for (int j = tid; j < Kcur; j += NT) atomicAdd(&F->ccur[L::bG()[j] & 0xFFu], 1);
+      for (int j = tid; j < kcur_u; j += NT) {
+        if (j < Kcur) atomicAdd(&F->ccur[L::bG()[j] & 0xFFu], 1);
+      }
     }
     __syncthreads();
 
@@ -987,28 +1029,22 @@ __device__ __forceinline__ bool beam_steps(
         float lb = e0 + F->em[1]; lb += F->em[2]; lb += F->em[3];
         F->e0lb8[pos >> 5] = lb;
       }
-    } else if (wid == 8 && Kcur > 1) {
-      int acc = 0;
-      for (int b0 = 0; b0 < NBIN; b0 += 32) {
-        const int cc = F->ccur[b0 + lane];
-        int inc = cc;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-          const int y = __shfl_up_sync(FULL, inc, off);
-          if (lane >= off) inc += y;
-        }
-        F->ccur[b0 + lane] = acc + (inc - cc);
-        acc += __shfl_sync(FULL, inc, 31);
-      }
+    } else if constexpr (NT >= 512) {
+      if (wid == 8 && Kcur > 1) scan_ccur256(F, lane);
+    }
+    if constexpr (NT < 512) {
+      if (wid == 0 && Kcur > 1) scan_ccur256(F, lane);
     }
     __syncthreads();
 
     if (Kcur == 1) {
       if (tid == 0) L::perm()[0] = 0;
     } else {
-      for (int j = tid; j < Kcur; j += NT) {
-        const int pos = atomicAdd(&F->ccur[L::bG()[j] & 0xFFu], 1);
-        L::perm()[pos] = (uint16_t)j;
+      for (int j = tid; j < kcur_u; j += NT) {
+        if (j < Kcur) {
+          const int pos = atomicAdd(&F->ccur[L::bG()[j] & 0xFFu], 1);
+          L::perm()[pos] = (uint16_t)j;
+        }
       }
     }
     __syncthreads();
@@ -1073,7 +1109,8 @@ __device__ __forceinline__ bool beam_steps(
     }
 
     if (!done || nu <= 0) return false;
-    if (!select_beam<KM, NT, CAP>(cnt, nu, K, bt_tile + (size_t)t * (size_t)K)) return false;
+    uint32_t* const bt_row = (t >= bt_start) ? (bt_tile + (size_t)t * (size_t)K) : nullptr;
+    if (!select_beam<KM, NT, CAP>(cnt, nu, K, bt_row)) return false;
 
     if (tid == 0) {
       F->Kcur = min(nu, K);
@@ -1122,7 +1159,8 @@ __device__ __forceinline__ void encode_one_tile(
 
   for (int pass = 0; pass < 2; pass++) {
     const int st = F->o_state;
-    if (!beam_steps<KM, NT, CAP, UNR>(a, n, pass ? (n - 4) : n, pass ? 0 : (n - h), st, K, bt_tile)) {
+    const int bt_start = pass ? 0 : (h - 3);
+    if (!beam_steps<KM, NT, CAP, UNR>(a, n, pass ? (n - 4) : n, pass ? 0 : (n - h), st, K, bt_start, bt_tile)) {
       __syncthreads();
       if (tid == 0) io.retry_idx[atomicAdd(&io.hdr[0], 1)] = b;
       return;
@@ -1130,9 +1168,12 @@ __device__ __forceinline__ void encode_one_tile(
 
     if (pass == 0) {
       const int Kcur = F->Kcur;
+      const int kcur_u = (Kcur + NT - 1) & ~(NT - 1);
       unsigned long long best = ~0ull;
-      for (int k = tid; k < Kcur; k += NT) {
-        best = min(best, ((unsigned long long)__float_as_uint(L::bM()[k]) << 32) | (unsigned long long)L::bG()[k]);
+      for (int k = tid; k < kcur_u; k += NT) {
+        if (k < Kcur) {
+          best = min(best, ((unsigned long long)__float_as_uint(L::bM()[k]) << 32) | (unsigned long long)L::bG()[k]);
+        }
       }
       #pragma unroll
       for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(FULL, best, off));
@@ -1148,8 +1189,8 @@ __device__ __forceinline__ void encode_one_tile(
       __syncthreads();
       const unsigned long long best_cut = F->cut;
       const uint32_t gbest = (uint32_t)best_cut;
-      for (int k = tid; k < Kcur; k += NT) {
-        if (L::bG()[k] == gbest) F->besti = k;
+      for (int k = tid; k < kcur_u; k += NT) {
+        if (k < Kcur && L::bG()[k] == gbest) F->besti = k;
       }
       __syncthreads();
       if (tid == 0) {
@@ -1229,7 +1270,10 @@ __device__ __forceinline__ void encode_one_tile(
           const float mj = L::bM()[j];
           if ((tier == 0) ? (mj > m_tier) : (mj <= m_tier)) continue;
           float lb4 = mj + em_r0; lb4 += em_r1; lb4 += em_r2; lb4 += em_r3_tight;
-          if (lb4 > __uint_as_float(*reinterpret_cast<volatile unsigned*>(&F->ub))) continue;
+          // Broadcast F->ub from lane 0 so every lane in the warp makes an identical skip decision before
+          // entering the warp-wide __shfl_xor_sync reduction below.
+          const uint32_t ub_u = __shfl_sync(FULL, (lane == 0) ? *reinterpret_cast<volatile unsigned*>(&F->ub) : 0u, 0);
+          if (lb4 > __uint_as_float(ub_u)) continue;
           const uint32_t gj = L::bG()[j];
           uint32_t wtot = 0x7F800000u;
           for (int s0i = 0; s0i < 256; s0i += 32) {
@@ -1274,8 +1318,9 @@ __device__ __forceinline__ void encode_one_tile(
       __syncthreads();
       const unsigned long long wkey = F->cut;
       const uint32_t wg = ((uint32_t)wkey) >> 8;
-      for (int k = tid; k < Kcur; k += NT) {
-        if (L::bG()[k] == wg) F->besti = k;
+      const int kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+      for (int k = tid; k < kcur_u; k += NT) {
+        if (k < Kcur && L::bG()[k] == wg) F->besti = k;
       }
       __syncthreads();
       if (tid == 0) {
@@ -1341,19 +1386,16 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) pmsplit_sm12x_kern(
   using L = Lay<KM, NT, CAP>;
   uint32_t* const bt_tile = io.bt_pool + (size_t)blockIdx.x * (size_t)io.n * (size_t)io.K;
 
-  if (!io.persistent) {
-    const int b = (int)blockIdx.x;
-    if (b >= io.B) return;
-    encode_one_tile<KM, NT, CAP, UNR>(a, io, b, bt_tile);
-    return;
-  }
-
+  int b = (int)blockIdx.x;
   while (true) {
-    if (threadIdx.x == 0) L::F()->tile_b = atomicAdd(io.tile_ctr, 1);
-    __syncthreads();
-    const int b = L::F()->tile_b;
+    if (io.persistent) {
+      if (threadIdx.x == 0) L::F()->tile_b = atomicAdd(io.tile_ctr, 1);
+      __syncthreads();
+      b = L::F()->tile_b;
+    }
     if (b >= io.B) break;
     encode_one_tile<KM, NT, CAP, UNR>(a, io, b, bt_tile);
+    if (!io.persistent) break;
     __syncthreads();
   }
 }
@@ -1572,7 +1614,15 @@ std::vector<torch::Tensor> encode_tiles(
   std::lock_guard<std::mutex> ws_lock(ws->mu);
   const float* Xp = Xc.data_ptr<float>();
   int64_t* states_p = states.data_ptr<int64_t>();
-  if (K <= 1024) {
+  if (K <= 512) {
+    if (B <= 2 * di.sm_count) {
+      // small batch: up to two 512-thread blocks per SM (16 warps per tile)
+      dispatch_one<512, 512, 128, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
+    } else {
+      // larger batch: 256-thread blocks (~27 KiB SMEM -> up to 4 blocks/SM on sm_80, 3 on sm_86/89/120)
+      dispatch_one<512, 256, 128, 4, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
+    }
+  } else if (K <= 1024) {
     if (B <= di.sm_count) {
       // the batch does not fill the card: one 1024-thread block per SM (twice the warps per tile)
       dispatch_one<1024, 1024, 96, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
@@ -1603,6 +1653,6 @@ void clear_workspace() {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("encode_tiles", &encode_tiles, "FITQ 1.0 Q3 split-trellis tail-biting beam encode (sm_120 / sm_121)");
+  m.def("encode_tiles", &encode_tiles, "FITQ 1.0 Q3 split-trellis tail-biting beam encode (sm_80+)");
   m.def("clear_workspace", &clear_workspace, "Release the persistent per-stream backtrack pools");
 }
