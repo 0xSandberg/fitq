@@ -356,8 +356,15 @@ def test_item5_and_item6_spec_and_hygiene_scrub():
     pats.extend(re.escape(t) for t in extra)
     leak_re = re.compile("|".join(pats), re.IGNORECASE)
     offenders = []
-    for p in list((REPO_ROOT / "fitq").rglob("*")) + [REPO_ROOT / "FORMAT.md"]:
-        if not p.is_file() or p.suffix in (".pyc", ".so", ".gz", ".fitq"):
+    self_path = Path(__file__).resolve()
+    scan_paths = (
+        list((REPO_ROOT / "fitq").rglob("*"))
+        + list((REPO_ROOT / "tests").rglob("*"))
+        + list((REPO_ROOT / "docs").rglob("*"))
+        + [REPO_ROOT / "FORMAT.md", REPO_ROOT / "README.md", REPO_ROOT / "CHANGELOG.md"]
+    )
+    for p in scan_paths:
+        if not p.is_file() or p.suffix in (".pyc", ".so", ".gz", ".fitq") or p.resolve() == self_path:
             continue
         txt = p.read_text(encoding="utf-8", errors="ignore")
         if leak_re.search(txt):

@@ -586,7 +586,8 @@ def main(argv=None):
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
-                       "--device", dev, "--offload-experts", a.offload_experts] + (
+                       "--device", dev, "--offload-experts", a.offload_experts, "--kl-mask", "auto"] + (
+                       ["--text-dir", str(a.text)] if a.text else []) + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
                        ["--model-settings", a.model_settings] if a.model_settings else [])
                 if a.budget_min is not None:

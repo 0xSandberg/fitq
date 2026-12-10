@@ -517,3 +517,128 @@ def test_standalone_sparse_indexer_pinned_plain8_while_grouped_qwen4_stays_attn(
     assert max(mixed_roles, key=lambda r: automap.ROLE_IMPORTANCE_MOE.get(r, 1.0)) == "attn"
     standalone_roles = ["indexer", "indexer"]
     assert max(standalone_roles, key=lambda r: automap.ROLE_IMPORTANCE_MOE.get(r, 1.0)) == "indexer"
+
+
+# ---------------------------------------------------------------------------------------------------- Audit #1 & #2 P0s
+def test_cross_family_kl_mask_inference_windowing_and_fallback_spans():
+    """Verify Audit #1 P0-2/P0-3/P1-2/P1-3:
+    1) Inkling-2, GLM-5.3 (<|observation|>), Mistral, and Llama-3 BPE false-match guard in infer_kl_mask_from_tokens.
+    2) Multi-turn fallback assistant-span locator preserves turns when next user msg appears earlier AND scores full
+       non-Qwen tool-call arguments.
+    3) select_chat_window_start rescues short-Turn-1 + huge-observation + long-Turn-2 docs.
+    """
+    from fitq.text.kl_mask import locate_fallback_assistant_span
+
+    class _SpecialTok:
+        def __init__(self, specials: list[str]):
+            self.all_special_tokens = list(specials)
+            self.added_tokens_encoder = {s: 1000 + i for i, s in enumerate(specials)}
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            out: list[int] = []
+            i = 0
+            keys = sorted(self.added_tokens_encoder.keys(), key=len, reverse=True)
+            while i < len(s):
+                matched = False
+                for k in keys:
+                    if s.startswith(k, i):
+                        out.append(self.added_tokens_encoder[k])
+                        i += len(k)
+                        matched = True
+                        break
+                if not matched:
+                    out.append(10 + (ord(s[i]) % 200))
+                    i += 1
+            return out
+
+    # 1a) Inkling-2 chat markers mask user/system/tool to False and model reply to True
+    ink_tok = _SpecialTok([
+        "<|message_system|>", "<|message_user|>", "<|message_model|>",
+        "<|message_tool|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>",
+    ])
+    ink_str = "<|message_user|>ask<|end_message|><|message_model|>ANSWER<|content_model_end_sampling|><|message_tool|>obs"
+    ink_ids = torch.tensor([ink_tok.encode(ink_str)], dtype=torch.long)
+    ink_m = infer_kl_mask_from_tokens(ink_ids, ink_tok)
+    assert ink_m is not None
+    assert not bool(ink_m[0, 0])  # <|message_user|>
+    assert not bool(ink_m[0, -1])  # trailing tool obs
+    assert int(ink_m.sum()) == len("ANSWER") + 1  # ANSWER + end_sampling
+
+    # 1b) GLM-5.3 <|observation|> closes assistant turn so tool output is False
+    glm_tok = _SpecialTok(["<|user|>", "<|assistant|>", "<|observation|>"])
+    glm_str = "<|user|>q<|assistant|>CALL<|observation|>TOOL_OUT<|assistant|>FINAL"
+    glm_ids = torch.tensor([glm_tok.encode(glm_str)], dtype=torch.long)
+    glm_m = infer_kl_mask_from_tokens(glm_ids, glm_tok)
+    assert glm_m is not None
+    assert int(glm_m.sum()) == len("CALL") + len("FINAL")
+
+    # 1c) Llama-3 row mentioning literal "<|im_start|>" does NOT false-match ChatML
+    llama_tok = _SpecialTok(["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"])
+    llama_str = "<|start_header_id|>user<|end_header_id|>explain <|im_start|><|eot_id|><|start_header_id|>assistant<|end_header_id|>OK!<|eot_id|>"
+    llama_ids = torch.tensor([llama_tok.encode(llama_str)], dtype=torch.long)
+    llama_m = infer_kl_mask_from_tokens(llama_ids, llama_tok)
+    assert llama_m is not None
+    assert int(llama_m.sum()) == len("OK!") + 1  # OK! + <|eot_id|>
+
+    # 2) Fallback span locator: short next user msg ("300") appearing earlier never drops current turn,
+    #    and DeepSeek tool-call arguments stay fully inside span.
+    msgs = [
+        {"role": "user", "content": "price is 300 dollars"},
+        {"role": "assistant", "content": "calling", "tool_calls": [{"function": {"name": "calc"}}]},
+        {"role": "user", "content": "300"},
+    ]
+    full_s = "U: price is 300 dollars\nA: calling <｜tool▁calls▁begin｜>calc({'x': 12345})<｜tool▁calls▁end｜>\nU: 300"
+    cs, ce = locate_fallback_assistant_span(
+        full_s, msgs, 1, 0, rc="", rc_s="", content="calling", content_s="calling", has_tc=True, tc_anchor="calc"
+    )
+    assert cs is not None and ce is not None
+    span_txt = full_s[cs:ce]
+    assert "calling" in span_txt and "12345" in span_txt and "<｜tool▁calls▁end｜>" in span_txt
+
+    # 3) Short Turn-1 tool call + huge observation + long Turn-2 rescues Turn-2 window
+    m_list = [False] * 40 + [True] * 20 + [False] * 300 + [True] * 200
+    st = select_chat_window_start(m_list, seq_len=256)
+    assert sum(1 for v in m_list[st : st + 256] if v) >= 150
+
+
+def test_deepseek_v41_16k_unoffset_topk_carry_and_p0_guards(tmp_path: Path):
+    """Verify Audit #1 P0-1 (DeepSeek-V4.1 16K carry encoding), Audit #2 P0-2 (ingest CLI),
+    P0-4 (merge_shards kl_mask_sha256 guard), and P0-5 (hinv_chol out_dtype=fp32)."""
+    from fitq.convert.families.deepseek_v41 import _decode_topk_pair, _encode_topk_pair
+    from fitq.convert.rounding import hinv_chol
+
+    # 1) DeepSeek-V4.1 un-offset compressed indices at seqlen=16384 (comp_len=4096) encode/decode bit-exact!
+    comp_idxs = torch.tensor([[[0, 100, 4095, -1]]], dtype=torch.int32)
+    lo, hi = _encode_topk_pair(comp_idxs, 4, torch.bfloat16)
+    dec = _decode_topk_pair(lo, hi, 4)
+    assert torch.equal(dec, comp_idxs)
+    # Applying +kv_offset=16384 AFTER decoding yields exact attention indices without 14-bit overflow
+    attn_idxs = torch.where(dec >= 0, dec + 16384, dec)
+    assert attn_idxs.tolist() == [[[16384, 16484, 20479, -1]]]
+
+    # 2) fitq.text.ingest exposes callable main() CLI
+    assert callable(getattr(ingest, "main", None))
+    with pytest.raises(SystemExit) as exc:
+        ingest.main(["--help"])
+    assert exc.value.code == 0
+
+    # 3) auto_sensitivity.merge_shards rejects mismatched kl_mask_sha256
+    base_shard = {
+        "format": auto_sensitivity.SHARD_FORMAT,
+        "model": "m", "num_shards": 2, "sensitivity_mode": "2pt-fp32",
+        "probe_pair": "t2p5_t5", "rows": 4, "seq_len": 16, "seed": 0, "n_layers": 2,
+        "domains": ["code"], "units_meta": [], "kl_mask_summary": {"source": "file"},
+        "probes": {"lo": {}, "hi": {}},
+    }
+    s0 = tmp_path / "shard_0_of_2.json"
+    s1 = tmp_path / "shard_1_of_2.json"
+    s0.write_text(json.dumps({**base_shard, "shard": 0, "kl_mask_sha256": "aaa"}))
+    s1.write_text(json.dumps({**base_shard, "shard": 1, "kl_mask_sha256": "bbb"}))
+    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="kl_mask_sha256"):
+        auto_sensitivity.merge_shards([s0, s1], tmp_path / "out")
+
+    # 4) hinv_chol supports out_dtype=torch.float32 cleanly
+    A = torch.eye(8, dtype=torch.float64) * 4.0
+    U32 = hinv_chol(A, "test", out_dtype=torch.float32)
+    assert U32.dtype == torch.float32
+    assert torch.allclose(U32, torch.eye(8, dtype=torch.float32) * 0.5, atol=1e-6)

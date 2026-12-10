@@ -1481,8 +1481,32 @@ def evaluate_checkpoint(
         )
     )
 
+    eval_warnings: list[str] = []
+
+    def _warn(msg: str) -> None:
+        eval_warnings.append(msg)
+        if not quiet:
+            print(f"WARNING: {msg}", file=sys.stderr)
+
     pass1_seq_cap = DEFAULT_EVAL_SEQ_LEN if seq_len is None else int(seq_len)
     pass2_seq_cap = DEFAULT_LONG_EVAL_SEQ_LEN
+    # Respect model max_position_embeddings so short-context models (e.g. 4K/8K) never evaluate past trained context.
+    try:
+        cfg_p = orig_dir / "config.json"
+        if cfg_p.is_file():
+            cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+            tc_obj = cfg_obj.get("text_config") if isinstance(cfg_obj.get("text_config"), dict) else cfg_obj
+            raw_mpe = tc_obj.get("max_position_embeddings") or cfg_obj.get("max_position_embeddings")
+            if raw_mpe is not None:
+                mpe = int(raw_mpe)
+                if mpe > 0 and mpe < pass1_seq_cap:
+                    pass1_seq_cap = mpe
+                    _warn(f"Capping standard eval pass to model max_position_embeddings={mpe}.")
+                if dual_pass and mpe > 0 and mpe < pass2_seq_cap:
+                    pass2_seq_cap = mpe
+                    _warn(f"Capping long-context pass to model max_position_embeddings={mpe}.")
+    except (OSError, ValueError, TypeError):
+        pass
     if dual_pass or (bundled_standard_only and has_v4_long):
         if rows is None and preset_key == "full":
             p1_per_sd: int | None = FULL_EVAL_PER_SUB_DOMAIN
@@ -1540,13 +1564,6 @@ def evaluate_checkpoint(
             override_category="long_context",
             _preloaded=preloaded,
         )
-
-    eval_warnings: list[str] = []
-
-    def _warn(msg: str) -> None:
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
 
     if not text_info_1.get("unpacked_single_doc", False):
         _warn(

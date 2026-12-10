@@ -1851,30 +1851,12 @@ def ingest_calibration_text(
     return {"dir": str(out_path), "prebuilt": False, "resumed": False, "manifest": manifest}
 
 
-def _common_prefix_len(a: Any, b: Any) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
-def _tool_call_anchor(msg: dict[str, Any]) -> str:
-    """Extract a short literal anchor string from OpenAI/HF ``tool_calls`` or ``function_call`` for fallback span alignment."""
-    tc = msg.get("tool_calls")
-    if isinstance(tc, list):
-        for item in tc:
-            if not isinstance(item, dict):
-                continue
-            fn = item.get("function")
-            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
-                return fn["name"].strip()
-            if isinstance(item.get("name"), str) and item["name"].strip():
-                return item["name"].strip()
-    fc = msg.get("function_call")
-    if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"].strip():
-        return fc["name"].strip()
-    return ""
+from fitq.text.kl_mask import (
+    common_prefix_len as _common_prefix_len,
+    locate_fallback_assistant_span as _locate_fallback_assistant_span,
+    resolve_pad_token_id,
+    tool_call_anchor as _tool_call_anchor,
+)
 
 
 def find_assistant_token_spans(
@@ -1953,52 +1935,18 @@ def find_assistant_token_spans(
                 if c_start is None:
                     c_start = len(before_str)
         else:
-            next_bound = n_full
-            for j in range(i + 1, len(norm_msgs)):
-                nxt_txt = str(norm_msgs[j].get("content", "")).strip()
-                if nxt_txt:
-                    nb = full_str.find(nxt_txt, cursor)
-                    if nb >= 0:
-                        next_bound = nb
-                        break
-
-            def _find_in_window(needle: str, start_at: int) -> int:
-                return full_str.find(needle, start_at, next_bound) if needle else -1
-
-            rc_idx = _find_in_window(rc, cursor) if rc_s else -1
-            if rc_idx < 0 and rc_s and rc_s != rc:
-                rc_idx = _find_in_window(rc_s, cursor)
-            c_idx, c_len = -1, 0
-            if content_s:
-                search_from = (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor
-                c_idx, c_len = _find_in_window(content, search_from), len(content)
-                if c_idx < 0 and content_s != content:
-                    c_idx, c_len = _find_in_window(content_s, search_from), len(content_s)
-            tc_idx, tc_end = -1, -1
-            if has_tc:
-                search_from = max(cursor, (c_idx + c_len) if c_idx >= 0 else (rc_idx + len(rc_s) if rc_idx >= 0 else cursor))
-                tc_open = _find_in_window("<tool_call>", search_from)
-                tc_anchor_idx = _find_in_window(tc_anchor, search_from) if tc_anchor else -1
-                tc_idx = tc_open if (tc_open >= 0 and (tc_anchor_idx < 0 or tc_open <= tc_anchor_idx)) else tc_anchor_idx
-                if tc_idx >= 0:
-                    tc_close = full_str.rfind("</tool_call>", tc_idx, next_bound)
-                    if tc_close >= tc_idx:
-                        tc_end = min(next_bound, tc_close + len("</tool_call>"))
-                    elif tc_anchor_idx >= 0:
-                        tc_end = min(next_bound, tc_anchor_idx + len(tc_anchor))
-                    else:
-                        tc_end = next_bound
-            starts = [p for p in (rc_idx, c_idx, tc_idx) if p >= 0]
-            if starts:
-                c_start = min(starts)
-                end_candidates = []
-                if rc_idx >= 0:
-                    end_candidates.append(rc_idx + len(rc_s))
-                if c_idx >= 0:
-                    end_candidates.append(c_idx + c_len)
-                if tc_end >= 0:
-                    end_candidates.append(tc_end)
-                c_end = min(n_full, max(end_candidates))
+            c_start, c_end = _locate_fallback_assistant_span(
+                full_str,
+                norm_msgs,
+                i,
+                cursor,
+                rc=rc,
+                rc_s=rc_s,
+                content=content,
+                content_s=content_s,
+                has_tc=has_tc,
+                tc_anchor=tc_anchor,
+            )
 
         if c_start is not None and c_end is not None and c_end > c_start:
             char_spans.append((c_start, c_end))
@@ -2021,16 +1969,62 @@ def find_assistant_token_spans(
     return tok_spans
 
 
-def resolve_pad_token_id(tok: Any) -> int:
-    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
-        raw = getattr(tok, attr, None)
-        if isinstance(raw, (list, tuple)):
-            raw = raw[0] if raw else None
-        if raw is not None:
-            try:
-                val = int(raw)
-                if val >= 0:
-                    return val
-            except (TypeError, ValueError):
-                pass
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(
+        prog="python -m fitq.text.ingest",
+        description="Pack calibration text specifications into tokenized rows (tokens.pt + kl_mask.pt + manifest.json).",
+    )
+    p.add_argument("--json-config", default=None, help="JSON object matching fitq quantize --dry-run ingest stage config")
+    p.add_argument("--specs", nargs="+", default=None, help="One or more calibration text specs (e.g. default or path)")
+    p.add_argument("--model", default=None, help="HF model directory (for tokenizer & chat template)")
+    p.add_argument("--out", default=None, help="Output directory for tokens.pt / kl_mask.pt / manifest.json")
+    p.add_argument("--rows", type=int, default=128, help="Base calibration rows (default: 128)")
+    p.add_argument("--extra-coverage-rows", type=int, default=0, help="Extra MoE coverage rows (default: 0)")
+    p.add_argument("--seq-len", type=int, default=2048, help="Tokens per row (default: 2048)")
+    p.add_argument("--no-stitch", action="store_true", help="Refuse to stitch short documents across EOS boundaries")
+    p.add_argument("--no-coverage-pad", action="store_true", help="Refuse to pad missing coverage rows from default_calib")
+    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom tokenizer code")
+    a = p.parse_args(argv)
+
+    if a.json_config is not None:
+        cfg = json.loads(a.json_config)
+        if not isinstance(cfg, dict):
+            p.error("--json-config must decode to a JSON object")
+        for req in ("specs", "model", "out"):
+            if req not in cfg:
+                p.error(f"--json-config missing required key {req!r}")
+        res = ingest_calibration_text(
+            cfg["specs"],
+            cfg["model"],
+            cfg["out"],
+            rows=int(cfg.get("rows", 128)),
+            extra_coverage_rows=int(cfg.get("extra_coverage_rows", 0)),
+            seq_len=int(cfg.get("seq_len", 2048)),
+            domain_weights=cfg.get("domain_weights"),
+            no_stitch=bool(cfg.get("no_stitch", False)),
+            pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
+            trust_remote_code=bool(cfg.get("trust_remote_code", False)),
+        )
+    else:
+        if not (a.specs and a.model and a.out):
+            p.error("provide either --json-config or all of --specs, --model, and --out")
+        res = ingest_calibration_text(
+            a.specs,
+            a.model,
+            a.out,
+            rows=a.rows,
+            extra_coverage_rows=a.extra_coverage_rows,
+            seq_len=a.seq_len,
+            no_stitch=a.no_stitch,
+            pad_coverage_from_default=not a.no_coverage_pad,
+            trust_remote_code=a.trust_remote_code,
+        )
+    man = res["manifest"]
+    print(f"[fitq.text.ingest] packed {man['rows']}x{man['seq_len']} rows -> {res['dir']}", flush=True)
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

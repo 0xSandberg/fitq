@@ -43,6 +43,9 @@ def main():
                    help="within-layer MoE expert CPU offload: auto (default) | always | never")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
                    help="experts per GPU transfer chunk when --offload-experts is active")
+    p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
+    p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
+                   help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
     a = p.parse_args()
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         sys.exit(f"hout_run: --offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
@@ -66,13 +69,16 @@ def main():
     )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
+    kl_mask = None
+    if a.kl_mask == "auto":
+        kl_mask, _kl_src = hout._load_or_infer_kl_mask(a.text_dir, ids, model_dir=a.model)
     log = lambda m: print(m, flush=True)
     chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     try:
         hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                    log=log, labels=a.hout_labels, experts=a.experts, sums=a.sums,
-                   row_chunk=chunk, chunk_dir=cdir, segment=seg)
+                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

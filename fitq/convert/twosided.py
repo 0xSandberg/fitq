@@ -127,18 +127,14 @@ class _Job:
             Ui = Ui.to(device=W.device, dtype=torch.float32)
         else:
             Hd, W = prepare_hessian(H, W, damp)
-            Ui64 = hinv_chol(Hd, f"{what}: input Hessian")
+            Ui = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32)
             del Hd
-            Ui = Ui64.float()
-            del Ui64
         self.blk_size: int | None = None
         if Hop.dim() == 3:
             nb, blk, blk2 = Hop.shape
             if nb * blk != m or blk != blk2:
                 raise ValueError(f"{what}: block-diagonal output factor shape {tuple(Hop.shape)} != {m}x{m}")
-            Uo_blk64 = hinv_chol(Hop, f"{what}: output factor")
-            Uo_blk = Uo_blk64.float()
-            del Uo_blk64
+            Uo_blk = hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
             if blk % tr == 0:
                 self.blk_size = blk
                 self.b_r = blk // tr
@@ -149,9 +145,7 @@ class _Job:
                 Uo = blockdiag(Uo_blk)
                 del Uo_blk
         else:
-            Uo64 = hinv_chol(Hop, f"{what}: output factor")
-            Uo = Uo64.float()
-            del Uo64
+            Uo = hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
         d = q.block_cols
         if d != 16:
             raise ValueError(f"{what}: two-sided rounding needs a 16 x 16 tile code (block_cols {d})")

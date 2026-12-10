@@ -494,7 +494,7 @@ def test_st4_sharded_capture_empty_and_nonempty_slices_finalize_accum(tmp_path):
     d = tmp_path / "L000"
     plan = capshard.make_plan(l=0, parity=0, k=4, bs=8, n_base=16, n_pool=16, stats=True, inputs=True, spill=False, stop_at=256, sig="st4")
     capshard.open_plan(d, plan)
-    # Confirm plan actually has empty and non-empty base slices (the exact Big Boy trigger)
+    # Confirm plan actually has empty and non-empty base slices (mixed slice count)
     nonempty = [j for j, (r0, r1) in enumerate(plan["base"]) if r1 > r0]
     empty = [j for j, (r0, r1) in enumerate(plan["base"]) if r1 == r0]
     assert nonempty and empty, f"expected mix of empty & non-empty slices, got {plan['base']}"

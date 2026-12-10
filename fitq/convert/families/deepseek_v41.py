@@ -403,7 +403,7 @@ class DeepSeekV41Attention(nn.Module):
             comp_len = seqlen // ratio
             latent = self.compressor(x) if self.is_kv_source else None
             if self.is_index_source:
-                comp_idxs, out_shared_ik = self.indexer(x, qr, latent, shared_index_k, freqs_cis, offset=kv.size(1))
+                comp_idxs, out_shared_ik = self.indexer(x, qr, latent, shared_index_k, freqs_cis, offset=0)
                 out_lo, out_hi = _encode_topk_pair(comp_idxs, self.index_topk, x.dtype)
             else:
                 comp_idxs = _decode_topk_pair(shared_topk_lo, shared_topk_hi, min(self.index_topk, comp_len))
@@ -412,8 +412,10 @@ class DeepSeekV41Attention(nn.Module):
                 out_shared_kv = torch.zeros_like(shared_kv)
                 out_shared_kv[:, :comp_len] = torch.cat([latent[..., :-rd], _apply_rotary_emb(latent[..., -rd:], freqs)], dim=-1)
             if comp_len > 0:
+                kv_offset = kv.size(1)
+                comp_idxs_attn = torch.where(comp_idxs >= 0, comp_idxs + kv_offset, comp_idxs)
                 kv = torch.cat([kv, out_shared_kv[:, :comp_len]], dim=1)
-                topk_idxs = torch.cat([topk_idxs, comp_idxs], dim=-1)
+                topk_idxs = torch.cat([topk_idxs, comp_idxs_attn], dim=-1)
 
         o = _sparse_attn_pytorch(q, kv, self.attn_sink, topk_idxs, self.softmax_scale)
         o = torch.cat([o[..., :-rd], _apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)], dim=-1)

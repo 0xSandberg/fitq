@@ -11,6 +11,7 @@ weights just before the group's first column (GPTQ semantics).
 """
 from __future__ import annotations
 
+import gc
 import math
 import os
 
@@ -133,11 +134,27 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float):
     return H, W
 
 
+def _move_cpu_u_to_dev(U_cpu: torch.Tensor, orig_dev: torch.device, out_dtype: torch.dtype | None) -> torch.Tensor:
+    if out_dtype is not None and U_cpu.dtype != out_dtype:
+        U_cpu = U_cpu.to(dtype=out_dtype)
+    if orig_dev.type == "cuda":
+        torch.cuda.empty_cache()
+    try:
+        return U_cpu.to(orig_dev)
+    except BaseException as e:
+        if orig_dev.type == "cuda" and is_oom_error(e):
+            gc.collect()
+            torch.cuda.empty_cache()
+            return U_cpu.to(orig_dev)
+        raise
+
+
 def hinv_chol(
     H: torch.Tensor,
     what: str = "Hessian",
     *,
     mode: str | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Upper Cholesky factor U of H^-1 in exact FP64. Not positive definite: HessianError (no hidden extra damping).
 
@@ -173,10 +190,26 @@ def hinv_chol(
     try:
         if use_cpu_fallback:
             U_cpu = _hinv_chol_impl(H.detach().cpu(), m)
-            U = U_cpu.to(orig_dev)
+            U = _move_cpu_u_to_dev(U_cpu, orig_dev, out_dtype)
             del U_cpu
         else:
-            U = _hinv_chol_impl(H, m)
+            try:
+                U = _hinv_chol_impl(H, m)
+                if out_dtype is not None and U.dtype != out_dtype:
+                    U = U.to(dtype=out_dtype)
+            except BaseException as e:
+                if orig_dev.type == "cuda" and is_oom_error(e):
+                    print(
+                        f"  [hinv_chol] {what}: GPU FP64 Cholesky OOM on {tuple(H.shape)}; "
+                        f"retrying exact FP64 CPU Cholesky",
+                        flush=True,
+                    )
+                    torch.cuda.empty_cache()
+                    U_cpu = _hinv_chol_impl(H.detach().cpu(), m)
+                    U = _move_cpu_u_to_dev(U_cpu, orig_dev, out_dtype)
+                    del U_cpu
+                else:
+                    raise
     except BaseException as e:
         if is_oom_error(e):
             raise
@@ -209,10 +242,8 @@ def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian")
     Hc.diagonal().add_(damp * mean_live)
     if bool(dead.any()):
         Hc[dead, dead] = 1.0
-    U64 = hinv_chol(Hc, f"{what}: input Hessian")
+    U = hinv_chol(Hc, f"{what}: input Hessian", out_dtype=torch.float32)
     del Hc
-    U = U64.float()
-    del U64
     if not bool(torch.isfinite(U).all()):
         raise HessianError(f"{what}: fp32 Cholesky factor U contains NaN or Inf")
     n_in = int(U.shape[0])
@@ -303,10 +334,8 @@ def _ldlq_steps(
         Hd, W = prepare_hessian(H, W, damp)
         refit_fn = getattr(q, "refit_row_scales", None)
         W_ref = W.clone() if callable(refit_fn) else None
-        U64 = hinv_chol(Hd, f"{what}: input Hessian")
+        U = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32)
         del Hd
-        U = U64.float()
-        del U64
         Ubinv = None
         if d > 1:
             nb = n_in // d

@@ -1019,6 +1019,14 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'probe_pair': {s.get('probe_pair')!r} != {probe_pair!r}")
         if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
             raise AutoSensitivityError(f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}")
+        if s.get("kl_mask_sha256") != ref.get("kl_mask_sha256"):
+            raise AutoSensitivityError(
+                f"--merge: shard mismatch on 'kl_mask_sha256': {s.get('kl_mask_sha256')!r} != {ref.get('kl_mask_sha256')!r}"
+            )
+        if s.get("kl_mask_summary") != ref.get("kl_mask_summary"):
+            raise AutoSensitivityError(
+                f"--merge: shard mismatch on 'kl_mask_summary': {s.get('kl_mask_summary')!r} != {ref.get('kl_mask_summary')!r}"
+            )
 
     domains = list(ref["domains"])
     head_curve = route_counts = None
@@ -1856,6 +1864,7 @@ def run_auto_sensitivity(
             "units_meta": units_meta, "head_curve_by_domain": head_curve_by_domain,
             "route_counts": route_counts or None, "expert_errors": expert_errors or None,
             "routed_energy": routed_energy if has_routed_energy else None,
+            "kl_mask_sha256": _kl_mask_sha256(kl_mask) if kl_mask is not None else None,
             "kl_mask_summary": kl_mask_summary,
         }
         if is_2pt:

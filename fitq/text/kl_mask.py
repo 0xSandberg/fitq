@@ -37,8 +37,8 @@ _CHAT_MARKER_FAMILIES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, 
     (
         ("<|assistant|>", "<|user|>", "<|system|>"),
         ("<|assistant|>\n", "<|assistant|>"),
-        ("<|end|>", "<|endoftext|>"),
-        ("<|user|>", "<|system|>"),
+        ("<|end|>", "<|endoftext|>", "|||IP_ADDRESS|||"),
+        ("<|user|>", "<|system|>", "<|observation|>", "<|tool|>"),
     ),
     (
         ("<start_of_turn>", "<end_of_turn>"),
@@ -49,7 +49,7 @@ _CHAT_MARKER_FAMILIES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, 
     (
         ("<|start|>", "<|message|>"),
         ("<|start|>assistant<|message|>", "<|start|>assistant"),
-        ("<|end|>", "<|return|>", "<|call|>"),
+        ("<|end|>", "<|return|>", "<|call|>", "<|eot|>", "<|eom|>"),
         ("<|start|>",),
     ),
     (
@@ -57,6 +57,18 @@ _CHAT_MARKER_FAMILIES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, 
         ("<｜Assistant｜>",),
         ("<｜end▁of▁sentence｜>",),
         ("<｜User｜>",),
+    ),
+    (
+        ("<|message_model|>", "<|message_user|>", "<|message_system|>"),
+        ("<|message_model|>", "<|content_thinking|>", "<|content_invoke_tool_json|>"),
+        ("<|content_model_end_sampling|>",),
+        ("<|message_user|>", "<|message_system|>", "<|message_tool|>"),
+    ),
+    (
+        ("[INST]", "[/INST]"),
+        ("[/INST]",),
+        ("</s>",),
+        ("[INST]", "[TOOL_RESULTS]"),
     ),
 )
 
@@ -117,7 +129,14 @@ def select_chat_window_start(
         if nz.numel() == 0:
             return 0
         a0 = int(nz[0].item())
-        return max(0, min(a0 - s // 2, n_tok - s))
+        center = max(0, min(a0 - s // 2, n_tok - s))
+        if int(m[center : center + s].sum().item()) >= eff_pref:
+            return center
+        # Short Turn-1 tool call + huge observation + long Turn-2: pick window with max assistant tokens.
+        cs = torch.zeros(n_tok + 1, dtype=torch.int32)
+        cs[1:] = m.to(torch.int32).cumsum(0)
+        win_sums = cs[s:] - cs[:-s]
+        return int(torch.argmax(win_sums).item())
 
     n_tok = len(doc_mask)
     if n_tok <= s:
@@ -131,7 +150,18 @@ def select_chat_window_start(
     if total < eff_doc:
         return 0
     a0 = next((i for i, v in enumerate(doc_mask) if v), 0)
-    return max(0, min(a0 - s // 2, n_tok - s))
+    center = max(0, min(a0 - s // 2, n_tok - s))
+    if sum(1 for v in doc_mask[center : center + s] if v) >= eff_pref:
+        return center
+    # O(n_tok) sliding window argmax for multi-turn docs with a tiny Turn-1 tool call.
+    cur = sum(1 for v in doc_mask[:s] if v)
+    best_s, best_v = 0, cur
+    for start in range(1, n_tok - s + 1):
+        cur += (1 if doc_mask[start + s - 1] else 0) - (1 if doc_mask[start - 1] else 0)
+        if cur > best_v:
+            best_v = cur
+            best_s = start
+    return best_s
 
 
 def _encode_marker(tok: Any, text: str) -> tuple[int, ...] | None:
@@ -185,9 +215,33 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
     """
     if tok is None or not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.numel() == 0:
         return None
-    compiled: list[tuple[list[tuple[int, ...]], list[tuple[int, ...]], list[tuple[int, ...]], list[tuple[int, ...]]]] = []
+    special_set: set[str] | None = None
+    has_special_meta = hasattr(tok, "added_tokens_encoder") or hasattr(tok, "all_special_tokens")
+    if has_special_meta:
+        special_set = set()
+        ate = getattr(tok, "added_tokens_encoder", None)
+        if isinstance(ate, dict):
+            special_set.update(str(k) for k in ate.keys())
+        ast = getattr(tok, "all_special_tokens", None)
+        if isinstance(ast, (list, tuple, set)):
+            special_set.update(str(x) for x in ast)
+
+    def _is_special_sentinel(s: str) -> bool:
+        return s.startswith("<|") or s.startswith("<｜") or s in ("<start_of_turn>", "<end_of_turn>")
+
+    compiled: list[tuple[bool, list[tuple[int, ...]], list[tuple[int, ...]], list[tuple[int, ...]], list[tuple[int, ...]]]] = []
     for det_s, open_s, stop_s, next_s in _CHAT_MARKER_FAMILIES:
-        det = [e for s in det_s if (e := _encode_marker(tok, s)) is not None]
+        det: list[tuple[int, ...]] = []
+        has_single_tok_det = False
+        for s in det_s:
+            e = _encode_marker(tok, s)
+            if e is None:
+                continue
+            if special_set is not None and _is_special_sentinel(s) and len(e) > 1 and s not in special_set:
+                continue
+            if len(e) == 1:
+                has_single_tok_det = True
+            det.append(e)
         opens = sorted(
             {e for s in open_s if (e := _encode_marker(tok, s)) is not None},
             key=len,
@@ -204,19 +258,27 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
             reverse=True,
         )
         if det and opens:
-            compiled.append((det, opens, stops, nexts))
+            compiled.append((has_single_tok_det, det, opens, stops, nexts))
     if not compiled:
         return None
+    # Prefer native single-token special-marker families over multi-token plain-text families.
+    compiled.sort(key=lambda item: not item[0])
 
     B, S = int(ids.shape[0]), int(ids.shape[1])
     out = torch.ones((B, S), dtype=torch.bool)
     for r in range(B):
         row = [int(x) for x in ids[r].tolist()]
         matched_fam = None
-        for fam in compiled:
-            if any(_find_subseq(row, d_seq) >= 0 for d_seq in fam[0]):
-                matched_fam = fam
-                break
+        fallback_fam = None
+        for _single, det, opens, stops, nexts in compiled:
+            if any(_find_subseq(row, d_seq) >= 0 for d_seq in det):
+                if any(_find_subseq(row, o_seq) >= 0 for o_seq in opens):
+                    matched_fam = (det, opens, stops, nexts)
+                    break
+                if fallback_fam is None:
+                    fallback_fam = (det, opens, stops, nexts)
+        if matched_fam is None:
+            matched_fam = fallback_fam
         if matched_fam is None:
             continue
         _det, opens, stops, nexts = matched_fam
@@ -350,9 +412,9 @@ def load_or_infer_kl_mask(
                 isinstance(raw, torch.Tensor)
                 and raw.ndim == 2
                 and int(raw.shape[0]) >= int(ids.shape[0])
-                and int(raw.shape[1]) == int(ids.shape[1])
+                and int(raw.shape[1]) >= int(ids.shape[1])
             ):
-                return raw[: int(ids.shape[0])].to(torch.bool).contiguous(), "file"
+                return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
     tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir)
     if tok is not None:
         inferred = infer_kl_mask_from_tokens(ids, tok)
@@ -386,4 +448,167 @@ def kl_mask_to_hout_scale(kl_mask: torch.Tensor) -> torch.Tensor:
     if bool(empty_rows.any()):
         scale[empty_rows] = 1.0
     return scale
+
+
+def common_prefix_len(a: Any, b: Any) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def tool_call_anchor(msg: dict[str, Any]) -> str:
+    """Extract a short literal anchor string from OpenAI/HF ``tool_calls`` or ``function_call`` for fallback span alignment."""
+    tc = msg.get("tool_calls")
+    if isinstance(tc, list):
+        for item in tc:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+                return fn["name"].strip()
+            if isinstance(item.get("name"), str) and item["name"].strip():
+                return item["name"].strip()
+    fc = msg.get("function_call")
+    if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"].strip():
+        return fc["name"].strip()
+    return ""
+
+
+_TOOL_CALL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<tool_call>", "</tool_call>"),
+    ("<|content_invoke_tool_json|>", "<|end_message|>"),
+    ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+    ("<|python_tag|>", "<|eom_id|>"),
+    ("<atem:function_calls>", "</atem:function_calls>"),
+    ("[TOOL_CALLS]", "</s>"),
+)
+
+_TURN_END_DELIMS: tuple[str, ...] = (
+    "<|im_end|>",
+    "<|content_model_end_sampling|>",
+    "<|end_message|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<end_of_turn>",
+    "<｜end▁of▁sentence｜>",
+    "<|eot|>",
+    "<|eom|>",
+    "<|end|>",
+    "</s>",
+)
+
+
+def locate_fallback_assistant_span(
+    full_str: str,
+    norm_msgs: list[dict[str, Any]],
+    msg_index: int,
+    cursor: int,
+    *,
+    rc: str,
+    rc_s: str,
+    content: str,
+    content_s: str,
+    has_tc: bool,
+    tc_anchor: str,
+) -> tuple[int | None, int | None]:
+    """Fallback character-span locator for multi-turn thinking-stripping templates where prefix rendering diverges.
+
+    Locates the current assistant turn BEFORE searching for ``next_bound`` so a short later user/tool message
+    occurring earlier in the conversation cannot truncate or drop the current turn, and supports all major
+    tool-call tag families so tool arguments remain scored.
+    """
+    n_full = len(full_str)
+    rc_idx = full_str.find(rc, cursor) if rc_s else -1
+    if rc_idx < 0 and rc_s and rc_s != rc:
+        rc_idx = full_str.find(rc_s, cursor)
+    c_idx, c_len = -1, 0
+    if content_s:
+        search_from = (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor
+        c_idx, c_len = full_str.find(content, search_from), len(content)
+        if c_idx < 0 and content_s != content:
+            c_idx, c_len = full_str.find(content_s, search_from), len(content_s)
+
+    tc_idx, tc_end = -1, -1
+    tc_close_tag: str | None = None
+    tc_anchor_end = -1
+    if has_tc:
+        search_from = max(
+            cursor,
+            (c_idx + c_len) if c_idx >= 0 else ((rc_idx + len(rc_s)) if rc_idx >= 0 else cursor),
+        )
+        tc_anchor_idx = full_str.find(tc_anchor, search_from) if tc_anchor else -1
+        if tc_anchor_idx >= 0:
+            tc_anchor_end = tc_anchor_idx + len(tc_anchor)
+        best_open, best_close = -1, None
+        for o_tag, cl_tag in _TOOL_CALL_TAG_PAIRS:
+            pos = full_str.find(o_tag, search_from)
+            if pos >= 0 and (best_open < 0 or pos < best_open):
+                best_open, best_close = pos, cl_tag
+        if best_open >= 0 and (tc_anchor_idx < 0 or best_open <= tc_anchor_idx):
+            tc_idx, tc_close_tag = best_open, best_close
+        elif tc_anchor_idx >= 0:
+            tc_idx = tc_anchor_idx
+
+    after_body = max(
+        cursor,
+        (rc_idx + len(rc_s)) if rc_idx >= 0 else cursor,
+        (c_idx + c_len) if c_idx >= 0 else cursor,
+        tc_anchor_end if tc_anchor_end >= 0 else (tc_idx if tc_idx >= 0 else cursor),
+    )
+    next_bound = n_full
+    for j in range(msg_index + 1, len(norm_msgs)):
+        nxt_txt = str(norm_msgs[j].get("content", "")).strip()
+        if nxt_txt:
+            nb = full_str.find(nxt_txt, after_body)
+            if nb >= 0:
+                next_bound = nb
+                break
+
+    if rc_idx >= next_bound:
+        rc_idx = -1
+    if c_idx >= next_bound:
+        c_idx, c_len = -1, 0
+    if tc_idx >= next_bound:
+        tc_idx = -1
+
+    if tc_idx >= 0:
+        tc_close = full_str.rfind(tc_close_tag, tc_idx, next_bound) if tc_close_tag else -1
+        if tc_close >= tc_idx and tc_close_tag:
+            tc_end = min(next_bound, tc_close + len(tc_close_tag))
+        else:
+            best_delim = -1
+            for d_tag in _TURN_END_DELIMS:
+                dp = full_str.find(d_tag, max(tc_idx, tc_anchor_end), next_bound)
+                if dp >= 0 and (best_delim < 0 or dp < best_delim):
+                    best_delim = dp
+            tc_end = best_delim if best_delim > tc_idx else next_bound
+    starts = [p for p in (rc_idx, c_idx, tc_idx) if p >= 0]
+    if not starts:
+        return None, None
+    c_start = min(starts)
+    end_candidates = []
+    if rc_idx >= 0:
+        end_candidates.append(rc_idx + len(rc_s))
+    if c_idx >= 0:
+        end_candidates.append(c_idx + c_len)
+    if tc_end >= 0:
+        end_candidates.append(tc_end)
+    return c_start, min(next_bound, max(end_candidates))
+
+
+def resolve_pad_token_id(tok: Any) -> int:
+    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
+        raw = getattr(tok, attr, None)
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if raw is not None:
+            try:
+                val = int(raw)
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return 0
 
