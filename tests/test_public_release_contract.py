@@ -13,14 +13,21 @@ import pytest
 
 def test_public_scope_excludes_heal_bench_preflight_and_pmprune():
     import fitq
-    from fitq.convert.runtime.build import KERNELS
+    from fitq.convert.runtime.build import ARCH_KERNELS, KERNELS
 
     pkg_root = Path(fitq.__file__).resolve().parent
     assert not (pkg_root / "heal").exists()
     assert not (pkg_root / "bench").exists()
     assert not (pkg_root / "convert" / "preflight").exists()
     assert not (pkg_root / "convert" / "enc" / "pmprune32.cu").exists()
-    assert set(KERNELS.keys()) == {"hx_pmvit", "hx_pmfast32", "hx_pmsplit", "hx_pmsplit_q2_fused"}
+    assert set(KERNELS.keys()) == {
+        "hx_pmvit",
+        "hx_pmfast32",
+        "hx_pmsplit",
+        "hx_pmsplit_q2_fused",
+        "hx_syav_fused",
+    }
+    assert "hx_pmsplit_sm12x" in ARCH_KERNELS
 
 
 def test_cli_help_and_version():
