@@ -70,7 +70,7 @@ class _TileTrellisQuantizer(Quantizer):
         assert (self.tr * self.tc) % self.code.V == 0
         self.n = self.tr * self.tc // self.code.V
 
-    def fit_group(self, Wg, g0):
+    def fit_group(self, Wg, g0, *, scale_segments: list[tuple[str, int]] | None = None):
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 
@@ -82,11 +82,28 @@ class _TileTrellisQuantizer(Quantizer):
         bad = ~torch.isfinite(s) | (s <= 0)
         ctx = pmvit.current_deferred_status()
         if ctx is not None:
-            ctx.record_scale(self.tensor_name, bad)
-        elif bool(bad.any()):
-            r = bad.flatten().nonzero().flatten()[:8].tolist()
-            raise ValueError(f"{self.tensor_name}: row scale not representable in fp16 (overflow or non-finite) for "
-                             f"{int(bad.sum())} row(s), first rows {r} of this call")
+            if scale_segments is not None:
+                ctx.record_scale_many(scale_segments, bad)
+            else:
+                ctx.record_scale(self.tensor_name, bad)
+            self._has_floored_nz = None
+        else:
+            if bool(bad.any()):
+                if scale_segments is not None:
+                    o = 0
+                    for tname, nrows in scale_segments:
+                        sub = bad[o:o + nrows]
+                        o += nrows
+                        if bool(sub.any()):
+                            r = sub.flatten().nonzero().flatten()[:8].tolist()
+                            raise ValueError(
+                                f"{tname}: row scale not representable in fp16 (overflow or non-finite) for "
+                                f"{int(sub.sum())} row(s), first rows {r} of this call"
+                            )
+                r = bad.flatten().nonzero().flatten()[:8].tolist()
+                raise ValueError(f"{self.tensor_name}: row scale not representable in fp16 (overflow or non-finite) for "
+                                 f"{int(bad.sum())} row(s), first rows {r} of this call")
+            self._has_floored_nz = bool(floored_nz.any())
         self.s = s
         self._floored_nz = floored_nz
 
@@ -127,36 +144,66 @@ class _TileTrellisQuantizer(Quantizer):
         for q in qs:
             fnz = getattr(q, "_floored_nz", None)
             fnz_list.append(fnz if (fnz is not None and fnz.shape == q.s.shape) else None)
-        non_none = [f for f in fnz_list if f is not None]
-        if non_none:
-            has_any_fnz = (
-                bool(torch.cat([f.reshape(-1) for f in non_none]).any())
-                if len(non_none) > 1
-                else bool(non_none[0].any())
-            )
-        else:
-            has_any_fnz = False
         res, o = [], 0
-        for q, Wb, Xq, fnz in zip(qs, Wbs, Xs, fnz_list):
+        for q, Wb, Xq in zip(qs, Wbs, Xs):
             t = Xq.shape[0]
             q.last_states = sts[o:o + t]
-            q_out = q._untile(out[o:o + t], *Wb.shape) * q.s
-            if has_any_fnz and fnz is not None:
+            res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
+            o += t
+        if ctx is not None:
+            # Deferred path: NEVER sync host per block/wavefront; evaluate amp on GPU and defer to ctx.flush().
+            chk = [
+                (q, Wb, q_out, fnz)
+                for q, Wb, q_out, fnz in zip(qs, Wbs, res, fnz_list)
+                if fnz is not None and getattr(q, "_has_floored_nz", None) is not False
+            ]
+            if chk:
+                if len(chk) == 1:
+                    q0, wb0, qo0, fnz0 = chk[0]
+                    w64 = wb0.double()
+                    q64 = qo0.double()
+                    ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
+                    err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
+                    amp = fnz0 & (ref_sq > 0) & (err_sq > ref_sq)
+                    ctx.record_scale_floor_amp(q0.tensor_name, amp)
+                elif all(x[1].shape[1] == chk[0][1].shape[1] for x in chk):
+                    wb_all = torch.cat([x[1] for x in chk], dim=0)
+                    qo_all = torch.cat([x[2] for x in chk], dim=0)
+                    fnz_all = torch.cat([x[3] for x in chk], dim=0)
+                    w64 = wb_all.double()
+                    q64 = qo_all.double()
+                    ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
+                    err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
+                    amp_all = fnz_all & (ref_sq > 0) & (err_sq > ref_sq)
+                    ctx.record_scale_floor_amp_many([(x[0].tensor_name, x[1].shape[0]) for x in chk], amp_all)
+                else:
+                    for q, Wb, q_out, fnz in chk:
+                        w64 = Wb.double()
+                        q64 = q_out.double()
+                        ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
+                        err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
+                        amp = fnz & (ref_sq > 0) & (err_sq > ref_sq)
+                        ctx.record_scale_floor_amp(q.tensor_name, amp)
+        else:
+            for q, Wb, q_out, fnz in zip(qs, Wbs, res, fnz_list):
+                if fnz is None:
+                    continue
+                has_fnz = getattr(q, "_has_floored_nz", None)
+                if has_fnz is False:
+                    continue
+                if has_fnz is None and not bool(fnz.any()):
+                    continue
                 w64 = Wb.double()
                 q64 = q_out.double()
                 ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
                 err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
                 amp = fnz & (ref_sq > 0) & (err_sq > ref_sq)
-                if ctx is not None:
-                    ctx.record_scale_floor_amp(q.tensor_name, amp)
-                elif bool(amp.any()):
+                if bool(amp.any()):
                     rows = amp.flatten().nonzero().flatten()[:8].tolist()
                     raise ValueError(
                         f"{q.tensor_name}: fp16 scale-floor (SCALE_FLOOR={SCALE_FLOOR:g}) amplified tiny non-zero "
                         f"row(s) to relative L2 error > 1.0 for {int(amp.sum())} row(s), first rows {rows} of this call"
                     )
-            res.append(q_out)
-            o += t
         return res
 
     def bits(self, n_out, n_in):

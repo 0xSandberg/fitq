@@ -73,12 +73,15 @@ class _DeferredStatusCtx:
         self.nonfinite_every = max(1, int(nonfinite_every))
         self.allow_split_microbatch = bool(allow_split_microbatch)
         self._pending_enc: list[tuple[str, str, torch.Tensor, torch.Tensor]] = []
-        self._pending_scale: list[tuple[str, torch.Tensor]] = []
-        self._pending_amp: list[tuple[str, torch.Tensor]] = []
+        self._pending_scale: list[tuple[str | list[tuple[str, int]], torch.Tensor]] = []
+        self._pending_amp: list[tuple[str | list[tuple[str, int]], torch.Tensor]] = []
         self._bad_gpu: torch.Tensor | None = None
-        self._nf_pending: list[tuple[torch.Tensor, str]] = []
+        self._nf_pending: list[tuple[torch.Tensor, str, object]] = []
         self._nf_bad_gpu: torch.Tensor | None = None
         self.flushes = 0
+
+    def _aux_cap(self) -> int:
+        return max(256, self.every * 8)
 
     def record_enc(self, name: str, end: str, s1: torch.Tensor, s2: torch.Tensor) -> None:
         b = (s1 | s2).any()
@@ -86,7 +89,7 @@ class _DeferredStatusCtx:
             self.flush()
         self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
         self._pending_enc.append((name, end, s1, s2))
-        if len(self._pending_enc) + len(self._pending_scale) + len(self._pending_amp) >= self.every:
+        if len(self._pending_enc) >= self.every:
             self.flush()
 
     def record_scale(self, tensor_name: str, bad: torch.Tensor) -> None:
@@ -95,7 +98,16 @@ class _DeferredStatusCtx:
             self.flush()
         self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
         self._pending_scale.append((tensor_name, bad))
-        if len(self._pending_enc) + len(self._pending_scale) + len(self._pending_amp) >= self.every:
+        if len(self._pending_scale) + len(self._pending_amp) >= self._aux_cap():
+            self.flush()
+
+    def record_scale_many(self, segments: list[tuple[str, int]], bad: torch.Tensor) -> None:
+        b = bad.any()
+        if self._bad_gpu is not None and self._bad_gpu.device != b.device:
+            self.flush()
+        self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
+        self._pending_scale.append((segments, bad))
+        if len(self._pending_scale) + len(self._pending_amp) >= self._aux_cap():
             self.flush()
 
     def record_scale_floor_amp(self, tensor_name: str, amp: torch.Tensor) -> None:
@@ -104,7 +116,16 @@ class _DeferredStatusCtx:
             self.flush()
         self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
         self._pending_amp.append((tensor_name, amp))
-        if len(self._pending_enc) + len(self._pending_scale) + len(self._pending_amp) >= self.every:
+        if len(self._pending_scale) + len(self._pending_amp) >= self._aux_cap():
+            self.flush()
+
+    def record_scale_floor_amp_many(self, segments: list[tuple[str, int]], amp: torch.Tensor) -> None:
+        b = amp.any()
+        if self._bad_gpu is not None and self._bad_gpu.device != b.device:
+            self.flush()
+        self._bad_gpu = b if self._bad_gpu is None else (self._bad_gpu | b)
+        self._pending_amp.append((segments, amp))
+        if len(self._pending_scale) + len(self._pending_amp) >= self._aux_cap():
             self.flush()
 
     def record_nonfinite(self, is_finite: torch.Tensor, err_msg: str, exc_cls=None) -> None:
@@ -139,23 +160,47 @@ class _DeferredStatusCtx:
         if not any_bad and not any_nf:
             return
         if any_bad:
-            for tname, bad in psc:
+            for meta, bad in psc:
                 if bool(bad.any()):
-                    r = bad.flatten().nonzero().flatten()[:8].tolist()
-                    raise ValueError(
-                        f"{tname}: row scale not representable in fp16 (zero or overflow) for "
-                        f"{int(bad.sum())} row(s), first rows {r} of this call (all-zero or huge rows)"
-                    )
+                    if isinstance(meta, list):
+                        o = 0
+                        for tname, nrows in meta:
+                            sub = bad[o:o + nrows]
+                            o += nrows
+                            if bool(sub.any()):
+                                r = sub.flatten().nonzero().flatten()[:8].tolist()
+                                raise ValueError(
+                                    f"{tname}: row scale not representable in fp16 (zero or overflow) for "
+                                    f"{int(sub.sum())} row(s), first rows {r} of this call (all-zero or huge rows)"
+                                )
+                    else:
+                        r = bad.flatten().nonzero().flatten()[:8].tolist()
+                        raise ValueError(
+                            f"{meta}: row scale not representable in fp16 (zero or overflow) for "
+                            f"{int(bad.sum())} row(s), first rows {r} of this call (all-zero or huge rows)"
+                        )
             if pamp:
                 from fitq.format.tables import SCALE_FLOOR
 
-                for tname, amp in pamp:
+                for meta, amp in pamp:
                     if bool(amp.any()):
-                        r = amp.flatten().nonzero().flatten()[:8].tolist()
-                        raise ValueError(
-                            f"{tname}: fp16 scale-floor (SCALE_FLOOR={SCALE_FLOOR:g}) amplified tiny non-zero "
-                            f"row(s) to relative L2 error > 1.0 for {int(amp.sum())} row(s), first rows {r} of this call"
-                        )
+                        if isinstance(meta, list):
+                            o = 0
+                            for tname, nrows in meta:
+                                sub = amp[o:o + nrows]
+                                o += nrows
+                                if bool(sub.any()):
+                                    r = sub.flatten().nonzero().flatten()[:8].tolist()
+                                    raise ValueError(
+                                        f"{tname}: fp16 scale-floor (SCALE_FLOOR={SCALE_FLOOR:g}) amplified tiny non-zero "
+                                        f"row(s) to relative L2 error > 1.0 for {int(sub.sum())} row(s), first rows {r} of this call"
+                                    )
+                        else:
+                            r = amp.flatten().nonzero().flatten()[:8].tolist()
+                            raise ValueError(
+                                f"{meta}: fp16 scale-floor (SCALE_FLOOR={SCALE_FLOOR:g}) amplified tiny non-zero "
+                                f"row(s) to relative L2 error > 1.0 for {int(amp.sum())} row(s), first rows {r} of this call"
+                            )
         if any_nf:
             from fitq.convert.rounding import HessianError
 
@@ -514,8 +559,10 @@ class PMCode:
         """Indices of a fast kernel's sequences with a truncated candidate buffer (status <= -100000: pathological ties
         at the threshold after its 24 candidate passes) to re-run on pm_viterbi, or None (none, or --trunc-rerun off:
         the status stays and _check_status raises)."""
-        bad = status <= -100000
-        if TRUNC_RERUN != "pm_viterbi" or not bool(bad.any()):
+        if TRUNC_RERUN != "pm_viterbi":
+            return None
+        bad = (status <= -100000) & (status != -999999)
+        if not bool(bad.any()):
             return None
         i = bad.nonzero().flatten()
         n_r = int(i.numel())
@@ -736,7 +783,18 @@ class PMCode:
 
     def _encode(self, X, keep, info):
         ctx = current_deferred_status()
-        if not self.is_split:
+        K_eff = keep or self.keep
+        in_kernel_fin = (
+            self.is_split
+            or (
+                X.is_cuda
+                and self.syav_fast_ok()
+                and self.pass_kernel(K_eff) == "pmfast32"
+                and K_eff <= 2048
+                and X.shape[1] <= 2048
+            )
+        )
+        if not in_kernel_fin:
             fin_x = torch.isfinite(X).all()
             if ctx is not None:
                 ctx.record_nonfinite(
