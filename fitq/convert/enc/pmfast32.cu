@@ -2664,10 +2664,10 @@ struct alignas(16) SyAvFixed {
 static_assert((sizeof(SyAvFixed) & 15) == 0, "SyAvFixed must be 16-byte aligned");
 
 struct SyAvLay {
-  int xs, bG, bM, sbk, sst, mem, j_slot, slotA, buf;
+  int xs, bG, bM, sbk, sst, mem, j_slot, slotA, buf, anc;
   int total;
   __host__ __device__ static int up(int o) { return (o + 15) & ~15; }
-  __host__ __device__ SyAvLay(int K, int n, int buf_smem, int NBK) {
+  __host__ __device__ SyAvLay(int K, int n, int buf_smem, int NBK, int anc_smem = 0) {
     const int nSL = (K < NBK) ? K : NBK;
     int o = (int)sizeof(SyAvFixed);
     xs     = o; o = up(o + n * 16);
@@ -2679,6 +2679,7 @@ struct SyAvLay {
     j_slot = o; o = up(o + K * 2);
     slotA  = o; o = up(o + K * 4);
     buf    = o; o = up(o + buf_smem * 8);
+    anc    = o; o = up(o + anc_smem * 4);
     total  = o;
   }
 };
@@ -3021,7 +3022,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
   __syncthreads();
 
   if (wid == 0) {
-    int acc = 0, eb = NBIN - 1, mx = 0;
+    int acc = 0, eb = NBIN - 1, eb_end = 0, mx = 0;
     bool found = false;
     for (int b0 = 0; b0 < NBIN; b0 += 32) {
       const int c = bin_cnt[b0 + lane];
@@ -3039,6 +3040,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
         if (hb) {
           const int lhit = __ffs(hb) - 1;
           eb = b0 + lhit;
+          eb_end = acc + __shfl_sync(0xFFFFFFFFu, inc, lhit);
           found = true;
           mx = max(mx, (lane <= lhit) ? c : 0);
         } else {
@@ -3047,11 +3049,12 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
       }
       acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
     }
+    if (!found) eb_end = acc;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
     if (lane == 0) {
       F->sci[7] = eb;
-      F->sci[8] = bin_off[eb] + bin_cnt[eb];
+      F->sci[8] = eb_end;
       F->sci[15] = mx;
     }
   }
@@ -3184,6 +3187,7 @@ __device__ __noinline__ int resolve_spill_dev(
     if (c_sub >= K && c_sub <= BUF) {
       return gather_stored_dev<NT_T>(F, buf, my_spill, BUF, g_hi, cnt);
     }
+    __syncthreads();
   }
 
   for (int g_it = 0; g_it < 6 && g_lo + 1u < g_hi; g_it++) {
@@ -3217,7 +3221,9 @@ __device__ __noinline__ int resolve_spill_dev(
     if (c_le >= K && c_le <= BUF) {
       return gather_stored_dev<NT_T>(F, buf, my_spill, BUF, g_hi, cnt);
     }
+    __syncthreads();
   }
+  __syncthreads();
   if (tid == 0) {
     F->sci[5] = (int)g_lo;
     F->sci[6] = (int)g_hi;
@@ -3402,6 +3408,7 @@ __device__ __noinline__ int tie_fill_dev(
   __syncthreads();
   const int n_lt = F->sci[2];
   if (n_lt > BUF) return -1;
+  __syncthreads();
   if (wid == 0 && n_lt < K) {
     int out_idx = n_lt;
     for (int s = 0; s < nslots && out_idx < K; s++) {
@@ -3873,6 +3880,7 @@ __device__ __noinline__ int free_first_step_dev(
       __syncthreads();
       const int n_lt = F->sci[2];
       if (n_lt > BUF) return -1;
+      __syncthreads();
       if (wid == 0 && n_lt < K) {
         int out_idx = n_lt;
         const uint32_t NG = 1u << LG;
@@ -4196,6 +4204,171 @@ __device__ __noinline__ void parents_and_update_dev(
   __syncthreads();
 }
 
+template <int NT_T>
+__device__ __noinline__ void min_key_buf_dev(SyAvFixed* F, unsigned long long* buf, int n_collected) {
+  constexpr int NW_T = NT_T >> 5;
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  unsigned long long best = ~0ull;
+  for (int i = tid; i < n_collected; i += NT_T) {
+    best = min(best, buf[i]);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+  }
+  unsigned long long* const wbuf = reinterpret_cast<unsigned long long*>(F->symK);
+  if (lane == 0) wbuf[wid] = best;
+  __syncthreads();
+  if (wid == 0) {
+    best = (lane < NW_T) ? wbuf[lane] : ~0ull;
+    #pragma unroll
+    for (int off = NW_T >> 1; off > 0; off >>= 1) {
+      best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+    }
+    if (lane == 0) buf[0] = best;
+  }
+  __syncthreads();
+}
+
+template <int KS, int NT_T>
+__device__ __noinline__ void parents_and_update_pass1_dev(
+    SyAvFixed* F, const unsigned long long* buf,
+    const uint16_t* sbk, const uint16_t* sst, const uint16_t* mem, const uint32_t* slotA,
+    uint32_t* bG, float* bM, uint32_t* anc,
+    int b, int t, int n, int h_pass1, int Knext, int nslots, bool f0, bool used_tie_fill,
+    float base_f_step, uint32_t maskG, uint32_t Cp, uint32_t M1,
+    float x0, float x1, float x2, float x3, float K256, float u256,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  constexpr uint32_t SYM_MASK = (1u << KS) - 1u;
+  constexpr int MAX_R = (NT_T == 1024) ? 2 : (NT_T == 512 ? 4 : 8);
+  const int tid = threadIdx.x;
+
+  if (t < h_pass1) {
+    for (int k = tid; k < Knext; k += NT_T) {
+      const unsigned long long kv = buf[k];
+      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu) & maskG;
+      bG[k] = u;
+      bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      if (t == h_pass1 - 1) anc[k] = u;
+    }
+    if (tid == 0) {
+      F->sci[0] = Knext;
+      if (!f0 && !used_tie_fill && Knext > 1) {
+        const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
+        const float exc = fmaxf(mk_next - base_f_step, 1e-4f);
+        F->scf[6] = (t <= 1) ? exc : (0.35f * F->scf[6] + 0.65f * exc);
+      }
+    }
+    __syncthreads();
+    return;
+  }
+
+  if (t == n - 1) {
+    if (tid == 0) {
+      const unsigned long long kv = buf[0];
+      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+      const uint32_t bk = u >> KS;
+      const uint32_t sym_v = u & SYM_MASK;
+      int lo = 0, hi = nslots - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+      }
+      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+      int best_j;
+      if (m1 == m0 + 1) {
+        best_j = (int)mem[m0];
+      } else {
+        const float bv = __uint_as_float((uint32_t)(kv >> 32));
+        const uint32_t sK = sym_v * Cp;
+        const uint32_t w0 = syav_word(slotA[m0] + sK, M1);
+        const float e01 = err01m(w0, x0, x1, K256, u256);
+        float mn = bM[mem[m0]] + err23m(w0, e01, x2, x3, K256, u256);
+        best_j = (int)mem[m0];
+        if (mn != bv) {
+          for (int m = m0 + 1; m < m1; m++) {
+            const float cst = bM[mem[m]] + err23m(syav_word(slotA[m] + sK, M1), e01, x2, x3, K256, u256);
+            if (cst < mn) {
+              mn = cst;
+              best_j = (int)mem[m];
+            }
+            if (cst == bv) {
+              best_j = (int)mem[m];
+              break;
+            }
+          }
+        }
+      }
+      overlap_out[b] = anc[best_j];
+      status_out[b] = 0;
+    }
+    return;
+  }
+
+  uint32_t my_anc[MAX_R];
+  #pragma unroll
+  for (int r = 0; r < MAX_R; r++) {
+    const int k = r * NT_T + tid;
+    if (k < Knext) {
+      const unsigned long long kv = buf[k];
+      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+      const uint32_t bk = u >> KS;
+      const uint32_t sym_v = u & SYM_MASK;
+      int lo = 0, hi = nslots - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+      }
+      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+      int best_j;
+      if (m1 == m0 + 1) {
+        best_j = (int)mem[m0];
+      } else {
+        const float bv = __uint_as_float((uint32_t)(kv >> 32));
+        const uint32_t sK = sym_v * Cp;
+        const uint32_t w0 = syav_word(slotA[m0] + sK, M1);
+        const float e01 = err01m(w0, x0, x1, K256, u256);
+        float mn = bM[mem[m0]] + err23m(w0, e01, x2, x3, K256, u256);
+        best_j = (int)mem[m0];
+        if (mn != bv) {
+          for (int m = m0 + 1; m < m1; m++) {
+            const float cst = bM[mem[m]] + err23m(syav_word(slotA[m] + sK, M1), e01, x2, x3, K256, u256);
+            if (cst < mn) {
+              mn = cst;
+              best_j = (int)mem[m];
+            }
+            if (cst == bv) {
+              best_j = (int)mem[m];
+              break;
+            }
+          }
+        }
+      }
+      my_anc[r] = anc[best_j];
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int r = 0; r < MAX_R; r++) {
+    const int k = r * NT_T + tid;
+    if (k < Knext) {
+      const unsigned long long kv = buf[k];
+      bG[k] = (uint32_t)(kv & 0xFFFFFFFFu) & maskG;
+      bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      anc[k] = my_anc[r];
+    }
+  }
+  if (tid == 0) {
+    F->sci[0] = Knext;
+    if (!used_tie_fill && Knext > 1) {
+      const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
+      const float exc = fmaxf(mk_next - base_f_step, 1e-4f);
+      F->scf[6] = (t <= 1) ? exc : (0.35f * F->scf[6] + 0.65f * exc);
+    }
+  }
+  __syncthreads();
+}
+
 template <int KS, int NT_T>
 __device__ __noinline__ void finalize_dev(
     SyAvFixed* F, unsigned long long* buf, const float* bM,
@@ -4339,7 +4512,8 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
           atomicExch(&F->sci[13], 0);
         }
       }
-      const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+      uint32_t uw = 0u;
+      if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
       T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
     }
   };
@@ -4351,7 +4525,7 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
       uint32_t u_tw = u_T0;
       if (lane == 0) {
         idx0 = atomicAdd(&F->sci[3], 8);
-        if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+        if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
       }
       idx0 = __shfl_sync(0xFFFFFFFFu, idx0, 0);
       if (idx0 >= n_single) break;
@@ -4407,7 +4581,7 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
       uint32_t u_tw = u_T0;
       if (lane == 0) {
         k_m = atomicAdd(&F->sci[52], 1);
-        if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+        if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
       }
       const int idx = start_idx + __shfl_sync(0xFFFFFFFFu, k_m, 0);
       if (idx >= nslots) break;
@@ -4537,7 +4711,8 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
           atomicExch(&F->sci[13], 0);
         }
       }
-      const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+      uint32_t uw = 0u;
+      if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
       T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
     }
   };
@@ -4548,7 +4723,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
     uint32_t u_tw = u_T0;
     if (lane == 0) {
       idx = atomicAdd(&F->sci[3], 1);
-      if (use_l46) u_tw = *(volatile uint32_t*)&F->sci[11];
+      if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
     }
     idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
     if (idx >= nslots) break;
@@ -4702,7 +4877,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
   }
 }
 
-template <int KS, int NT_T>
+template <int KS, int NT_T, bool PASS1_ANC = false>
 __device__ __forceinline__ void syav_fwd_impl(
     const float* __restrict__ X,
     const int* __restrict__ cstart,
@@ -4714,7 +4889,11 @@ __device__ __forceinline__ void syav_fwd_impl(
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out,
     int* __restrict__ status_out,
-    float* __restrict__ gc_out) {
+    float* __restrict__ gc_out,
+    int h_pass1 = 0,
+    int anc_in_smem = 0,
+    uint32_t* __restrict__ anc_global = nullptr,
+    uint32_t* __restrict__ overlap_out = nullptr) {
   constexpr int NW_T = NT_T >> 5;
   constexpr int R = 1 << KS;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
@@ -4722,7 +4901,7 @@ __device__ __forceinline__ void syav_fwd_impl(
   const int b = blockIdx.x;
   if (b >= B) return;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  const SyAvLay L(K, n, buf_in_smem ? BUF : 0, NBK);
+  const SyAvLay L(K, n, buf_in_smem ? BUF : 0, NBK, (PASS1_ANC && anc_in_smem) ? K : 0);
   extern __shared__ __align__(16) unsigned char smem_raw[];
 
   SyAvFixed* const F = reinterpret_cast<SyAvFixed*>(smem_raw);
@@ -4752,9 +4931,9 @@ __device__ __forceinline__ void syav_fwd_impl(
   }
 
   const int st = cstart ? cstart[b] : -1;
-  const int en = cend ? cend[b] : -1;
+  const int en = PASS1_ANC ? -1 : (cend ? cend[b] : -1);
   const bool free0 = (st < 0);
-  const bool is_raw = (gc_out != nullptr);
+  const bool is_raw = PASS1_ANC ? false : (gc_out != nullptr);
   const bool have_spill = (a.spn > 0) && (a.spill != nullptr) && (BUF <= 4096);
   if (tid == 0) {
     F->sci[0] = 0;
@@ -4773,6 +4952,12 @@ __device__ __forceinline__ void syav_fwd_impl(
     }
   }
   __syncthreads();
+
+  uint32_t* const anc = PASS1_ANC
+      ? (anc_in_smem
+             ? reinterpret_cast<uint32_t*>(smem_raw + L.anc)
+             : (anc_global + (size_t)(have_spill ? F->sci[10] : b) * (size_t)K))
+      : nullptr;
 
 #define RELEASE_SPILL                                      \
   do {                                                     \
@@ -4953,7 +5138,8 @@ __device__ __forceinline__ void syav_fwd_impl(
                 atomicExch(&F->sci[13], 0);
               }
             }
-            const uint32_t uw = *(volatile uint32_t*)&F->sci[11];
+            uint32_t uw = 0u;
+            if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
             T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
           }
         };
@@ -5280,25 +5466,44 @@ __device__ __forceinline__ void syav_fwd_impl(
     }
 
     // 4. Bit-exact 5-barrier bucket-radix top-K selection + warp-register sort
-    if (n_collected <= 8 * NT_T && n_collected <= 4096) {
-      topk_and_sort_radix_dev<NT_T>(F, p_buf(), n_collected, K);
+    if constexpr (PASS1_ANC) {
+      if (t == n - 1) {
+        min_key_buf_dev<NT_T>(F, p_buf(), n_collected);
+      } else if (n_collected <= 8 * NT_T && n_collected <= 4096) {
+        topk_and_sort_radix_dev<NT_T>(F, p_buf(), n_collected, K);
+      } else {
+        bitonic_fast<unsigned long long, NT_T>(p_buf(), n_collected);
+      }
     } else {
-      bitonic_fast<unsigned long long, NT_T>(p_buf(), n_collected);
+      if (n_collected <= 8 * NT_T && n_collected <= 4096) {
+        topk_and_sort_radix_dev<NT_T>(F, p_buf(), n_collected, K);
+      } else {
+        bitonic_fast<unsigned long long, NT_T>(p_buf(), n_collected);
+      }
     }
 
     // 5. Parent recovery + next beam update
     {
       const float* const xs_t = p_xs() + 4 * t;
-      const size_t step_off = ((size_t)b * (size_t)n + (size_t)t) * (size_t)K;
-      parents_and_update_dev<KS, NT_T>(F, p_buf(), p_sbk(), p_sst(), p_mem(), p_slotA(), p_bG(), p_bM(),
-                                       gl_or_bt, gp, step_off, min(n_collected, K), nslots, t, f0, is_raw, used_tie_fill,
-                                       base_f_step, a.maskG, Cp, a.M1, xs_t[0], xs_t[1], xs_t[2], xs_t[3], a.K256, a.u256);
+      if constexpr (PASS1_ANC) {
+        parents_and_update_pass1_dev<KS, NT_T>(F, p_buf(), p_sbk(), p_sst(), p_mem(), p_slotA(), p_bG(), p_bM(), anc,
+                                               b, t, n, h_pass1, min(n_collected, K), nslots, f0, used_tie_fill,
+                                               base_f_step, a.maskG, Cp, a.M1, xs_t[0], xs_t[1], xs_t[2], xs_t[3],
+                                               a.K256, a.u256, overlap_out, status_out);
+      } else {
+        const size_t step_off = ((size_t)b * (size_t)n + (size_t)t) * (size_t)K;
+        parents_and_update_dev<KS, NT_T>(F, p_buf(), p_sbk(), p_sst(), p_mem(), p_slotA(), p_bG(), p_bM(),
+                                         gl_or_bt, gp, step_off, min(n_collected, K), nslots, t, f0, is_raw, used_tie_fill,
+                                         base_f_step, a.maskG, Cp, a.M1, xs_t[0], xs_t[1], xs_t[2], xs_t[3], a.K256, a.u256);
+      }
     }
   }
 
-  // 6. Finalize: encode_raw outputs gc; encode_pass backtracks packed u32 bt_tbl into states_out
-  finalize_dev<KS, NT_T>(F, p_buf(), p_bM(), gl_or_bt, b, n, K, st, free0, is_raw, a.maskG, a.maskL,
-                         states_out, status_out, gc_out);
+  // 6. Finalize: encode_raw outputs gc; encode_pass backtracks packed u32 bt_tbl into states_out (skipped in PASS1_ANC!)
+  if constexpr (!PASS1_ANC) {
+    finalize_dev<KS, NT_T>(F, p_buf(), p_bM(), gl_or_bt, b, n, K, st, free0, is_raw, a.maskG, a.maskL,
+                           states_out, status_out, gc_out);
+  }
   RELEASE_SPILL;
 #undef RELEASE_SPILL
 }
@@ -5310,8 +5515,8 @@ __global__ void __launch_bounds__(256, 4) syav_fwd_4b_256(
     uint32_t* __restrict__ gl_or_bt, uint16_t* __restrict__ gp,
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out, float* __restrict__ gc_out) {
-  syav_fwd_impl<KS, 256>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
-                         gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
+  syav_fwd_impl<KS, 256, false>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
+                                gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
 }
 
 template <int KS>
@@ -5321,8 +5526,8 @@ __global__ void __launch_bounds__(NT, 2) syav_fwd_2b(
     uint32_t* __restrict__ gl_or_bt, uint16_t* __restrict__ gp,
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out, float* __restrict__ gc_out) {
-  syav_fwd_impl<KS, NT>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
-                        gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
+  syav_fwd_impl<KS, NT, false>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
+                               gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
 }
 
 template <int KS>
@@ -5332,8 +5537,41 @@ __global__ void __launch_bounds__(1024, 1) syav_fwd_1b_1024(
     uint32_t* __restrict__ gl_or_bt, uint16_t* __restrict__ gp,
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out, float* __restrict__ gc_out) {
-  syav_fwd_impl<KS, 1024>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
-                          gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
+  syav_fwd_impl<KS, 1024, false>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, a,
+                                 gl_or_bt, gp, gbuf_all, states_out, status_out, gc_out);
+}
+
+template <int KS>
+__global__ void __launch_bounds__(256, 4) syav_fwd_p1_4b_256(
+    const float* __restrict__ X, const int* __restrict__ cstart,
+    int B, int n, int h_pass1, int K, int BUF, int buf_in_smem, int anc_in_smem, int par0, SyAvArgs a,
+    uint32_t* __restrict__ anc_global, unsigned long long* __restrict__ gbuf_all,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  syav_fwd_impl<KS, 256, true>(X, cstart, nullptr, B, n, K, BUF, buf_in_smem, par0, a,
+                               nullptr, nullptr, gbuf_all, nullptr, status_out, nullptr,
+                               h_pass1, anc_in_smem, anc_global, overlap_out);
+}
+
+template <int KS>
+__global__ void __launch_bounds__(NT, 2) syav_fwd_p1_2b(
+    const float* __restrict__ X, const int* __restrict__ cstart,
+    int B, int n, int h_pass1, int K, int BUF, int buf_in_smem, int anc_in_smem, int par0, SyAvArgs a,
+    uint32_t* __restrict__ anc_global, unsigned long long* __restrict__ gbuf_all,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  syav_fwd_impl<KS, NT, true>(X, cstart, nullptr, B, n, K, BUF, buf_in_smem, par0, a,
+                              nullptr, nullptr, gbuf_all, nullptr, status_out, nullptr,
+                              h_pass1, anc_in_smem, anc_global, overlap_out);
+}
+
+template <int KS>
+__global__ void __launch_bounds__(1024, 1) syav_fwd_p1_1b_1024(
+    const float* __restrict__ X, const int* __restrict__ cstart,
+    int B, int n, int h_pass1, int K, int BUF, int buf_in_smem, int anc_in_smem, int par0, SyAvArgs a,
+    uint32_t* __restrict__ anc_global, unsigned long long* __restrict__ gbuf_all,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  syav_fwd_impl<KS, 1024, true>(X, cstart, nullptr, B, n, K, BUF, buf_in_smem, par0, a,
+                                nullptr, nullptr, gbuf_all, nullptr, status_out, nullptr,
+                                h_pass1, anc_in_smem, anc_global, overlap_out);
 }
 
 struct DevInfo {
@@ -5347,8 +5585,10 @@ struct DevInfo {
 struct SpillPool {
   torch::Tensor spill;
   torch::Tensor spf;
+  torch::Tensor anc;
   int nres = 0;
   int spn = 0;
+  int anc_k = 0;
 };
 
 static std::mutex g_ws_mu;
@@ -5401,18 +5641,27 @@ static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes,
   g_attr_cache[key] = std::make_pair(set_smem, want_carveout);
 }
 
-static SpillPool get_spill_pool(int dev, cudaStream_t stream, int nres, int spn, const torch::Device& tdev) {
+static SpillPool get_spill_pool(int dev, cudaStream_t stream, int nres, int spn, int anc_k, const torch::Device& tdev) {
   std::lock_guard<std::mutex> lk(g_ws_mu);
   auto key = std::make_pair(dev, reinterpret_cast<uintptr_t>(stream));
   auto it = g_spill_pools.find(key);
   if (it != g_spill_pools.end() && it->second.nres >= nres && it->second.spn >= spn) {
+    if (anc_k > it->second.anc_k) {
+      it->second.anc = torch::empty({(int64_t)it->second.nres * (int64_t)anc_k},
+                                    torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+      it->second.anc_k = anc_k;
+    }
     return it->second;
   }
   SpillPool p;
-  p.nres = nres;
-  p.spn = spn;
-  p.spill = torch::empty({(int64_t)nres * (int64_t)spn}, torch::TensorOptions().dtype(torch::kInt64).device(tdev));
-  p.spf = torch::zeros({nres}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  p.nres = (it != g_spill_pools.end()) ? std::max(nres, it->second.nres) : nres;
+  p.spn = (it != g_spill_pools.end()) ? std::max(spn, it->second.spn) : spn;
+  p.anc_k = (it != g_spill_pools.end()) ? std::max(anc_k, it->second.anc_k) : anc_k;
+  p.spill = torch::empty({(int64_t)p.nres * (int64_t)p.spn}, torch::TensorOptions().dtype(torch::kInt64).device(tdev));
+  p.spf = torch::zeros({p.nres}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  if (p.anc_k > 0) {
+    p.anc = torch::empty({(int64_t)p.nres * (int64_t)p.anc_k}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  }
   g_spill_pools[key] = p;
   return p;
 }
@@ -5447,10 +5696,36 @@ static void launch_syav_spec(
   }
 }
 
+template <int KS>
+static void launch_syav_spec_p1(
+    int dev, cudaStream_t stream, int launch_nt, int target_blks,
+    const float* Xp, const int* csp,
+    int B, int n, int h_pass1, int K, int BUF, bool buf_in_smem, bool anc_in_smem, int smem_bytes, int par0,
+    const SyAvArgs& a, uint32_t* anc_p, unsigned long long* gbuf_p,
+    uint32_t* overlap_p, int* status_p) {
+  if (launch_nt == 256) {
+    auto kern = syav_fwd_p1_4b_256<KS>;
+    configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes, 4);
+    kern<<<B, 256, smem_bytes, stream>>>(
+        Xp, csp, B, n, h_pass1, K, BUF, buf_in_smem ? 1 : 0, anc_in_smem ? 1 : 0, par0, a, anc_p, gbuf_p, overlap_p, status_p);
+  } else if (launch_nt == 1024) {
+    auto kern = syav_fwd_p1_1b_1024<KS>;
+    configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes, 1);
+    kern<<<B, 1024, smem_bytes, stream>>>(
+        Xp, csp, B, n, h_pass1, K, BUF, buf_in_smem ? 1 : 0, anc_in_smem ? 1 : 0, par0, a, anc_p, gbuf_p, overlap_p, status_p);
+  } else {
+    auto kern = syav_fwd_p1_2b<KS>;
+    configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes, target_blks);
+    kern<<<B, NT, smem_bytes, stream>>>(
+        Xp, csp, B, n, h_pass1, K, BUF, buf_in_smem ? 1 : 0, anc_in_smem ? 1 : 0, par0, a, anc_p, gbuf_p, overlap_p, status_p);
+  }
+}
+
+template <bool PASS1_ANC = false>
 static std::vector<torch::Tensor> run_syav_fast(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
     int64_t kS, int64_t K, int64_t par0,
-    const A32& a32, bool raw) {
+    const A32& a32, bool raw, int64_t h_pass1 = 0) {
   const int B = (int)X.size(0);
   const int n = (int)X.size(1);
   const int LG = 32 - (int)kS;
@@ -5462,6 +5737,9 @@ static std::vector<torch::Tensor> run_syav_fast(
   auto opts_i64 = X.options().dtype(torch::kInt64);
   if (B == 0) {
     auto status = torch::zeros({0}, opts_i32);
+    if constexpr (PASS1_ANC) {
+      return {torch::empty({0}, opts_i32), status};
+    }
     if (raw) {
       return {torch::empty({0, n, K}, opts_i32), torch::empty({0, n, K}, opts_i16), status,
               torch::empty({0, K}, X.options())};
@@ -5507,8 +5785,8 @@ static std::vector<torch::Tensor> run_syav_fast(
     lay_sm = SyAvLay((int)K, n, BUF, NBK);
     buf_in_smem = (lay_sm.total <= max_smem);
   }
-  const int smem_bytes = buf_in_smem ? lay_sm.total : SyAvLay((int)K, n, 0, NBK).total;
-  TORCH_CHECK(smem_bytes <= max_smem, "pmfast32 syav: required SMEM ", smem_bytes, " exceeds opt-in limit ", max_smem);
+  const int smem_base = buf_in_smem ? lay_sm.total : SyAvLay((int)K, n, 0, NBK).total;
+  TORCH_CHECK(smem_base <= max_smem, "pmfast32 syav: required SMEM ", smem_base, " exceeds opt-in limit ", max_smem);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
@@ -5528,55 +5806,99 @@ static std::vector<torch::Tensor> run_syav_fast(
   //   - 256 threads x 4 blk/SM (1024 thr/SM, half barrier/serial wait) whenever BUF<=2048, 4*SMEM fits, and B > 2*SMs
   //   - 512 threads x 2 blk/SM when 2*SMEM fits (e.g. 96-99 KiB at K=512, or small ramp-up batches B <= 2*SMs)
   //   - 1024 threads x 1 blk/SM when target_blks==1 or small batches at K>=1024
-  const bool can_256_4b = (BUF <= 2048) && (smem_bytes * 4 <= smem_per_sm_avail) && (B > 2 * di.sm_count);
-  const int target_blks = can_256_4b ? 4 : ((smem_bytes * 2 <= smem_per_sm_avail) ? 2 : 1);
+  const bool can_256_4b = (BUF <= 2048) && (smem_base * 4 <= smem_per_sm_avail) && (B > 2 * di.sm_count);
+  const int target_blks = can_256_4b ? 4 : ((smem_base * 2 <= smem_per_sm_avail) ? 2 : 1);
   const int launch_nt = can_256_4b ? 256 : (((target_blks == 1) || (B <= di.sm_count && K >= 1024)) ? 1024 : 512);
 
+  // Place anc[K] in SMEM iff it preserves the exact same occupancy (target_blks); else L2-resident per-slot buffer!
+  bool anc_in_smem = false;
+  int smem_bytes = smem_base;
+  if constexpr (PASS1_ANC) {
+    const SyAvLay lay_anc((int)K, n, buf_in_smem ? BUF : 0, NBK, (int)K);
+    if (lay_anc.total <= max_smem && lay_anc.total * target_blks <= smem_per_sm_avail) {
+      anc_in_smem = true;
+      smem_bytes = lay_anc.total;
+    }
+  }
+
+  const bool use_spill = (BUF <= 4096);
   SpillPool sp_pool;
-  if (BUF <= 4096) {
+  if (use_spill) {
     const int blk_per_sm = (launch_nt == 1024) ? 1 : std::max(target_blks, di.max_threads_sm / launch_nt);
     const int nres = std::max(1, di.sm_count * blk_per_sm);
     const int spn = (K >= 2048) ? 32768 : DEFAULT_SPN;
-    sp_pool = get_spill_pool(dev, stream, nres, spn, X.device());
+    const int need_anc_k = (PASS1_ANC && !anc_in_smem) ? (int)K : 0;
+    sp_pool = get_spill_pool(dev, stream, nres, spn, need_anc_k, X.device());
     a.spill = reinterpret_cast<unsigned long long*>(sp_pool.spill.data_ptr<int64_t>());
     a.spf = sp_pool.spf.data_ptr<int>();
     a.nres = sp_pool.nres;
     a.spn = sp_pool.spn;
   }
 
-  auto states = torch::empty({raw ? 0 : B, n}, opts_i64);
   auto status = torch::zeros({B}, opts_i32);
-  auto gl_or_bt = torch::empty({B, n, K}, opts_i32);  // packed u32 bt_tbl when !raw, gl when raw!
-  auto gp = torch::empty({raw ? B : 0, n, K}, opts_i16);
-  auto gc = torch::empty({raw ? B : 0, K}, X.options());
   auto gbuf = buf_in_smem ? torch::empty({0}, opts_i64) : torch::empty({(int64_t)B * BUF}, opts_i64);
-
   const float* Xp = X.data_ptr<float>();
   const int* csp = cstart.numel() ? cstart.data_ptr<int>() : nullptr;
-  const int* cep = cend.numel() ? cend.data_ptr<int>() : nullptr;
-  uint32_t* gl_p = reinterpret_cast<uint32_t*>(gl_or_bt.data_ptr<int>());
-  uint16_t* gp_p = raw ? reinterpret_cast<uint16_t*>(gp.data_ptr<int16_t>()) : nullptr;
   unsigned long long* gbuf_p = buf_in_smem ? nullptr : reinterpret_cast<unsigned long long*>(gbuf.data_ptr<int64_t>());
-  int64_t* states_p = raw ? nullptr : states.data_ptr<int64_t>();
   int* status_p = status.data_ptr<int>();
-  float* gc_p = raw ? gc.data_ptr<float>() : nullptr;
 
-  if (kS == 8) {
-    launch_syav_spec<8>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                        (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
-  } else if (kS == 10) {
-    launch_syav_spec<10>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                         (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
+  if constexpr (PASS1_ANC) {
+    auto overlap = torch::empty({B}, opts_i32);
+    torch::Tensor anc_tmp;
+    uint32_t* anc_p = nullptr;
+    if (!anc_in_smem) {
+      if (use_spill) {
+        anc_p = reinterpret_cast<uint32_t*>(sp_pool.anc.data_ptr<int>());
+      } else {
+        anc_tmp = torch::empty({(int64_t)B * (int64_t)K}, opts_i32);
+        anc_p = reinterpret_cast<uint32_t*>(anc_tmp.data_ptr<int>());
+      }
+    }
+    uint32_t* ov_p = reinterpret_cast<uint32_t*>(overlap.data_ptr<int>());
+    if (kS == 8) {
+      launch_syav_spec_p1<8>(dev, stream, launch_nt, target_blks, Xp, csp, B, n, (int)h_pass1, (int)K, BUF,
+                             buf_in_smem, anc_in_smem, smem_bytes, (int)par0, a, anc_p, gbuf_p, ov_p, status_p);
+    } else if (kS == 10) {
+      launch_syav_spec_p1<10>(dev, stream, launch_nt, target_blks, Xp, csp, B, n, (int)h_pass1, (int)K, BUF,
+                              buf_in_smem, anc_in_smem, smem_bytes, (int)par0, a, anc_p, gbuf_p, ov_p, status_p);
+    } else {
+      launch_syav_spec_p1<12>(dev, stream, launch_nt, target_blks, Xp, csp, B, n, (int)h_pass1, (int)K, BUF,
+                              buf_in_smem, anc_in_smem, smem_bytes, (int)par0, a, anc_p, gbuf_p, ov_p, status_p);
+    }
+    {
+      cudaError_t launch_err = cudaGetLastError();
+      TORCH_CHECK(launch_err == cudaSuccess, "pmfast32 syav_fwd_p1 launch failed: ", cudaGetErrorString(launch_err));
+    }
+    return {overlap, status};
   } else {
-    launch_syav_spec<12>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                         (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
+    auto states = torch::empty({raw ? 0 : B, n}, opts_i64);
+    auto gl_or_bt = torch::empty({B, n, K}, opts_i32);  // packed u32 bt_tbl when !raw, gl when raw!
+    auto gp = torch::empty({raw ? B : 0, n, K}, opts_i16);
+    auto gc = torch::empty({raw ? B : 0, K}, X.options());
+
+    const int* cep = cend.numel() ? cend.data_ptr<int>() : nullptr;
+    uint32_t* gl_p = reinterpret_cast<uint32_t*>(gl_or_bt.data_ptr<int>());
+    uint16_t* gp_p = raw ? reinterpret_cast<uint16_t*>(gp.data_ptr<int16_t>()) : nullptr;
+    int64_t* states_p = raw ? nullptr : states.data_ptr<int64_t>();
+    float* gc_p = raw ? gc.data_ptr<float>() : nullptr;
+
+    if (kS == 8) {
+      launch_syav_spec<8>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                          (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
+    } else if (kS == 10) {
+      launch_syav_spec<10>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                           (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
+    } else {
+      launch_syav_spec<12>(dev, stream, launch_nt, target_blks, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                           (int)par0, a, gl_p, gp_p, gbuf_p, states_p, status_p, gc_p);
+    }
+    {
+      cudaError_t launch_err = cudaGetLastError();
+      TORCH_CHECK(launch_err == cudaSuccess, "pmfast32 syav_fwd launch failed: ", cudaGetErrorString(launch_err));
+    }
+    if (raw) return {gl_or_bt, gp, status, gc};
+    return {states, status};
   }
-  {
-    cudaError_t launch_err = cudaGetLastError();
-    TORCH_CHECK(launch_err == cudaSuccess, "pmfast32 syav_fwd launch failed: ", cudaGetErrorString(launch_err));
-  }
-  if (raw) return {gl_or_bt, gp, status, gc};
-  return {states, status};
 }
 
 }  // namespace syav_fast
@@ -5589,8 +5911,10 @@ static std::vector<torch::Tensor> run_syav_fast(
 static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart, torch::Tensor cend, int64_t L,
                                            int64_t kS, int64_t K, int64_t par0, int64_t C0, int64_t C1, int64_t em,
                                            int64_t esh, int64_t oadd, int64_t XR, int64_t xre, int64_t x17,
-                                           double centre, double unit, torch::Tensor fv, bool raw) {
+                                           double centre, double unit, torch::Tensor fv, bool raw,
+                                           int64_t h_pass1 = 0) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.is_contiguous() && X.dim() == 3 && X.size(2) == 4);
+  TORCH_CHECK(h_pass1 == 0 || (!raw && h_pass1 >= 1 && h_pass1 < X.size(1)), "pass1_overlap: h must be in [1, n - 1]");
   TORCH_CHECK(!cstart.numel() || (cstart.numel() == X.size(0) && cstart.dtype() == torch::kInt32));
   TORCH_CHECK(!cend.numel() || (cend.numel() == X.size(0) && cend.dtype() == torch::kInt32));
   // value mode 4 also at kS 7 (the 3.5-bit sd_pair_famA24: R = 128 symbols, LG 17, LB 10); nothing of the
@@ -5688,7 +6012,10 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
   // whenever all default MODE-6 assumptions hold (M2=0, C2=0, R=0, L=32, kS in {8,10,12}, K<=2048, n<=2048).
   if (m5 && a6 && a.M2 == 0u && a.C2x == 0u && a.R5 == 0 && L == 32 &&
       (kS == 8 || kS == 10 || kS == 12) && K <= 2048 && n <= 2048 && g_prune5) {
-    return syav_fast::run_syav_fast(X, cstart, cend, kS, K, par0, a, raw);
+    if (h_pass1 > 0) {
+      return syav_fast::run_syav_fast<true>(X, cstart, cend, kS, K, par0, a, false, h_pass1);
+    }
+    return syav_fast::run_syav_fast<false>(X, cstart, cend, kS, K, par0, a, raw);
   }
 #endif
   // L24: one warp per slot (R / CPT = 32 lanes, kS 8) or, , one half-warp per slot (16 lanes, kS 7)
@@ -5879,6 +6206,11 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
   }
 #endif
   if (raw) return {gl, gp, status, gc};
+  if (h_pass1 > 0) {
+    auto ov = states.select(1, h_pass1).bitwise_and((int64_t)0xFFFFFFFFll).bitwise_right_shift(kS)
+                  .bitwise_and((int64_t)maskG).to(torch::kInt32).contiguous();
+    return {ov, status};
+  }
   return {states, status};
 }
 
@@ -5886,14 +6218,22 @@ std::vector<torch::Tensor> encode_pass(torch::Tensor X, torch::Tensor cstart, to
                                        int64_t K, int64_t par0, int64_t C0, int64_t C1, int64_t em, int64_t esh,
                                        int64_t oadd, int64_t XR, int64_t xre, int64_t x17, double centre, double unit,
                                        torch::Tensor fv) {
-  return run_pass(X, cstart, cend, L, kS, K, par0, C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv, false);
+  return run_pass(X, cstart, cend, L, kS, K, par0, C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv, false, 0);
+}
+
+std::vector<torch::Tensor> encode_pass1_overlap(torch::Tensor X, torch::Tensor cstart, int64_t h, int64_t L, int64_t kS,
+                                                int64_t K, int64_t par0, int64_t C0, int64_t C1, int64_t em, int64_t esh,
+                                                int64_t oadd, int64_t XR, int64_t xre, int64_t x17, double centre,
+                                                double unit, torch::Tensor fv) {
+  auto e = torch::empty({0}, X.options().dtype(torch::kInt32));
+  return run_pass(X, cstart, e, L, kS, K, par0, C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv, false, h);
 }
 
 std::vector<torch::Tensor> encode_raw(torch::Tensor X, torch::Tensor cstart, torch::Tensor cend, int64_t L, int64_t kS,
                                       int64_t K, int64_t par0, int64_t C0, int64_t C1, int64_t em, int64_t esh,
                                       int64_t oadd, int64_t XR, int64_t xre, int64_t x17, double centre, double unit,
                                       torch::Tensor fv) {
-  return run_pass(X, cstart, cend, L, kS, K, par0, C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv, true);
+  return run_pass(X, cstart, cend, L, kS, K, par0, C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv, true, 0);
 }
 
 std::vector<int64_t> prof_read(bool reset) {
@@ -5913,6 +6253,7 @@ std::vector<int64_t> prof_read(bool reset) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("encode_pass", &encode_pass, "fast long-state period-2 beam Viterbi pass (states)");
+  m.def("encode_pass1_overlap", &encode_pass1_overlap, "fast Pass-1 overlap-only anc[K] beam Viterbi pass");
   m.def("encode_raw", &encode_raw, "the same pass without backtrack: (gl, gp, status, gc) as pm_viterbi.cu forward");
   m.def("set_bound5w", &set_bound5w, "opt L11 (mode-5 two-weight bound) on / off for A / B tests (default on)");
   m.def("set_buf", &set_buf, "candidate buffer size override for tests (0 = default rule)");

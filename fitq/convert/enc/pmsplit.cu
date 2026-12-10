@@ -69,10 +69,10 @@ struct alignas(16) FixedSmem {
 static_assert((sizeof(FixedSmem) & 15) == 0, "FixedSmem must be 16-byte aligned");
 
 struct SplitLay {
-  int xs, bG, bM, sbk, sst, mem, j_slot, slotA, slotB, buf;
+  int xs, bG, bM, sbk, sst, mem, j_slot, slotA, slotB, buf, anc;
   int total;
   __host__ __device__ static int up(int o) { return (o + 15) & ~15; }
-  __host__ __device__ SplitLay(int K, int n, int buf_smem, int is_q2, int kS_c) {
+  __host__ __device__ SplitLay(int K, int n, int buf_smem, int is_q2, int kS_c, int anc_smem = 0) {
     const int sbk_elem = (kS_c == 8) ? 2 : 4;  // L<=32, kS_c==8 => LB<=16 (fits u16 cleanly!)
     int o = (int)sizeof(FixedSmem);
     xs     = o; o = up(o + n * 4 * 4);
@@ -85,6 +85,7 @@ struct SplitLay {
     slotA  = o; o = up(o + K * 4);
     slotB  = o; o = up(o + (is_q2 ? 0 : K * 4));
     buf    = o; o = up(o + buf_smem * 8);
+    anc    = o; o = up(o + anc_smem * 4);
     total  = o;
   }
 };
@@ -427,7 +428,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
 
   // Warp 0: prefix sum bin_cnt[0..255], find exact edge bin eb reaching K, and max bin count among b <= eb!
   if (wid == 0) {
-    int acc = 0, eb = NBIN - 1, mx = 0;
+    int acc = 0, eb = NBIN - 1, eb_end = 0, mx = 0;
     bool found = false;
     for (int b0 = 0; b0 < NBIN; b0 += 32) {
       const int c = bin_cnt[b0 + lane];
@@ -445,6 +446,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
         if (hb) {
           const int lhit = __ffs(hb) - 1;
           eb = b0 + lhit;
+          eb_end = acc + __shfl_sync(0xFFFFFFFFu, inc, lhit);
           found = true;
           mx = max(mx, (lane <= lhit) ? c : 0);
         } else {
@@ -453,11 +455,12 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
       }
       acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
     }
+    if (!found) eb_end = acc;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
     if (lane == 0) {
       F->sci[7] = eb;
-      F->sci[8] = bin_off[eb] + bin_cnt[eb];  // cnt_le (total keys in bins 0..eb)
+      F->sci[8] = eb_end;  // cnt_le (total keys in bins 0..eb)
       F->sci[15] = mx;
     }
   }
@@ -586,6 +589,7 @@ __device__ __noinline__ int resolve_spill_dev(
     if (c_sub >= K && c_sub <= BUF) {
       return gather_stored_dev(F, buf, my_spill, BUF, g_hi, cnt);
     }
+    __syncthreads();
   }
 
   for (int g_it = 0; g_it < 6 && g_lo + 1u < g_hi; g_it++) {
@@ -622,7 +626,9 @@ __device__ __noinline__ int resolve_spill_dev(
     if (c_le >= K && c_le <= BUF) {
       return gather_stored_dev(F, buf, my_spill, BUF, g_hi, cnt);
     }
+    __syncthreads();
   }
+  __syncthreads();
   if (tid == 0) {
     F->sci[5] = (int)g_lo;
     F->sci[6] = (int)g_hi;
@@ -694,6 +700,7 @@ __device__ __noinline__ int tie_fill_dev(
   __syncthreads();
   const int n_lt = F->sci[2];
   if (n_lt > BUF) return -1;
+  __syncthreads();
   if (wid == 0 && n_lt < K) {
     int out_idx = n_lt;
     for (int s = 0; s < nslots && out_idx < K; s++) {
@@ -995,7 +1002,138 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
   }
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+__device__ __noinline__ void min_key_buf_dev(FixedSmem* F, unsigned long long* buf, int n_collected) {
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  unsigned long long best = ~0ull;
+  for (int i = tid; i < n_collected; i += NT) {
+    best = min(best, buf[i]);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+  }
+  unsigned long long* const wbuf = reinterpret_cast<unsigned long long*>(F->symK);
+  if (lane == 0) wbuf[wid] = best;
+  __syncthreads();
+  if (wid == 0) {
+    best = (lane < NW) ? wbuf[lane] : ~0ull;
+    #pragma unroll
+    for (int off = NW >> 1; off > 0; off >>= 1) {
+      best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+    }
+    if (lane == 0) buf[0] = best;
+  }
+  __syncthreads();
+}
+
+template <bool IS_Q2, int KSC, typename SbkT, int MAX_R = 8>
+__device__ __noinline__ void pmsplit_parents_pass1_dev(
+    FixedSmem* F, const unsigned long long* buf,
+    const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
+    const uint32_t* slotA, const uint32_t* slotB,
+    uint32_t* bG, float* bM, uint32_t* anc,
+    int b, int t, int n, int Knext, int nslots, bool used_tie_fill,
+    uint32_t K0p, uint32_t K1p, uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  constexpr int R = 1 << KSC;
+  constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
+  const int tid = threadIdx.x;
+  if (t == n - 1) {
+    if (tid == 0) {
+      const unsigned long long kv = buf[0];
+      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+      const uint32_t bk = u >> KSC;
+      const uint32_t sym_v = u & SYM_MASK;
+      int lo = 0, hi = nslots - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+      }
+      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+      int best_j;
+      if (m1 == m0 + 1) {
+        best_j = (int)mem[m0];
+      } else {
+        const uint32_t sK0 = sym_v * K0p;
+        const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
+        float mn = QINF;
+        best_j = 0;
+        for (int m = m0; m < m1; m++) {
+          const uint32_t A = slotA[m] + sK0;
+          const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
+          const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+          const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
+          if (cst < mn) {
+            mn = cst;
+            best_j = (int)mem[m];
+          }
+        }
+      }
+      overlap_out[b] = anc[best_j];
+      status_out[b] = 0;
+    }
+    return;
+  }
+
+  uint32_t my_anc[MAX_R];
+  #pragma unroll
+  for (int r = 0; r < MAX_R; r++) {
+    const int k = r * NT + tid;
+    if (k < Knext) {
+      const unsigned long long kv = buf[k];
+      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+      const uint32_t bk = u >> KSC;
+      const uint32_t sym_v = u & SYM_MASK;
+      int lo = 0, hi = nslots - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+      }
+      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+      int best_j;
+      if (m1 == m0 + 1) {
+        best_j = (int)mem[m0];
+      } else {
+        const uint32_t sK0 = sym_v * K0p;
+        const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
+        float mn = QINF;
+        best_j = 0;
+        for (int m = m0; m < m1; m++) {
+          const uint32_t A = slotA[m] + sK0;
+          const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
+          const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+          const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
+          if (cst < mn) {
+            mn = cst;
+            best_j = (int)mem[m];
+          }
+        }
+      }
+      my_anc[r] = anc[best_j];
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int r = 0; r < MAX_R; r++) {
+    const int k = r * NT + tid;
+    if (k < Knext) {
+      const unsigned long long kv = buf[k];
+      bG[k] = (uint32_t)(kv & 0xFFFFFFFFu);
+      bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      anc[k] = my_anc[r];
+    }
+  }
+  if (tid == 0) {
+    F->sci[0] = Knext;
+    if (!used_tie_fill && Knext > 0) {
+      const float m0_next = __uint_as_float((uint32_t)(buf[0] >> 32));
+      const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
+      F->scf[6] = fmaxf(mk_next - m0_next, 1e-4f);
+    }
+  }
+  __syncthreads();
+}
+
+template <bool REF, bool IS_Q2, int KSC, bool PASS1_ANC = false, int MAX_R = 8>
 __device__ __forceinline__ void pmsplit_fwd_impl(
     const float* __restrict__ X,
     const int* __restrict__ cstart,
@@ -1005,7 +1143,11 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     uint32_t* __restrict__ bt_tbl,
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out,
-    int* __restrict__ status_out) {
+    int* __restrict__ status_out,
+    int h_pass1 = 0,
+    int anc_in_smem = 0,
+    uint32_t* __restrict__ anc_global = nullptr,
+    uint32_t* __restrict__ overlap_out = nullptr) {
   constexpr int R = 1 << KSC;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
   constexpr int cmax = IS_Q2 ? 30 : 45;
@@ -1013,7 +1155,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   const int b = blockIdx.x;
   if (b >= B) return;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  const SplitLay L(K, n, buf_in_smem ? BUF : 0, IS_Q2 ? 1 : 0, KSC);
+  const SplitLay L(K, n, buf_in_smem ? BUF : 0, IS_Q2 ? 1 : 0, KSC, (PASS1_ANC && anc_in_smem) ? K : 0);
   extern __shared__ __align__(16) unsigned char smem_raw[];
 
   FixedSmem* const F = reinterpret_cast<FixedSmem*>(smem_raw);
@@ -1043,7 +1185,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   }
 
   const int st = cstart[b];
-  const int en = cend ? cend[b] : -1;
+  const int en = PASS1_ANC ? -1 : (cend ? cend[b] : -1);
   const bool have_spill = (!REF) && (a.spn > 0) && (a.spill != nullptr) && (BUF <= 4096);
   if (tid == 0) {
     bG[0] = (uint32_t)st & a.maskG;
@@ -1063,6 +1205,11 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   const int spslot = have_spill ? F->sci[10] : 0;
   unsigned long long* const my_spill = have_spill ? (a.spill + (size_t)spslot * (size_t)a.spn) : nullptr;
   const int SPN = have_spill ? a.spn : 0;
+  uint32_t* const anc = PASS1_ANC
+      ? (anc_in_smem
+             ? reinterpret_cast<uint32_t*>(smem_raw + L.anc)
+             : (anc_global + (size_t)(have_spill ? spslot : b) * (size_t)K))
+      : nullptr;
 
 #define RELEASE_SPILL                                      \
   do {                                                     \
@@ -1736,69 +1883,107 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     }
 
     // 4. Bit-exact 5-barrier bucket-radix top-K selection + warp-register sort!
-    if (BUF <= 4096) {
-      topk_and_sort_radix_dev(F, buf, n_collected, K, BUF);
+    if constexpr (PASS1_ANC) {
+      if (t == n - 1) {
+        min_key_buf_dev(F, buf, n_collected);
+      } else if (BUF <= 4096) {
+        topk_and_sort_radix_dev(F, buf, n_collected, K, BUF);
+      } else {
+        bitonic_fast<unsigned long long>(buf, n_collected);
+      }
     } else {
-      bitonic_fast<unsigned long long>(buf, n_collected);
+      if (BUF <= 4096) {
+        topk_and_sort_radix_dev(F, buf, n_collected, K, BUF);
+      } else {
+        bitonic_fast<unsigned long long>(buf, n_collected);
+      }
     }
 
     const int Knext = min(n_collected, K);
-    const size_t step_off = ((size_t)b * (size_t)n + (size_t)t) * (size_t)K;
 
-    // 5. Recover parent beam index (O(1) when m1==m0+1!) + write packed u32 bt_tbl; then update bG/bM cleanly!
-    for (int k = tid; k < Knext; k += NT) {
-      const unsigned long long kv = buf[k];
-      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
-      const uint32_t bk = u >> KSC;
-      const uint32_t sym_v = u & SYM_MASK;
-      int lo = 0, hi = nslots - 1;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
-      }
-      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
-      int best_j;
-      if (m1 == m0 + 1) {
-        best_j = (int)mem[m0];
-      } else {
-        const uint32_t sK0 = sym_v * K0p;
-        const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
-        float mn = QINF;
-        best_j = 0;
-        for (int m = m0; m < m1; m++) {
-          const uint32_t A = slotA[m] + sK0;
-          const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
-          const uint32_t c = coarse_word_t<IS_Q2>(A, B);
-          const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
-          if (cst < mn) {
-            mn = cst;
-            best_j = (int)mem[m];
+    // 5. Parent recovery + next beam update (PASS1_ANC skips parent recovery on t < h and writes ZERO bt_tbl!)
+    if constexpr (PASS1_ANC) {
+      if (t < h_pass1) {
+        for (int k = tid; k < Knext; k += NT) {
+          const unsigned long long kv = buf[k];
+          const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+          bG[k] = u;
+          bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+          if (t == h_pass1 - 1) anc[k] = u & a.maskG;
+        }
+        if (tid == 0) {
+          F->sci[0] = Knext;
+          if (!used_tie_fill && Knext > 0) {
+            const float m0_next = __uint_as_float((uint32_t)(buf[0] >> 32));
+            const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
+            F->scf[6] = fmaxf(mk_next - m0_next, 1e-4f);
           }
         }
+        __syncthreads();
+      } else {
+        pmsplit_parents_pass1_dev<IS_Q2, KSC, SbkT, MAX_R>(
+            F, buf, sbk, sst, mem, slotA, slotB, bG, bM, anc,
+            b, t, n, Knext, nslots, used_tie_fill, K0p, K1p, overlap_out, status_out);
       }
-      bt_tbl[step_off + k] = ((uint32_t)best_j << 8) | sym_v;
-    }
-    __syncthreads();
-    for (int k = tid; k < Knext; k += NT) {
-      const unsigned long long kv = buf[k];
-      bG[k] = (uint32_t)(kv & 0xFFFFFFFFu);
-      bM[k] = __uint_as_float((uint32_t)(kv >> 32));
-    }
-    if (tid == 0) {
-      F->sci[0] = Knext;
-      if (!used_tie_fill && Knext > 0) {
-        const float m0_next = __uint_as_float((uint32_t)(buf[0] >> 32));
-        const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
-        F->scf[6] = fmaxf(mk_next - m0_next, 1e-4f);
+    } else {
+      const size_t step_off = ((size_t)b * (size_t)n + (size_t)t) * (size_t)K;
+
+      for (int k = tid; k < Knext; k += NT) {
+        const unsigned long long kv = buf[k];
+        const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+        const uint32_t bk = u >> KSC;
+        const uint32_t sym_v = u & SYM_MASK;
+        int lo = 0, hi = nslots - 1;
+        while (lo < hi) {
+          const int mid = (lo + hi) >> 1;
+          if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+        }
+        const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+        int best_j;
+        if (m1 == m0 + 1) {
+          best_j = (int)mem[m0];
+        } else {
+          const uint32_t sK0 = sym_v * K0p;
+          const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
+          float mn = QINF;
+          best_j = 0;
+          for (int m = m0; m < m1; m++) {
+            const uint32_t A = slotA[m] + sK0;
+            const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
+            const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+            const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
+            if (cst < mn) {
+              mn = cst;
+              best_j = (int)mem[m];
+            }
+          }
+        }
+        bt_tbl[step_off + k] = ((uint32_t)best_j << 8) | sym_v;
       }
+      __syncthreads();
+      for (int k = tid; k < Knext; k += NT) {
+        const unsigned long long kv = buf[k];
+        bG[k] = (uint32_t)(kv & 0xFFFFFFFFu);
+        bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      }
+      if (tid == 0) {
+        F->sci[0] = Knext;
+        if (!used_tie_fill && Knext > 0) {
+          const float m0_next = __uint_as_float((uint32_t)(buf[0] >> 32));
+          const float mk_next = __uint_as_float((uint32_t)(buf[Knext - 1] >> 32));
+          F->scf[6] = fmaxf(mk_next - m0_next, 1e-4f);
+        }
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
-  // 6 & 7. Finalize closure, backtrack, and reconstruct states + fine nibbles
-  finalize_and_reconstruct_dev<REF, IS_Q2, KSC>(F, xs, bG, bM, buf, bt_tbl,
-                                                b, n, K, par0, st, en, fused_close,
-                                                a, states_out, status_out);
+  // 6 & 7. Finalize closure, backtrack, and reconstruct states + fine nibbles (skipped in PASS1_ANC!)
+  if constexpr (!PASS1_ANC) {
+    finalize_and_reconstruct_dev<REF, IS_Q2, KSC>(F, xs, bG, bM, buf, bt_tbl,
+                                                  b, n, K, par0, st, en, fused_close,
+                                                  a, states_out, status_out);
+  }
   RELEASE_SPILL;
 #undef RELEASE_SPILL
 }
@@ -1809,8 +1994,8 @@ __global__ void __launch_bounds__(NT, 2) pmsplit_fwd(
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<REF, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
-                                    bt_tbl, gbuf_all, states_out, status_out);
+  pmsplit_fwd_impl<REF, IS_Q2, KSC, false>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                           bt_tbl, gbuf_all, states_out, status_out);
 }
 
 template <bool IS_Q2, int KSC>
@@ -1819,8 +2004,32 @@ __global__ void __launch_bounds__(NT, 3) pmsplit_fwd_3b(
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<false, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
-                                      bt_tbl, gbuf_all, states_out, status_out);
+  pmsplit_fwd_impl<false, IS_Q2, KSC, false>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                             bt_tbl, gbuf_all, states_out, status_out);
+}
+
+template <bool REF, bool IS_Q2, int KSC>
+__global__ void __launch_bounds__(NT, 2) pmsplit_fwd_p1(
+    const float* __restrict__ X, const int* __restrict__ cstart,
+    int B, int n, int h_pass1, int K, int BUF, int buf_in_smem, int anc_in_smem,
+    int par0, int use_l46_cfg, SplitArgs a,
+    uint32_t* __restrict__ anc_global, unsigned long long* __restrict__ gbuf_all,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  pmsplit_fwd_impl<REF, IS_Q2, KSC, true>(X, cstart, nullptr, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                          nullptr, gbuf_all, nullptr, status_out,
+                                          h_pass1, anc_in_smem, anc_global, overlap_out);
+}
+
+template <bool IS_Q2, int KSC>
+__global__ void __launch_bounds__(NT, 3) pmsplit_fwd_p1_3b(
+    const float* __restrict__ X, const int* __restrict__ cstart,
+    int B, int n, int h_pass1, int K, int BUF, int buf_in_smem, int anc_in_smem,
+    int par0, int use_l46_cfg, SplitArgs a,
+    uint32_t* __restrict__ anc_global, unsigned long long* __restrict__ gbuf_all,
+    uint32_t* __restrict__ overlap_out, int* __restrict__ status_out) {
+  pmsplit_fwd_impl<false, IS_Q2, KSC, true, 2>(X, cstart, nullptr, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                               nullptr, gbuf_all, nullptr, status_out,
+                                               h_pass1, anc_in_smem, anc_global, overlap_out);
 }
 
 __global__ void pmsplit_decode_kern(
@@ -1859,8 +2068,10 @@ struct DevInfo {
 struct SpillPool {
   torch::Tensor spill;
   torch::Tensor spf;
+  torch::Tensor anc;
   int nres = 0;
   int spn = 0;
+  int anc_k = 0;
 };
 
 static std::mutex g_ws_mu;
@@ -1916,18 +2127,27 @@ static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes)
   g_attr_cache[key] = std::make_pair(set_smem, want_carveout);
 }
 
-static SpillPool get_spill_pool(int dev, cudaStream_t stream, int nres, int spn, const torch::Device& tdev) {
+static SpillPool get_spill_pool(int dev, cudaStream_t stream, int nres, int spn, int anc_k, const torch::Device& tdev) {
   std::lock_guard<std::mutex> lk(g_ws_mu);
   auto key = std::make_pair(dev, reinterpret_cast<uintptr_t>(stream));
   auto it = g_spill_pools.find(key);
   if (it != g_spill_pools.end() && it->second.nres >= nres && it->second.spn >= spn) {
+    if (anc_k > it->second.anc_k) {
+      it->second.anc = torch::empty({(int64_t)it->second.nres * (int64_t)anc_k},
+                                    torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+      it->second.anc_k = anc_k;
+    }
     return it->second;
   }
   SpillPool p;
-  p.nres = nres;
-  p.spn = spn;
-  p.spill = torch::empty({(int64_t)nres * (int64_t)spn}, torch::TensorOptions().dtype(torch::kInt64).device(tdev));
-  p.spf = torch::zeros({nres}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  p.nres = (it != g_spill_pools.end()) ? max(nres, it->second.nres) : nres;
+  p.spn = (it != g_spill_pools.end()) ? max(spn, it->second.spn) : spn;
+  p.anc_k = (it != g_spill_pools.end()) ? max(anc_k, it->second.anc_k) : anc_k;
+  p.spill = torch::empty({(int64_t)p.nres * (int64_t)p.spn}, torch::TensorOptions().dtype(torch::kInt64).device(tdev));
+  p.spf = torch::zeros({p.nres}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  if (p.anc_k > 0) {
+    p.anc = torch::empty({(int64_t)p.nres * (int64_t)p.anc_k}, torch::TensorOptions().dtype(torch::kInt32).device(tdev));
+  }
   g_spill_pools[key] = p;
   return p;
 }
@@ -1959,16 +2179,44 @@ static void launch_spec(
       Xp, csp, cep, B, n, K, BUF, buf_in_smem ? 1 : 0, par0, use_l46_cfg, a, bt_p, gbuf_p, states_p, status_p);
 }
 
-template <bool REF>
+template <bool REF, bool IS_Q2, int KSC>
+static void launch_spec_p1(
+    int dev, cudaStream_t stream, bool use_3b,
+    const float* Xp, const int* csp,
+    int B, int n, int h_pass1, int K, int BUF, bool buf_in_smem, bool anc_in_smem, int smem_bytes,
+    int par0, int use_l46_cfg, const SplitArgs& a,
+    uint32_t* anc_p, unsigned long long* gbuf_p,
+    uint32_t* overlap_p, int* status_p) {
+  if constexpr (!REF) {
+    if (use_3b) {
+      auto kern = pmsplit_fwd_p1_3b<IS_Q2, KSC>;
+      configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
+      kern<<<B, NT, smem_bytes, stream>>>(
+          Xp, csp, B, n, h_pass1, K, BUF, buf_in_smem ? 1 : 0, anc_in_smem ? 1 : 0,
+          par0, use_l46_cfg, a, anc_p, gbuf_p, overlap_p, status_p);
+      return;
+    }
+  }
+  auto kern = pmsplit_fwd_p1<REF, IS_Q2, KSC>;
+  configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
+  kern<<<B, NT, smem_bytes, stream>>>(
+      Xp, csp, B, n, h_pass1, K, BUF, buf_in_smem ? 1 : 0, anc_in_smem ? 1 : 0,
+      par0, use_l46_cfg, a, anc_p, gbuf_p, overlap_p, status_p);
+}
+
+template <bool REF, bool PASS1_ANC = false>
 static std::vector<torch::Tensor> run_encode(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
     int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
-    int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
+    int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit, int64_t h_pass1 = 0) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4,
               "pmsplit: X must be CUDA float32 [B, n, 4]");
   const int B = (int)X.size(0);
   const int n = (int)X.size(1);
   TORCH_CHECK(B > 0 && n > 0 && n <= 256, "pmsplit: bad B / n");
+  if constexpr (PASS1_ANC) {
+    TORCH_CHECK(h_pass1 >= 1 && h_pass1 < n, "pmsplit: h must be in [1, n - 1]");
+  }
   TORCH_CHECK(cstart.is_cuda() && cstart.dtype() == torch::kInt32 && cstart.numel() == B,
               "pmsplit: cstart must be CUDA int32 [B]");
   TORCH_CHECK(cend.numel() == 0 || (cend.is_cuda() && cend.dtype() == torch::kInt32 && cend.numel() == B),
@@ -2045,16 +2293,32 @@ static std::vector<torch::Tensor> run_encode(
     lay_sm = SplitLay((int)K, n, BUF, (int)is_q2, (int)kS_c);
     buf_in_smem = (lay_sm.total <= max_smem);
   }
-  const int smem_bytes = buf_in_smem ? lay_sm.total : SplitLay((int)K, n, 0, (int)is_q2, (int)kS_c).total;
-  TORCH_CHECK(smem_bytes <= max_smem, "pmsplit: required SMEM exceeds device opt-in limit");
+  const int smem_base = buf_in_smem ? lay_sm.total : SplitLay((int)K, n, 0, (int)is_q2, (int)kS_c).total;
+  TORCH_CHECK(smem_base <= max_smem, "pmsplit: required SMEM exceeds device opt-in limit");
+
+  const bool want_3b = (K <= 512) || (is_q2 != 0 && K <= 1024);
+  const bool use_3b = (!REF) && want_3b && (di.max_threads_sm >= 3 * NT) && (smem_base * 3 <= smem_per_sm_avail);
+  const int base_blks = use_3b ? 3 : ((smem_base * 2 <= smem_per_sm_avail) ? 2 : 1);
+
+  bool anc_in_smem = false;
+  int smem_bytes = smem_base;
+  if constexpr (PASS1_ANC) {
+    const SplitLay lay_anc((int)K, n, buf_in_smem ? BUF : 0, (int)is_q2, (int)kS_c, (int)K);
+    if (lay_anc.total <= max_smem && lay_anc.total * base_blks <= smem_per_sm_avail) {
+      anc_in_smem = true;
+      smem_bytes = lay_anc.total;
+    }
+  }
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
+  const bool use_spill = (!REF) && (BUF <= 4096);
   SpillPool sp_pool;
-  if (!REF && BUF <= 4096) {
+  if (use_spill) {
     const int blk_per_sm = max(1, di.max_threads_sm / NT);
     const int nres = max(1, di.sm_count * blk_per_sm);
-    sp_pool = get_spill_pool(dev, stream, nres, DEFAULT_SPN, X.device());
+    const int need_anc_k = (PASS1_ANC && !anc_in_smem) ? (int)K : 0;
+    sp_pool = get_spill_pool(dev, stream, nres, DEFAULT_SPN, need_anc_k, X.device());
     a.spill = reinterpret_cast<unsigned long long*>(sp_pool.spill.data_ptr<int64_t>());
     a.spf = sp_pool.spf.data_ptr<int>();
     a.nres = sp_pool.nres;
@@ -2063,59 +2327,106 @@ static std::vector<torch::Tensor> run_encode(
 
   auto opts_u32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
   auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
-  auto bt = torch::empty({B, n, K}, opts_u32);
-  auto states = torch::empty({B, n}, opts_i64);
   auto status = torch::zeros({B}, opts_u32);
   auto gbuf = buf_in_smem ? torch::empty({0}, opts_i64) : torch::empty({(int64_t)B * BUF}, opts_i64);
 
   auto Xc = X.is_contiguous() ? X : X.contiguous();
   auto cs = cstart.is_contiguous() ? cstart : cstart.contiguous();
-  auto ce = (cend.numel() && !cend.is_contiguous()) ? cend.contiguous() : cend;
-
-  const bool want_3b = (K <= 512) || (is_q2 != 0);
-  const bool use_3b = (!REF) && want_3b && (di.max_threads_sm >= 3 * NT) && (smem_bytes * 3 <= smem_per_sm_avail);
-
   const float* Xp = Xc.data_ptr<float>();
   const int* csp = cs.data_ptr<int>();
-  const int* cep = ce.numel() ? ce.data_ptr<int>() : nullptr;
-  uint32_t* bt_p = reinterpret_cast<uint32_t*>(bt.data_ptr<int>());
   unsigned long long* gbuf_p = buf_in_smem ? nullptr : reinterpret_cast<unsigned long long*>(gbuf.data_ptr<int64_t>());
-  int64_t* states_p = states.data_ptr<int64_t>();
   int* status_p = status.data_ptr<int>();
 
-  if (is_q2) {
-    if (kS_c == 6) {
-      launch_spec<REF, true, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                                (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
-    } else {
-      launch_spec<REF, true, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                                (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+  if constexpr (PASS1_ANC) {
+    auto overlap = torch::empty({B}, opts_u32);
+    torch::Tensor anc_tmp;
+    uint32_t* anc_p = nullptr;
+    if (!anc_in_smem) {
+      if (use_spill) {
+        anc_p = reinterpret_cast<uint32_t*>(sp_pool.anc.data_ptr<int>());
+      } else {
+        anc_tmp = torch::empty({(int64_t)B * (int64_t)K}, opts_u32);
+        anc_p = reinterpret_cast<uint32_t*>(anc_tmp.data_ptr<int>());
+      }
     }
+    uint32_t* ov_p = reinterpret_cast<uint32_t*>(overlap.data_ptr<int>());
+    if (is_q2) {
+      if (kS_c == 6) {
+        launch_spec_p1<REF, true, 6>(dev, stream, use_3b, Xp, csp, B, n, (int)h_pass1, (int)K, BUF, buf_in_smem,
+                                     anc_in_smem, smem_bytes, (int)par0, 1, a, anc_p, gbuf_p, ov_p, status_p);
+      } else {
+        launch_spec_p1<REF, true, 8>(dev, stream, use_3b, Xp, csp, B, n, (int)h_pass1, (int)K, BUF, buf_in_smem,
+                                     anc_in_smem, smem_bytes, (int)par0, 1, a, anc_p, gbuf_p, ov_p, status_p);
+      }
+    } else {
+      if (kS_c == 8) {
+        launch_spec_p1<REF, false, 8>(dev, stream, use_3b, Xp, csp, B, n, (int)h_pass1, (int)K, BUF, buf_in_smem,
+                                      anc_in_smem, smem_bytes, (int)par0, 1, a, anc_p, gbuf_p, ov_p, status_p);
+      } else {
+        launch_spec_p1<REF, false, 6>(dev, stream, use_3b, Xp, csp, B, n, (int)h_pass1, (int)K, BUF, buf_in_smem,
+                                      anc_in_smem, smem_bytes, (int)par0, 1, a, anc_p, gbuf_p, ov_p, status_p);
+      }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {overlap, status};
   } else {
-    if (kS_c == 8) {
-      launch_spec<REF, false, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+    auto bt = torch::empty({B, n, K}, opts_u32);
+    auto states = torch::empty({B, n}, opts_i64);
+    auto ce = (cend.numel() && !cend.is_contiguous()) ? cend.contiguous() : cend;
+    const int* cep = ce.numel() ? ce.data_ptr<int>() : nullptr;
+    uint32_t* bt_p = reinterpret_cast<uint32_t*>(bt.data_ptr<int>());
+    int64_t* states_p = states.data_ptr<int64_t>();
+
+    if (is_q2) {
+      if (kS_c == 6) {
+        launch_spec<REF, true, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+      } else {
+        launch_spec<REF, true, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+      }
     } else {
-      launch_spec<REF, false, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
-                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+      if (kS_c == 8) {
+        launch_spec<REF, false, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                                   (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+      } else {
+        launch_spec<REF, false, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                                   (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
+      }
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {states, status};
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {states, status};
 }
 
 std::vector<torch::Tensor> encode_pass(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
     int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
     int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
-  return run_encode<false>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
+  return run_encode<false, false>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
 }
 
 std::vector<torch::Tensor> encode_pass_ref(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
     int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
     int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
-  return run_encode<true>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
+  return run_encode<true, false>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
+}
+
+std::vector<torch::Tensor> encode_pass1_overlap(
+    torch::Tensor X, torch::Tensor cstart, int64_t h,
+    int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
+    int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
+  auto e = torch::empty({0}, torch::TensorOptions().dtype(torch::kInt32).device(X.device()));
+  return run_encode<false, true>(X, cstart, e, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit, h);
+}
+
+std::vector<torch::Tensor> encode_pass1_overlap_ref(
+    torch::Tensor X, torch::Tensor cstart, int64_t h,
+    int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
+    int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
+  auto e = torch::empty({0}, torch::TensorOptions().dtype(torch::kInt32).device(X.device()));
+  return run_encode<true, true>(X, cstart, e, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit, h);
 }
 
 torch::Tensor decode(
@@ -2151,6 +2462,8 @@ torch::Tensor decode(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("encode_pass", &encode_pass, "FITQ 1.0 split-trellis fast beam Viterbi pass");
   m.def("encode_pass_ref", &encode_pass_ref, "FITQ 1.0 split-trellis exact reference beam Viterbi pass");
+  m.def("encode_pass1_overlap", &encode_pass1_overlap, "FITQ 1.0 split-trellis Pass-1 overlap-only anc[K] pass");
+  m.def("encode_pass1_overlap_ref", &encode_pass1_overlap_ref, "FITQ 1.0 split-trellis reference Pass-1 overlap-only anc[K] pass");
   m.def("decode", &decode, "FITQ 1.0 split-trellis bit-exact u8 decoder");
   m.def("clear_workspace", &clear_workspace, "Release persistent per-stream L41 spill buffers");
 }

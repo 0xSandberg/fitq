@@ -510,6 +510,50 @@ class PMCode:
             return self._trunc_rerun(X, cs, ce, K, par0, st, status)
         return self._forward_generic(X, cs, ce, K, par0)
 
+    def forward_pass1_overlap(self, X, start=None, h=None, par0=0, keep=None):
+        """Pass-1 overlap-only beam pass (zero [B, n, K] backtrack table, zero Pass-1 fine-bit decode):
+        X [B, n, 4] -> (overlap [B] int32 == us[h - 1], status [B] int32)."""
+        X = self._x4(X)
+        B, n, _ = X.shape
+        h = (n // 2) if h is None else int(h)
+        if not (1 <= h < n):
+            raise ValueError(f"{self.name}: pass1 overlap requires 1 <= h < n (got h={h}, n={n})")
+        K = keep or self.keep
+        e = torch.empty(0, dtype=torch.int32, device=X.device)
+        cs = e if start is None else (start if (start.dtype == torch.int32 and start.is_contiguous()) else start.to(torch.int32).contiguous())
+        if start is None:
+            assert par0 % 2 == 0, "free start needs an even first step"
+        kern = self.pass_kernel(K)
+        if kern in ("pmsplit", "pmsplit_ref"):
+            ext = load("hx_pmsplit")
+            fn = ext.encode_pass1_overlap_ref if kern == "pmsplit_ref" else ext.encode_pass1_overlap
+            return fn(X, cs, h, self.L, self.kS_c, self.f_bits, self.is_q2, self.sc, self.delta, K, par0,
+                      self.fv, self.centre, self.unit)
+        if kern == "pmfast32":
+            ov, status = load("hx_pmfast32").encode_pass1_overlap(
+                X, cs, h, self.L, self.kS, K, par0, self.C0, self.C1,
+                self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
+                self.XR, self.xre, self.x17, self.centre, self.unit, self.fv,
+            )
+            return self._trunc_rerun_overlap(X, cs, h, K, par0, ov, status)
+        return self._forward_generic_pass1_overlap(X, cs, h, K, par0)
+
+    def _trunc_rerun_overlap(self, X, cs, h, K, par0, ov, status):
+        """Re-run truncated sequences on pm_viterbi's overlap-only Pass-1 kernel when --trunc-rerun pm_viterbi is set."""
+        i = self._trunc_rows(status, "beam pass")
+        if i is not None:
+            ov[i], status[i] = self._forward_generic_pass1_overlap(
+                X[i].contiguous(), cs[i].contiguous() if cs.numel() else cs, h, K, par0
+            )
+        return ov, status
+
+    def _forward_generic_pass1_overlap(self, X, cs, h, K, par0):
+        """pm_viterbi's Pass-1 overlap-only anc[K] forward -> (overlap [B] int32, status [B] int32)."""
+        return load("hx_pmvit").forward_pass1_overlap(
+            X.float().contiguous(), cs, h, self.L, self.kS, K, par0,
+            *self._args(), self.centre, self.unit, 4.0,
+        )
+
     def _trunc_rows(self, status, what: str):
         """Indices of a fast kernel's sequences with a truncated candidate buffer (status <= -100000: pathological ties
         at the threshold after its 24 candidate passes) to re-run on pm_viterbi, or None (none, or --trunc-rerun off:
@@ -758,6 +802,7 @@ class PMCode:
             and X.is_cuda
             and X.shape[0] >= 256
             and info is None
+            and h >= 1
             and ctx is not None
             and ctx.allow_split_microbatch
         ):
@@ -772,19 +817,17 @@ class PMCode:
             X1.record_stream(st_b)
             with torch.cuda.stream(st_a):
                 z0 = None if self.free_ok else torch.zeros(mid, dtype=torch.int32, device=dev)
-                st1_0, err1_0 = self.forward(torch.roll(X0, h, dims=1), z0, keep=keep)
+                o0, err1_0 = self.forward_pass1_overlap(torch.roll(X0, h, dims=1), z0, h, keep=keep)
             with torch.cuda.stream(st_b):
                 z1 = None if self.free_ok else torch.zeros(X.shape[0] - mid, dtype=torch.int32, device=dev)
-                st1_1, err1_1 = self.forward(torch.roll(X1, h, dims=1), z1, keep=keep)
+                o1, err1_1 = self.forward_pass1_overlap(torch.roll(X1, h, dims=1), z1, h, keep=keep)
             with torch.cuda.stream(st_a):
-                o0 = (((st1_0[:, h] & M32) >> ks_step) & self.maskG).to(torch.int32)
                 st_0, err2_0 = (
                     self.forward_widen(X0, o0, keep=keep)
                     if self.end == "widened"
                     else self.forward(X0, o0, o0, keep=keep)
                 )
             with torch.cuda.stream(st_b):
-                o1 = (((st1_1[:, h] & M32) >> ks_step) & self.maskG).to(torch.int32)
                 st_1, err2_1 = (
                     self.forward_widen(X1, o1, keep=keep)
                     if self.end == "widened"
@@ -798,13 +841,20 @@ class PMCode:
             s1 = torch.cat((err1_0, err1_1), dim=0)
             s2 = torch.cat((err2_0, err2_1), dim=0)
         else:
-            z_dt = torch.int32 if self.is_split else torch.long
-            z = None if self.free_ok else torch.zeros(X.shape[0], dtype=z_dt, device=X.device)
-            st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
-            if not self.is_split and ctx is None:
-                _check_status(s1, f"{self.name} pass 1")
-            o = ((st1[:, h] & M32) >> ks_step) & self.maskG
-            o_in = o.to(torch.int32) if (self.is_split and info is None) else o
+            if info is None and h >= 1:
+                z = None if self.free_ok else torch.zeros(X.shape[0], dtype=torch.int32, device=X.device)
+                o, s1 = self.forward_pass1_overlap(torch.roll(X, h, dims=1), z, h, keep=keep)
+                if not self.is_split and ctx is None:
+                    _check_status(s1, f"{self.name} pass 1")
+                o_in = o
+            else:
+                z_dt = torch.int32 if self.is_split else torch.long
+                z = None if self.free_ok else torch.zeros(X.shape[0], dtype=z_dt, device=X.device)
+                st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+                if not self.is_split and ctx is None:
+                    _check_status(s1, f"{self.name} pass 1")
+                o = ((st1[:, h] & M32) >> ks_step) & self.maskG
+                o_in = o.to(torch.int32) if (self.is_split and info is None) else o
             if self.end == "widened":
                 st, s2 = self.forward_widen(X, o_in, keep=keep)
             else:
