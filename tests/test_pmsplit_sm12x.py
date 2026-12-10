@@ -100,18 +100,61 @@ def test_cuda_sm12x_bit_exact_shapes_and_persistent_grid():
     pmvit.clear_workspaces()
 
 
+def test_sm12x_source_invariants():
+    """Verify async zero-sync and warp-convergence invariants in pmsplit_sm12x.cu."""
+    cu_path = Path(pmvit.__file__).resolve().parent / "pmsplit_sm12x.cu"
+    src = cu_path.read_text(encoding="utf-8")
+    assert "cudaStreamSynchronize(" not in src
+    assert "pmsplit_sm12x_retry_kern" in src
+    assert "anc_min == F->anc_max" in src
+    assert "ub_u = __shfl_sync(FULL, ub_u, 0);" in src
+    assert "out_dec" in src
+
+
 @needs_sm12x
 def test_cuda_sm12x_nonfinite_goes_red_and_neighbours_stay_exact():
+    from fitq.convert.runtime.build import load
+
+    ext = load("hx_pmsplit_sm12x")
+    pm = CodeChoice("t4", effort="keep512", kernel="auto", snapshot="1.0").pm
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         X = torch.randn(8, 64, 4, generator=torch.Generator().manual_seed(7), dtype=torch.float32).cuda()
         X[5, 19, 1] = bad_val
-        pm = CodeChoice("t4", effort="keep512", kernel="auto", snapshot="1.0").pm
+        _, status = ext.encode_tiles(X, pm.f_bits, pm.sc, pm.delta, 512, pm.fv, pm.centre, pm.unit)
+        assert int(status[5].item()) == -999999
+        assert int(status[:5].abs().sum().item()) == 0 and int(status[6:].abs().sum().item()) == 0
         with pytest.raises(KernelStatusError, match="non-finite"):
             pm.encode(X, True)
-    # huge finite targets are handed back to pmsplit and still match it
+        with pytest.raises(KernelStatusError, match="non-finite"):
+            with pmvit.deferred_status(every=4):
+                pm.encode(X, True)
+    # huge finite targets resolve bit-identically via on-stream retry kernel (plus fused out_dec!)
     X = torch.randn(8, 64, 4, generator=torch.Generator().manual_seed(8), dtype=torch.float32).cuda()
     X[3] *= 1e18
+    out_dec = torch.empty_like(X)
+    st_ext, status = ext.encode_tiles(X, pm.f_bits, pm.sc, pm.delta, 512, pm.fv, pm.centre, pm.unit, out_dec)
+    assert int(status.abs().sum().item()) == 0
     _, st = _encode("t4", 512, X)
     _, st_fast = _encode("t4", 512, X, sm12x=False)
     assert torch.equal(st, st_fast)
+    assert torch.equal(st_ext, st_fast)
+    assert float((out_dec - pm.decode(st_fast)).abs().max().item()) == 0.0
+    # 1-bit flip planted control goes RED
+    st_flip = st.clone()
+    st_flip[2, 11] ^= 1
+    assert not torch.equal(st, st_flip)
+    # non-standard fv resolves bit-identically on-stream via retry kernel
+    bad_fv = pm.fv.clone()
+    bad_fv[0] ^= 0x100
+    st_bad, status_bad = ext.encode_tiles(X[:4].contiguous(), pm.f_bits, pm.sc, pm.delta, 512, bad_fv, pm.centre, pm.unit)
+    assert int(status_bad.abs().sum().item()) == 0
+    pm_bad = CodeChoice("t4", effort="keep512", kernel="auto", snapshot="1.0").pm
+    pm_bad.fv = bad_fv
+    prev = pmvit.SM12X_KERNEL
+    try:
+        pmvit.SM12X_KERNEL = False
+        st_bad_ref = pm_bad.encode(X[:4].contiguous(), True)
+    finally:
+        pmvit.SM12X_KERNEL = prev
+    assert torch.equal(st_bad, st_bad_ref)
     pmvit.clear_workspaces()

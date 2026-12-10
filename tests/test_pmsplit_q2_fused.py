@@ -43,6 +43,10 @@ def test_pmsplit_q2_fused_source_invariants():
     # Warp-uniform ub broadcast in closure (guards against sm_80 divergent shuffle hang)
     assert "ub_u = __shfl_sync(FULL, ub_u, 0);" in src
     assert "cudaDevAttrMaxSharedMemoryPerBlockOptin" in src
+    assert "cudaStreamSynchronize(" not in src
+    assert "pmsplit_q2_retry_kern" in src
+    assert "anc_min == F->anc_max" in src
+    assert "out_dec" in src
 
 
 def _make_edge_and_diverse_batch(B: int = 32, n: int = 64, seed: int = 20261210) -> torch.Tensor:
@@ -133,16 +137,10 @@ def test_cuda_q2_fused_bit_exact_vs_pmsplit_and_ref():
         X = _make_edge_and_diverse_batch(B=B, n=n, seed=20261210 + K + n + B).cuda()
         pm = CodeChoice("t3p5", effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
 
-        # Direct extension check (covers K < 512 too)
-        st_f, retry = ext_fused.encode_tiles(X, pm.f_bits, pm.sc, pm.delta, K, pm.fv, pm.centre, pm.unit)
-        if retry.numel():
-            ii = retry.long()
-            Xr = X[ii].contiguous()
-            z = torch.zeros(ii.numel(), dtype=torch.int32, device="cuda")
-            o, e1 = pm.forward_pass1_overlap(torch.roll(Xr, n // 2, dims=1), z, n // 2, keep=K)
-            st2, e2 = pm.forward(Xr, o, o, keep=K)
-            assert int(e1.abs().sum().item()) == 0 and int(e2.abs().sum().item()) == 0
-            st_f[ii] = st2
+        # Direct extension check (covers K < 512, async status, and fused out_dec)
+        out_dec = torch.empty_like(X)
+        st_f, status = ext_fused.encode_tiles(X, pm.f_bits, pm.sc, pm.delta, K, pm.fv, pm.centre, pm.unit, out_dec)
+        assert int(status.abs().sum().item()) == 0, f"t3p5 K={K} n={n} B={B}: unexpected non-zero status"
 
         prev = pmvit.Q2_FUSED_KERNEL
         try:
@@ -152,6 +150,7 @@ def test_cuda_q2_fused_bit_exact_vs_pmsplit_and_ref():
             pmvit.Q2_FUSED_KERNEL = prev
 
         assert torch.equal(st_f, st_stock), f"t3p5 K={K} n={n} B={B}: fused != stock pmsplit"
+        assert float((out_dec - pm.decode(st_stock)).abs().max().item()) == 0.0
         assert pm.check_tailbiting(st_f)
 
         if K >= 512:
@@ -189,8 +188,9 @@ def test_cuda_q2_fused_planted_fault_controls_red():
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         Xb = torch.randn(16, 64, 4, dtype=torch.float32).cuda()
         Xb[5, 19, 1] = bad_val
-        _, retry = ext.encode_tiles(Xb, pm.f_bits, pm.sc, pm.delta, 512, pm.fv, pm.centre, pm.unit)
-        assert 5 in retry.tolist()
+        _, status = ext.encode_tiles(Xb, pm.f_bits, pm.sc, pm.delta, 512, pm.fv, pm.centre, pm.unit)
+        assert int(status[5].item()) == -999999
+        assert int(status[:5].abs().sum().item()) == 0 and int(status[6:].abs().sum().item()) == 0
         with pytest.raises(KernelStatusError, match="non-finite"):
             pm.encode(Xb, True)
         with pytest.raises(KernelStatusError, match="non-finite"):
@@ -204,10 +204,21 @@ def test_cuda_q2_fused_planted_fault_controls_red():
     st_b[2, 11] ^= 1
     assert not torch.equal(st_a, st_b)
 
-    # Non-standard fv hands back all B tiles cleanly
+    # Non-standard fv resolves bit-identically on-stream via retry kernel
     bad_fv = pm.fv.clone()
     bad_fv[0] ^= 0x100
-    _, retry_fv = ext.encode_tiles(Xg, pm.f_bits, pm.sc, pm.delta, 512, bad_fv, pm.centre, pm.unit)
-    assert retry_fv.numel() == 8
+    out_dec_fv = torch.empty_like(Xg)
+    st_fv, status_fv = ext.encode_tiles(Xg, pm.f_bits, pm.sc, pm.delta, 512, bad_fv, pm.centre, pm.unit, out_dec_fv)
+    assert int(status_fv.abs().sum().item()) == 0
+    pm_bad = CodeChoice("t3p5", effort="keep512", kernel="auto", snapshot="1.0").pm
+    pm_bad.fv = bad_fv
+    prev = pmvit.Q2_FUSED_KERNEL
+    try:
+        pmvit.Q2_FUSED_KERNEL = False
+        st_fv_ref = pm_bad.encode(Xg, True)
+    finally:
+        pmvit.Q2_FUSED_KERNEL = prev
+    assert torch.equal(st_fv, st_fv_ref)
+    assert float((out_dec_fv - pm_bad.decode(st_fv_ref)).abs().max().item()) == 0.0
 
     ext.clear_workspace()
