@@ -189,6 +189,7 @@ def deferred_status(every: int = 32, *, allow_split_microbatch: bool = False, no
 # Optional fast-path flags for widened-end and SyAv kernels (reserved for kernel A/B testing).
 PRUNE_RAW = True
 PRUNE_SY = False
+SYAV_FUSED_KERNEL = True
 # Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
 # re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
 SPOT_CALLS = 512
@@ -485,6 +486,57 @@ class PMCode:
         p1 = self.pass_kernel()
         return {"pass1": p1, "pass2": p1 if self.end == "constrained" else self.widen_kernel()}
 
+    def syav_fused_ok(self, X, K=None) -> bool:
+        """syav_fused.cu runs both tail-biting passes in one launch: sm_80+ CUDA GPU, FITQ 1.0 low-bit SyAv
+        (t2/t2p5/t3: L=32, kS in {8, 10, 12}) with constrained end, keep in 1..2048, n in 8..64 multiple of 8."""
+        K = K or self.keep
+        if (
+            not SYAV_FUSED_KERNEL
+            or self.kernel == "generic"
+            or self.end != "constrained"
+            or not self.free_ok
+            or not self.syav_fast_ok()
+            or not self.fast32_ok()
+            or not (1 <= K <= 2048 and K <= self.fast32_max())
+            or not (math.isfinite(self.unit) and self.unit > 0.0)
+            or not X.is_cuda
+            or X.shape[0] <= 0
+        ):
+            return False
+        n = X.shape[1]
+        if not (8 <= n <= 64 and (n & 7) == 0):
+            return False
+        if torch.cuda.get_device_capability(X.device)[0] < 8:
+            return False
+        if self.kS == 12:
+            # t3 (4096 symbols): NT=1024 wins for B <= sm_count and 4 blk/SM wins for B >= 512;
+            # keep the narrow mid-batch tail band (sm_count < B < 512) on pmfast32 so zero cells regress.
+            sm_count = torch.cuda.get_device_properties(X.device).multi_processor_count
+            B = X.shape[0]
+            if sm_count < B < 512:
+                return False
+        return True
+
+    def _encode_syav_fused(self, X, K):
+        """Both tail-biting passes on syav_fused.cu -> (states, pass-1 status or None, pass-2 status or None).
+        Tiles returned in `retry` (non-finite/huge targets, non-standard fv, or non-convergent search) run on
+        pmfast32, which encodes them and reports any fault status."""
+        X = self._x4(X)
+        B, h = X.shape[0], X.shape[1] // 2
+        st, retry = load("hx_syav_fused").encode_tiles(
+            X, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit
+        )
+        if not retry.numel():
+            return st, None, None
+        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        i = retry.long()
+        Xr = X[i].contiguous()
+        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), None, h, keep=K)
+        st2, e2 = self.forward(Xr, o, o, keep=K)
+        st[i], s1[i], s2[i] = st2, e1, e2
+        return st, s1, s2
+
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
         X = self._x4(X)
@@ -780,6 +832,19 @@ class PMCode:
 
     def _encode(self, X, keep, info):
         ctx = current_deferred_status()
+        n = X.shape[1]
+        h = n // 2
+        if h % self.phases:
+            raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
+        if info is None and self.syav_fused_ok(X, keep):
+            st, s1, s2 = self._encode_syav_fused(X, keep or self.keep)
+            if s1 is not None:
+                if ctx is not None:
+                    ctx.record_enc(self.name, self.end, s1, s2)
+                elif bool((s1 | s2).any()):
+                    _check_status(s1, f"{self.name} pass 1")
+                    _check_status(s2, f"{self.name} pass 2 ({self.end})")
+            return st
         if not self.is_split:
             fin_x = torch.isfinite(X).all()
             if ctx is not None:
@@ -790,10 +855,6 @@ class PMCode:
                 )
             elif not bool(fin_x):
                 raise KernelStatusError(f"{self.name}: non-finite targets (NaN / inf) in this call")
-        n = X.shape[1]
-        h = n // 2
-        if h % self.phases:
-            raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
         ks_step = self.kS_c if self.is_split else self.kS
         # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
         # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!

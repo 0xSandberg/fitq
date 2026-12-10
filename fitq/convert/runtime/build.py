@@ -58,6 +58,7 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_pmvit": ("enc/pm_viterbi.cu", []),
     "hx_pmfast32": ("enc/pmfast32.cu", []),
     "hx_pmsplit": ("enc/pmsplit.cu", []),
+    "hx_syav_fused": ("enc/syav_fused.cu", []),
 }
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
