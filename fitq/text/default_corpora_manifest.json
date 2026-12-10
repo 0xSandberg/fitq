@@ -4,24 +4,24 @@
   "built_utc": "2026-12-08T07:30:54Z",
   "calib": {
     "file": "default_calib_v4.jsonl.gz",
-    "sha256": "3a3b211f0ce9a43931f147a671655f493dd70170330e4ff9d43176d325614092",
-    "bytes": 12682357,
-    "records": 6956,
+    "sha256": "ca4223ab24fd364cd088f590a525f3991904157678b71870ea59949e65a9ac7d",
+    "bytes": 12703702,
+    "records": 6947,
     "records_by_domain": {
       "agentic": 1049,
-      "code": 1641,
-      "chat": 1209,
-      "multilingual": 756,
-      "stem": 1160,
+      "code": 1635,
+      "chat": 1208,
+      "multilingual": 755,
+      "stem": 1159,
       "long_context": 116,
       "structured": 1025
     },
     "records_by_sub_domain": {
       "chat_general": 302,
       "code_edit": 957,
-      "code_gen": 684,
+      "code_gen": 678,
       "constraints": 517,
-      "creative_prose": 269,
+      "creative_prose": 268,
       "extraction_conversion": 134,
       "factual_knowledge": 121,
       "json_schema": 561,
@@ -29,10 +29,10 @@
       "long_code_trees": 25,
       "long_papers": 25,
       "long_qa_synthesis": 22,
-      "multilingual_chat": 513,
+      "multilingual_chat": 512,
       "multilingual_prose": 243,
       "sql_tables": 330,
-      "stem_math": 602,
+      "stem_math": 601,
       "stem_science": 558,
       "tools_multistep": 168,
       "tools_nocall": 458,
@@ -100,22 +100,22 @@
   },
   "self_calib_seeds": {
     "file": "self_calib_seeds_v4.jsonl.gz",
-    "sha256": "86566a971ef35745b58e7c26544b51c9b2e7656956a51e21357112860f439405",
-    "bytes": 5023983,
-    "records": 2100,
+    "sha256": "260bd0d291c96ee2f8505aa48a43c8d7a5dbc54adb5e48cd2df9cbb5b562623a",
+    "bytes": 5029633,
+    "records": 2091,
     "records_by_domain": {
-      "agentic": 300,
-      "code": 300,
-      "chat": 300,
-      "multilingual": 300,
-      "stem": 300,
+      "agentic": 298,
+      "code": 299,
+      "chat": 299,
+      "multilingual": 296,
+      "stem": 299,
       "long_context": 300,
       "structured": 300
     },
     "records_by_sub_domain": {
-      "chat_general": 90,
+      "chat_general": 89,
       "code_edit": 135,
-      "code_gen": 165,
+      "code_gen": 164,
       "constraints": 60,
       "creative_prose": 75,
       "extraction_conversion": 90,
@@ -124,12 +124,12 @@
       "long_code_trees": 105,
       "long_papers": 105,
       "long_qa_synthesis": 90,
-      "multilingual_chat": 300,
+      "multilingual_chat": 296,
       "sql_tables": 105,
-      "stem_math": 180,
+      "stem_math": 179,
       "stem_science": 120,
       "tools_multistep": 90,
-      "tools_nocall": 60,
+      "tools_nocall": 58,
       "tools_parallel": 45,
       "tools_single": 105
     }
@@ -277,6 +277,12 @@
         "defects": 1,
         "status": "RED_OK"
       }
+    },
+    "cross_partition_short_user_prompt_20_char": {
+      "calib_v4_vs_eval_v4": 0,
+      "seeds_v4_vs_eval_v4": 0,
+      "seeds_v4_vs_calib_v4": 0,
+      "seeds_v4_internal_dups": 0
     }
   },
   "tokenizer_audit": {

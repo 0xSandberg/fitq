@@ -10,12 +10,15 @@ Generates model-matched calibration corpora against any OpenAI-compatible
     bundled leak-disjoint prompt seeds or a custom JSONL/JSONL.GZ prompt file.
   - Native OpenAI ``tools`` schema forwarding and full preservation of
     ``reasoning_content``, ``tool_calls``, ``tools``, ``category``,
-    ``sub_lang``, ``thinking_mode``, and ``finish_reason``.
-  - Configurable reasoning-effort / thinking-mode mix (``10,15,25,50`` or
-    ``on:50,off:50``) with ``--no-thinking-toggle`` for single-mode models.
+    ``sub_domain``, ``sub_lang``, ``thinking_mode``, and ``finish_reason``.
+  - Configurable reasoning-effort / thinking-mode mix (default ``0,0,50,50`` =
+    ``low:50,off:50``; also supports ``10,15,25,50`` or ``on:50,off:50``) with
+    ``--no-thinking-toggle`` for single-mode models.
   - Automatic rejection of truncated replies (``finish_reason == "length"``),
-    empty final answers, and runaway repetition loops (16-word / 64-char
-    trailing n-gram checks), with a 95% natural-EOS quality gate.
+    oversized reasoning traces (``--max-think-chars``, default ``4800``; ``0``
+    disables), empty final answers, and runaway repetition loops (16-word /
+    64-char trailing n-gram checks), with spare-seed backfill per domain and a
+    95% natural-EOS quality gate.
   - Per-domain non-``<think>`` target-content share reporting (warning if
     ``code``, ``tools``, ``multilingual``, or ``structured`` drops below 40%).
   - Optional external-anchor blending (default 20% diverse non-thinking
@@ -28,8 +31,8 @@ Output ``.jsonl.gz`` plugs directly into ``fitq quantize --text <out>``.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import gzip
 import json
 import math
@@ -72,9 +75,10 @@ DEFAULT_PRESET = "max"
 DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
 DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
+DEFAULT_MAX_THINK_CHARS = 4800
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
-DEFAULT_THINKING_MIX = "10,15,25,50"
+DEFAULT_THINKING_MIX = "0,0,50,50"
 DEFAULT_EXTERNAL_ANCHOR = 0.20
 
 NATURAL_EOS_FLOOR = 0.95
@@ -154,8 +158,8 @@ def parse_thinking_mix(raw: str) -> dict[str, float]:
     """Parse ``--thinking-mix`` into normalized positive mode weights.
 
     Accepts either:
-      - Positional 4-tuple ``max,med,low,off`` (e.g. ``10,15,25,50``)
-      - Named pairs ``mode:weight,...`` or ``mode=weight,...`` (e.g. ``on:50,off:50``)
+      - Positional 4-tuple ``max,med,low,off`` (e.g. ``0,0,50,50`` or ``10,15,25,50``)
+      - Named pairs ``mode:weight,...`` or ``mode=weight,...`` (e.g. ``low:50,off:50``, ``on:50,off:50``)
     """
     s = str(raw).strip()
     if not s:
@@ -343,53 +347,149 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
     return seeds
 
 
-def _round_robin_by_sub_lang(items: list[dict[str, Any]], k: int, rng: random.Random) -> list[dict[str, Any]]:
-    """Sample ``k`` items evenly across ``sub_lang`` groups (preserving diversity at any count)."""
-    if k <= 0 or not items:
-        return []
-    if k >= len(items):
-        out = list(items)
-        rng.shuffle(out)
-        return out
-    has_sub = any("sub_lang" in x for x in items)
-    if not has_sub:
-        pool = list(items)
-        rng.shuffle(pool)
-        return pool[:k]
+def _allocate_sub_domain_quotas(sd_avail: dict[str, int], k: int) -> dict[str, int]:
+    """Allocate ``k`` prompts proportionally across sub-domains via largest-remainder.
 
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for item in items:
-        sl = str(item.get("sub_lang") or "_other")
-        groups.setdefault(sl, []).append(item)
-    lang_keys = sorted(groups)
-    rng.shuffle(lang_keys)
-    for lk in lang_keys:
-        rng.shuffle(groups[lk])
+    Guarantees at least 1 prompt per non-empty sub-domain whenever ``k >= len(non_empty)``.
+    """
+    non_empty = {sd: n for sd, n in sd_avail.items() if n > 0}
+    if k <= 0 or not non_empty:
+        return {sd: 0 for sd in sd_avail}
+    tot = sum(non_empty.values())
+    target = min(int(k), tot)
+    weights = {sd: float(n) / float(tot) for sd, n in non_empty.items()}
+    quotas = _allocate_counts(non_empty, target, weights)
+    if target >= len(non_empty):
+        zeros = [sd for sd in sorted(non_empty) if quotas.get(sd, 0) == 0]
+        for z in zeros:
+            donors = [sd for sd, q in quotas.items() if q > 1]
+            if not donors:
+                break
+            donor = max(donors, key=lambda sd: (float(quotas[sd]) - float(target) * weights[sd], quotas[sd], sd))
+            quotas[donor] -= 1
+            quotas[z] = 1
+    return {sd: quotas.get(sd, 0) for sd in sd_avail}
 
-    chosen: list[dict[str, Any]] = []
-    idx = 0
-    while len(chosen) < k:
+
+def _interleave_buckets(buckets: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Round-robin interleave non-empty buckets ordered largest-first."""
+    order = sorted((k for k, v in buckets.items() if v), key=lambda k: (-len(buckets[k]), k))
+    out: list[dict[str, Any]] = []
+    pos = 0
+    total = sum(len(buckets[k]) for k in order)
+    while len(out) < total:
         progressed = False
-        for lk in lang_keys:
-            grp = groups[lk]
-            if idx < len(grp):
-                chosen.append(grp[idx])
+        for k in order:
+            lst = buckets[k]
+            if pos < len(lst):
+                out.append(lst[pos])
                 progressed = True
-                if len(chosen) >= k:
-                    break
         if not progressed:
             break
-        idx += 1
-    return chosen
+        pos += 1
+    return out
 
 
-def select_balanced_prompts(
+def _stratified_sample_with_spares(
+    items: list[dict[str, Any]],
+    k: int,
+    rng: random.Random,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select ``k`` items stratified by ``(sub_domain, sub_lang)`` and return ``(chosen, spares)``.
+
+    Preserves proportional sub-domain weights (with >= 1 per non-empty sub-domain whenever
+    ``k >= n_subdomains``) and balances ``sub_lang`` across sub-domains within the domain.
+    Remaining ``len(items) - k`` unused items are returned in a deterministic stratified spare queue.
+    """
+    if not items:
+        return [], []
+    eff_k = max(0, min(int(k), len(items)))
+    has_sd = any(bool(x.get("sub_domain")) for x in items)
+    has_lang = any(bool(x.get("sub_lang")) for x in items)
+
+    if not has_sd and not has_lang:
+        pool = list(items)
+        rng.shuffle(pool)
+        return pool[:eff_k], pool[eff_k:]
+
+    sd_groups: dict[str, list[dict[str, Any]]] = {}
+    if has_sd:
+        for item in items:
+            sd = str(item.get("sub_domain") or "_other")
+            sd_groups.setdefault(sd, []).append(item)
+    else:
+        sd_groups["_all"] = list(items)
+
+    sd_quotas = _allocate_sub_domain_quotas({sd: len(v) for sd, v in sd_groups.items()}, eff_k)
+
+    all_langs = sorted({str(x.get("sub_lang") or "_other") for x in items})
+    rng.shuffle(all_langs)
+    lang_rank = {lk: i for i, lk in enumerate(all_langs)}
+    domain_lang_picked: Counter[str] = Counter()
+
+    sd_keys = sorted(sd_groups)
+    rng.shuffle(sd_keys)
+    chosen_by_sd: dict[str, list[dict[str, Any]]] = {}
+    spares_by_sd: dict[str, list[dict[str, Any]]] = {}
+
+    for sd in sd_keys:
+        grp = sd_groups[sd]
+        sd_q = sd_quotas.get(sd, 0)
+        sd_has_lang = any(bool(x.get("sub_lang")) for x in grp)
+        if not sd_has_lang:
+            buf = list(grp)
+            rng.shuffle(buf)
+            chosen_by_sd[sd] = buf[:sd_q]
+            spares_by_sd[sd] = buf[sd_q:]
+            continue
+
+        by_lang: dict[str, list[dict[str, Any]]] = {}
+        for item in grp:
+            lk = str(item.get("sub_lang") or "_other")
+            by_lang.setdefault(lk, []).append(item)
+        for lk in sorted(by_lang):
+            rng.shuffle(by_lang[lk])
+        lang_pos = {lk: 0 for lk in by_lang}
+
+        sd_chosen: list[dict[str, Any]] = []
+        for _ in range(sd_q):
+            avail_lks = [lk for lk, lst in by_lang.items() if lang_pos[lk] < len(lst)]
+            if not avail_lks:
+                break
+            best_lk = min(avail_lks, key=lambda lk: (domain_lang_picked[lk], lang_rank[lk]))
+            sd_chosen.append(by_lang[best_lk][lang_pos[best_lk]])
+            lang_pos[best_lk] += 1
+            domain_lang_picked[best_lk] += 1
+        chosen_by_sd[sd] = sd_chosen
+
+        spare_lang_picked = Counter(domain_lang_picked)
+        sd_spares: list[dict[str, Any]] = []
+        while True:
+            avail_lks = [lk for lk, lst in by_lang.items() if lang_pos[lk] < len(lst)]
+            if not avail_lks:
+                break
+            best_lk = min(avail_lks, key=lambda lk: (spare_lang_picked[lk], lang_rank[lk]))
+            sd_spares.append(by_lang[best_lk][lang_pos[best_lk]])
+            lang_pos[best_lk] += 1
+            spare_lang_picked[best_lk] += 1
+        spares_by_sd[sd] = sd_spares
+
+    return _interleave_buckets(chosen_by_sd), _interleave_buckets(spares_by_sd)
+
+
+def _round_robin_by_sub_lang(items: list[dict[str, Any]], k: int, rng: random.Random) -> list[dict[str, Any]]:
+    """Backwards-compatible alias for ``_stratified_sample_with_spares(...)[0]``."""
+    return _stratified_sample_with_spares(items, k, rng)[0]
+
+
+def select_balanced_prompts_with_spares(
     seeds: list[dict[str, Any]],
     count: int,
     *,
     seed: int = 0,
-) -> list[dict[str, Any]]:
-    """Deterministically select up to ``count`` prompts balanced across domains and ``sub_lang``."""
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Deterministically select up to ``count`` prompts stratified by domain, ``sub_domain``, and ``sub_lang``,
+    and return ``(selected_prompts, spares_by_domain)`` for rejection backfill."""
     if count < 1:
         raise SelfCalibError(f"--count must be >= 1, got {count}")
     by_cat: dict[str, list[dict[str, Any]]] = {}
@@ -409,10 +509,13 @@ def select_balanced_prompts(
     quotas = _allocate_counts(avail, target, weights)
     rng = random.Random(seed)
     selected_by_cat: dict[str, list[dict[str, Any]]] = {}
+    spares_by_cat: dict[str, list[dict[str, Any]]] = {}
     for cat in sorted(quotas):
         q = quotas[cat]
-        if q > 0:
-            selected_by_cat[cat] = _round_robin_by_sub_lang(by_cat[cat], q, rng)
+        chosen, spares = _stratified_sample_with_spares(by_cat[cat], q, rng)
+        if chosen:
+            selected_by_cat[cat] = chosen
+        spares_by_cat[cat] = spares
 
     # Interleave domains round-robin so partial/interrupted runs stay balanced across domains
     cat_order = [c for c in (*CANONICAL_V4_DOMAINS, "tools", "math") if c in selected_by_cat]
@@ -429,7 +532,18 @@ def select_balanced_prompts(
         if not progressed:
             break
         pos += 1
-    return interleaved
+    return interleaved, spares_by_cat
+
+
+def select_balanced_prompts(
+    seeds: list[dict[str, Any]],
+    count: int,
+    *,
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """Deterministically select up to ``count`` prompts balanced across domains, ``sub_domain``, and ``sub_lang``."""
+    selected, _ = select_balanced_prompts_with_spares(seeds, count, seed=seed)
+    return selected
 
 
 def assign_thinking_modes(
@@ -553,7 +667,11 @@ def _extract_response_reasoning(msg: dict[str, Any]) -> str | None:
     return None
 
 
-def validate_completion(resp: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str]:
+def validate_completion(
+    resp: dict[str, Any],
+    *,
+    max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
+) -> tuple[dict[str, Any] | None, str | None, str]:
     """Validate an OpenAI ``/v1/chat/completions`` JSON response.
 
     Returns ``(assistant_message_or_None, reject_reason_or_None, finish_reason)``.
@@ -584,9 +702,11 @@ def validate_completion(resp: dict[str, Any]) -> tuple[dict[str, Any] | None, st
     raw_fc = msg.get("function_call")
     function_call = raw_fc if isinstance(raw_fc, dict) and len(raw_fc) > 0 else None
 
-    _, non_think_chars = split_think_and_target_chars(content, reasoning, tool_calls)
+    think_chars, non_think_chars = split_think_and_target_chars(content, reasoning, tool_calls)
     if non_think_chars == 0 and function_call is None:
         return None, "empty_final", finish_reason
+    if int(max_think_chars) > 0 and think_chars > int(max_think_chars):
+        return None, "think_too_long", finish_reason
 
     loop_hit = detect_repetition_loop(content)
     if loop_hit is None and reasoning is not None:
@@ -843,6 +963,25 @@ def compute_non_think_domain_stats(records: list[dict[str, Any]]) -> tuple[dict[
     return stats, warnings
 
 
+def _pop_spare_for_prompt(spares_q: list[dict[str, Any]], rejected: dict[str, Any]) -> dict[str, Any]:
+    """Pop the best matching unused spare seed from ``spares_q`` (preferring same sub_domain/sub_lang)."""
+    rej_sd = rejected.get("sub_domain")
+    rej_sl = rejected.get("sub_lang")
+    if rej_sd and rej_sl:
+        for i, cand in enumerate(spares_q):
+            if cand.get("sub_domain") == rej_sd and cand.get("sub_lang") == rej_sl:
+                return spares_q.pop(i)
+    if rej_sd:
+        for i, cand in enumerate(spares_q):
+            if cand.get("sub_domain") == rej_sd:
+                return spares_q.pop(i)
+    if rej_sl:
+        for i, cand in enumerate(spares_q):
+            if cand.get("sub_lang") == rej_sl:
+                return spares_q.pop(i)
+    return spares_q.pop(0)
+
+
 def run_self_calib(
     *,
     base_url: str,
@@ -857,6 +996,7 @@ def run_self_calib(
     top_k: int | None = None,
     presence_penalty: float | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
     api_key: str | None = None,
     thinking_mix: str = DEFAULT_THINKING_MIX,
     no_thinking_toggle: bool = False,
@@ -880,6 +1020,8 @@ def run_self_calib(
         raise SelfCalibError(f"--concurrency must be >= 1, got {concurrency}")
     if max_tokens < 16:
         raise SelfCalibError(f"--max-tokens must be >= 16, got {max_tokens}")
+    if int(max_think_chars) < 0:
+        raise SelfCalibError(f"--max-think-chars must be >= 0, got {max_think_chars}")
     if not math.isfinite(external_anchor) or external_anchor < 0.0 or external_anchor >= 1.0:
         raise SelfCalibError(f"--external-anchor must be in [0.0, 1.0), got {external_anchor}")
 
@@ -891,13 +1033,19 @@ def run_self_calib(
             f"using all {len(seeds)} prompts without duplication.",
             file=sys.stderr,
         )
-    selected = select_balanced_prompts(seeds, eff_count, seed=seed)
+    selected, spares_by_cat = select_balanced_prompts_with_spares(seeds, eff_count, seed=seed)
     scheduled = assign_thinking_modes(
         selected,
         parsed_mix,
         use_toggle=not no_thinking_toggle,
         seed=seed,
     )
+    orig_spare_order: dict[str, list[str]] = {
+        cat: [s["id"] for s in lst] for cat, lst in spares_by_cat.items()
+    }
+    domain_target: Counter[str] = Counter(p["category"] for p, _ in scheduled)
+    scheduled_id_set = {p["id"] for p, _ in scheduled}
+    spare_id_set = {sid for lst in orig_spare_order.values() for sid in lst}
 
     out_p = Path(out_path)
     ckpt_p = out_p.with_name(f"{out_p.name}.ckpt.jsonl")
@@ -906,18 +1054,60 @@ def run_self_calib(
     completed_by_id: dict[str, dict[str, Any]] = {}
     if resume:
         prior = _load_resumed_records(out_p, ckpt_p)
-        for prompt_rec, _ in scheduled:
-            pid = prompt_rec["id"]
-            if pid in prior:
-                completed_by_id[pid] = prior[pid]
+        valid_ids = scheduled_id_set | spare_id_set
+        for pid, rec in prior.items():
+            if pid in valid_ids:
+                completed_by_id[pid] = rec
+        for cat in list(spares_by_cat):
+            spares_by_cat[cat] = [s for s in spares_by_cat[cat] if s["id"] not in completed_by_id]
     else:
         ckpt_p.unlink(missing_ok=True)
 
-    pending = [(p, mode) for p, mode in scheduled if p["id"] not in completed_by_id]
+    # Determine remaining needed slots per domain & mode (idempotent even after backfills)
+    target_modes_by_cat: dict[str, Counter[str]] = {}
+    for p, mode in scheduled:
+        target_modes_by_cat.setdefault(p["category"], Counter())[mode] += 1
+
+    need_by_cat: dict[str, int] = {}
+    rem_modes_by_cat: dict[str, Counter[str]] = {}
+    for cat, q_cat in domain_target.items():
+        done_cat = [r for r in completed_by_id.values() if r.get("category") == cat]
+        need_by_cat[cat] = max(0, q_cat - len(done_cat))
+        done_modes = Counter(str(r.get("thinking_mode", "native")) for r in done_cat)
+        rem_modes_by_cat[cat] = Counter(
+            {m: max(0, target_modes_by_cat[cat][m] - done_modes[m]) for m in target_modes_by_cat[cat]}
+        )
+
+    pending: list[tuple[dict[str, Any], str]] = []
+    for p, mode in scheduled:
+        if p["id"] in completed_by_id:
+            continue
+        cat = p["category"]
+        if need_by_cat.get(cat, 0) <= 0:
+            continue
+        eff_mode = mode
+        if rem_modes_by_cat[cat].get(mode, 0) > 0:
+            rem_modes_by_cat[cat][mode] -= 1
+        else:
+            alt = next((m for m, n in rem_modes_by_cat[cat].items() if n > 0), None)
+            if alt is not None:
+                eff_mode = alt
+                rem_modes_by_cat[cat][alt] -= 1
+        pending.append((p, eff_mode))
+        need_by_cat[cat] -= 1
+
     n_resumed = len(completed_by_id)
+    backfill_cap: dict[str, int] = {
+        cat: min(len(spares_by_cat.get(cat, [])), max(10, q_cat))
+        for cat, q_cat in domain_target.items()
+    }
+    backfills_used: Counter[str] = Counter()
+    backfills_attempted = 0
+    backfills_accepted = 0
 
     ckpt_lock = threading.Lock()
     rejections: Counter[str] = Counter()
+    n_attempted_new = 0
     natural_eos_new = 0
     new_accepted: dict[str, dict[str, Any]] = {}
 
@@ -966,7 +1156,10 @@ def run_self_calib(
             except Exception as exc:
                 return prompt_rec["id"], None, f"api_error:{exc}", False
 
-            asst_msg, reject_reason, finish_reason = validate_completion(resp)
+            asst_msg, reject_reason, finish_reason = validate_completion(
+                resp,
+                max_think_chars=int(max_think_chars),
+            )
             is_nat_eos = finish_reason in NATURAL_EOS_REASONS
             if reject_reason is not None or asst_msg is None:
                 return prompt_rec["id"], None, reject_reason or "rejected", is_nat_eos
@@ -987,44 +1180,99 @@ def run_self_calib(
                 out_rec["tools"] = prompt_rec["tools"]
             return prompt_rec["id"], out_rec, None, is_nat_eos
 
+        work_queue: deque[tuple[dict[str, Any], str, bool]] = deque((p, m, False) for p, m in pending)
+        in_flight: dict[Future[tuple[str, dict[str, Any] | None, str | None, bool]], tuple[dict[str, Any], str, bool]] = {}
+
         with open(ckpt_p, "a", encoding="utf-8") as ckpt_f:
             with ThreadPoolExecutor(max_workers=int(concurrency)) as pool:
-                futures = [pool.submit(_worker, item) for item in pending]
-                for fut in as_completed(futures):
-                    pid, rec, rej, is_nat_eos = fut.result()
-                    if is_nat_eos:
-                        natural_eos_new += 1
-                    if rej is not None or rec is None:
-                        bucket = (
-                            "api_error"
-                            if (rej or "").startswith("api_error:")
-                            else ("loop" if (rej or "").startswith("loop:") else (rej or "rejected"))
-                        )
-                        rejections[bucket] += 1
-                        continue
-                    with ckpt_lock:
-                        new_accepted[pid] = rec
-                        ckpt_f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
-                        ckpt_f.flush()
-                        os.fsync(ckpt_f.fileno())
+                def _submit_available() -> None:
+                    while work_queue and len(in_flight) < int(concurrency):
+                        p_rec, m_str, is_bf = work_queue.popleft()
+                        fut = pool.submit(_worker, (p_rec, m_str))
+                        in_flight[fut] = (p_rec, m_str, is_bf)
+
+                _submit_available()
+                while in_flight:
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        prompt_rec, mode, is_bf = in_flight.pop(fut)
+                        pid, rec, rej, is_nat_eos = fut.result()
+                        n_attempted_new += 1
+                        if is_nat_eos:
+                            natural_eos_new += 1
+                        if rej is not None or rec is None:
+                            bucket = (
+                                "api_error"
+                                if (rej or "").startswith("api_error:")
+                                else ("loop" if (rej or "").startswith("loop:") else (rej or "rejected"))
+                            )
+                            rejections[bucket] += 1
+                            if bucket != "api_error":
+                                cat = prompt_rec["category"]
+                                spares_q = spares_by_cat.get(cat)
+                                if spares_q and backfills_used[cat] < backfill_cap.get(cat, 0):
+                                    spare = _pop_spare_for_prompt(spares_q, prompt_rec)
+                                    backfills_used[cat] += 1
+                                    backfills_attempted += 1
+                                    work_queue.append((spare, mode, True))
+                            continue
+                        if is_bf:
+                            backfills_accepted += 1
+                        with ckpt_lock:
+                            new_accepted[pid] = rec
+                            ckpt_f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+                            ckpt_f.flush()
+                            os.fsync(ckpt_f.fileno())
+                    _submit_available()
 
     all_accepted_map = {**completed_by_id, **new_accepted}
     ordered_onpolicy = [all_accepted_map[p["id"]] for p, _ in scheduled if p["id"] in all_accepted_map]
+    # Append accepted backfill spares in deterministic domain-interleaved order
+    spare_buckets: dict[str, list[dict[str, Any]]] = {}
+    for cat, sids in orig_spare_order.items():
+        acc_spares = [all_accepted_map[sid] for sid in sids if sid in all_accepted_map]
+        if acc_spares:
+            spare_buckets[cat] = acc_spares
+    if spare_buckets:
+        cat_order = [c for c in (*CANONICAL_V4_DOMAINS, "tools", "math") if c in spare_buckets]
+        cat_order.extend(c for c in sorted(spare_buckets) if c not in cat_order)
+        pos = 0
+        spare_total = sum(len(v) for v in spare_buckets.values())
+        added_spares = 0
+        while added_spares < spare_total:
+            progressed = False
+            for cat in cat_order:
+                lst = spare_buckets[cat]
+                if pos < len(lst):
+                    ordered_onpolicy.append(lst[pos])
+                    added_spares += 1
+                    progressed = True
+            if not progressed:
+                break
+            pos += 1
 
     n_scheduled = len(scheduled)
     n_accepted = len(ordered_onpolicy)
+    n_attempts_total = n_resumed + n_attempted_new
     n_natural_eos_total = n_resumed + natural_eos_new
-    natural_eos_rate = float(n_natural_eos_total) / float(max(1, n_scheduled))
+    natural_eos_rate = float(n_natural_eos_total) / float(max(1, n_attempts_total))
 
     domain_stats, non_think_warnings = compute_non_think_domain_stats(ordered_onpolicy)
     mode_counts = Counter(str(r.get("thinking_mode", "native")) for r in ordered_onpolicy)
+    sub_domain_counts: dict[str, dict[str, int]] = {}
     sub_lang_counts: dict[str, dict[str, int]] = {}
     for r in ordered_onpolicy:
+        cat = str(r.get("category", "general"))
+        sd = r.get("sub_domain")
+        if isinstance(sd, str) and sd:
+            sub_domain_counts.setdefault(cat, {})
+            sub_domain_counts[cat][sd] = sub_domain_counts[cat].get(sd, 0) + 1
         sl = r.get("sub_lang")
         if isinstance(sl, str) and sl:
-            cat = str(r.get("category", "general"))
             sub_lang_counts.setdefault(cat, {})
             sub_lang_counts[cat][sl] = sub_lang_counts[cat].get(sl, 0) + 1
+    sub_domain_counts = {c: dict(sorted(v.items())) for c, v in sorted(sub_domain_counts.items())}
+    sub_lang_counts = {c: dict(sorted(v.items())) for c, v in sorted(sub_lang_counts.items())}
 
     eos_gate_passed = (n_accepted > 0) and (natural_eos_rate >= NATURAL_EOS_FLOOR)
     anchors: list[dict[str, Any]] = []
@@ -1049,10 +1297,14 @@ def run_self_calib(
         "out": str(out_p),
         "preset": eff_preset,
         "requested_count": eff_count,
+        "max_think_chars": int(max_think_chars),
         "wrote_output": wrote_output,
         "scheduled": n_scheduled,
+        "attempts": n_attempts_total,
         "resumed": n_resumed,
         "requested": len(pending),
+        "backfills_attempted": backfills_attempted,
+        "backfills_accepted": backfills_accepted,
         "accepted": n_accepted,
         "external_anchor_count": len(anchors),
         "total_written": (n_accepted + len(anchors)) if wrote_output else 0,
@@ -1067,14 +1319,16 @@ def run_self_calib(
         "rejections": dict(sorted(rejections.items())),
         "thinking_modes": dict(sorted(mode_counts.items())),
         "domains": domain_stats,
+        "sub_domains": sub_domain_counts,
         "sub_langs": sub_lang_counts,
         "warnings": list(non_think_warnings),
     }
     if not eos_gate_passed:
         summary["warnings"].append(
             f"natural-EOS rate {natural_eos_rate * 100.0:.2f}% is below {NATURAL_EOS_FLOOR * 100.0:.0f}% gate "
-            f"(length cutoffs: {rejections.get('length', 0)}, empty: {rejections.get('empty_final', 0)}, "
-            f"loops: {rejections.get('loop', 0)}, api_errors: {rejections.get('api_error', 0)})"
+            f"(length cutoffs: {rejections.get('length', 0)}, think_too_long: {rejections.get('think_too_long', 0)}, "
+            f"empty: {rejections.get('empty_final', 0)}, loops: {rejections.get('loop', 0)}, "
+            f"api_errors: {rejections.get('api_error', 0)})"
         )
 
     if report_json is not None:
@@ -1086,15 +1340,19 @@ def run_self_calib(
 def format_summary(summary: dict[str, Any]) -> str:
     """Format a human-readable quality & coverage report for ``fitq self-calib``."""
     preset_tag = f" preset={summary['preset']}" if summary.get("preset") else ""
+    attempts = summary.get("attempts", summary["scheduled"])
+    bf_att = int(summary.get("backfills_attempted", 0))
+    bf_acc = int(summary.get("backfills_accepted", 0))
+    bf_tag = f" backfills={bf_acc}/{bf_att}" if bf_att > 0 else ""
     lines = [
         f"[fitq self-calib] model={summary['model']}{preset_tag} out={summary['out']}",
         (
             f"  Prompts: scheduled={summary['scheduled']} resumed={summary['resumed']} "
-            f"accepted={summary['accepted']} external_anchor={summary['external_anchor_count']} "
+            f"accepted={summary['accepted']}{bf_tag} external_anchor={summary['external_anchor_count']} "
             f"total_written={summary['total_written']}"
         ),
         (
-            f"  Natural EOS: {summary['natural_eos_count']}/{summary['scheduled']} "
+            f"  Natural EOS: {summary['natural_eos_count']}/{attempts} "
             f"({summary['natural_eos_rate'] * 100.0:.2f}%, gate >= {summary['natural_eos_floor'] * 100.0:.0f}%)"
         ),
     ]
@@ -1148,7 +1406,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--prompts",
         default=None,
-        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 2,100-prompt 7-domain seed bank)",
+        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 7-domain seed bank)",
     )
     p.add_argument(
         "--preset",
@@ -1197,6 +1455,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Maximum completion tokens per reply (default: {DEFAULT_MAX_TOKENS})",
     )
     p.add_argument(
+        "--max-think-chars",
+        type=int,
+        default=DEFAULT_MAX_THINK_CHARS,
+        help=(
+            f"Maximum reasoning/think characters allowed per reply before rejecting as 'think_too_long' "
+            f"and backfilling from unused domain spares (default: {DEFAULT_MAX_THINK_CHARS} ~= 1,200 tokens; "
+            "0 disables)"
+        ),
+    )
+    p.add_argument(
         "--api-key",
         default=None,
         help="Optional Bearer API key (falls back to OPENAI_API_KEY environment variable)",
@@ -1205,8 +1473,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--thinking-mix",
         default=DEFAULT_THINKING_MIX,
         help=(
-            f"Reasoning-effort mix as 'max,med,low,off' (default: {DEFAULT_THINKING_MIX}) "
-            "or named pairs such as 'on:50,off:50'"
+            f"Reasoning-effort mix as 'max,med,low,off' (default: {DEFAULT_THINKING_MIX} = low:50,off:50; "
+            "also accepts e.g. '10,15,25,50' or named pairs such as 'on:50,off:50')"
         ),
     )
     p.add_argument(
@@ -1262,6 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.top_k,
             presence_penalty=args.presence_penalty,
             max_tokens=args.max_tokens,
+            max_think_chars=args.max_think_chars,
             api_key=args.api_key,
             thinking_mix=args.thinking_mix,
             no_thinking_toggle=args.no_thinking_toggle,

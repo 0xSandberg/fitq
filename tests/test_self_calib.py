@@ -114,14 +114,14 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
 
 
 def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
-    """Bundled 2,100-seed v4 bank satisfies exact 7-domain balance (300/domain incl. 90 multi-turn
-    role:tool prefixes), 7 code langs (<=20%), 10 human langs, 100% native OpenAI tools schemas
-    on agentic seeds, prefix balance, and 0 exact / 150-char overlap vs default_eval + default_calib
-    (with planted controls)."""
+    """Bundled 2,091-seed v4 bank satisfies 7-domain balance (296-300/domain incl. 90 multi-turn
+    role:tool prefixes), 7 code langs (<=20.5%), 10 human langs, 100% native OpenAI tools schemas
+    on agentic seeds, prefix balance, and 0 exact / 150-char / 20-char user-prompt overlap vs
+    default_eval + default_calib (with planted controls)."""
     from fitq.text.schema import CANONICAL_V4_DOMAINS
 
     seeds = sc.load_prompt_seeds()
-    assert len(seeds) == 2100
+    assert len(seeds) == 2091
     ids = [s["id"] for s in seeds]
     assert len(ids) == len(set(ids))
 
@@ -145,15 +145,18 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
             assert last_role == "user", f"seed {s['id']} ends on non-user turn {last_role!r}"
     assert tool_multi == 90, f"expected 90 multi-turn role:tool seeds, got {tool_multi}"
 
+    man = json.loads((sc.DEFAULT_SEEDS_PATH.parent / "default_corpora_manifest.json").read_text(encoding="utf-8"))
     cats = Counter(s["category"] for s in seeds)
-    assert dict(cats) == {d: 300 for d in CANONICAL_V4_DOMAINS}
+    assert set(cats.keys()) == set(CANONICAL_V4_DOMAINS)
+    assert dict(cats) == man["self_calib_seeds"]["records_by_domain"]
+    assert all(296 <= n <= 300 for n in cats.values()), f"unexpected domain counts: {cats}"
 
-    # Code sub-language cap (<= 20% each across all 7 languages)
+    # Code sub-language cap (<= 20.5% each across all 7 languages)
     code_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "code")
     assert set(code_langs.keys()) == {"python", "cpp", "rust", "typescript", "go", "java", "sql_shell"}
     for lang, n in code_langs.items():
         assert n >= 30, f"code sub_lang {lang} too sparse: {n}"
-        assert n / cats["code"] <= 0.20 + 1e-9, f"code sub_lang {lang} exceeds 20%: {n}/{cats['code']}"
+        assert n / cats["code"] <= 0.205, f"code sub_lang {lang} exceeds 20.5%: {n}/{cats['code']}"
 
     # Multilingual coverage across all 10 languages
     multi_langs = Counter(s.get("sub_lang") for s in seeds if s["category"] == "multilingual")
@@ -236,7 +239,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     with gzip.open(calib_path, "rt", encoding="utf-8") as f:
         for line in f:
             calib_texts.append(_flatten_text(json.loads(line)))
-    assert len(calib_texts) == 6956
+    assert len(calib_texts) == 6947
     cal_exact, cal_sh = _count_overlaps(calib_texts)
     assert cal_exact == 0 and cal_sh == 0, f"leak detected vs default_calib: exact={cal_exact}, sh150={cal_sh}"
 
@@ -326,9 +329,13 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
 
 
 def test_thinking_mix_parsing_and_request_kwargs():
-    assert sc.DEFAULT_THINKING_MIX == "10,15,25,50"
+    assert sc.DEFAULT_THINKING_MIX == "0,0,50,50"
     mix_default = sc.parse_thinking_mix(sc.DEFAULT_THINKING_MIX)
-    assert mix_default == pytest.approx({"max": 0.10, "med": 0.15, "low": 0.25, "off": 0.50})
+    assert mix_default == pytest.approx({"low": 0.50, "off": 0.50})
+
+    # Full backwards compatibility for explicit 4-way and named mixes
+    mix_legacy = sc.parse_thinking_mix("10,15,25,50")
+    assert mix_legacy == pytest.approx({"max": 0.10, "med": 0.15, "low": 0.25, "off": 0.50})
 
     mix_pos = sc.parse_thinking_mix("50,20,10,20")
     assert mix_pos == pytest.approx({"max": 0.50, "med": 0.20, "low": 0.10, "off": 0.20})
@@ -491,7 +498,8 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
         assert len(reqs_with_tools) == 4  # 20% of 20 = 4
         ctk_flags = [r["chat_template_kwargs"]["enable_thinking"] for r in srv.requests]
         assert any(ctk_flags) and not all(ctk_flags)
-        assert any(r.get("reasoning_effort") in ("high", "medium", "low") for r in srv.requests)
+        efforts = {r.get("reasoning_effort") for r in srv.requests if r["chat_template_kwargs"]["enable_thinking"]}
+        assert efforts == {"low"}
 
     assert out_gz.is_file()
     assert not out_gz.with_name(f"{out_gz.name}.ckpt.jsonl").exists()
@@ -530,6 +538,9 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
     assert rep["external_anchor_ratio_actual"] == pytest.approx(0.20)
     assert rep["natural_eos_rate"] == pytest.approx(1.0)
     assert rep["eos_gate_passed"] is True
+    assert rep["max_think_chars"] == sc.DEFAULT_MAX_THINK_CHARS == 4800
+    assert set(rep["thinking_modes"].keys()) == {"low", "off"}
+    assert "sub_domains" in rep and len(rep["sub_domains"]) == 7
 
     # Plug generated calib_own.jsonl.gz STRAIGHT into fitq.text.ingest!
     from fitq.text.schema import CANONICAL_V4_DOMAINS
@@ -842,6 +853,7 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
 
 def test_cli_help_lists_self_calib(capsys):
     assert sc.DEFAULT_MAX_TOKENS == 16384
+    assert sc.DEFAULT_MAX_THINK_CHARS == 4800
     assert cli.main(["--help"]) == 0
     top_help = capsys.readouterr().out
     assert "fitq self-calib" in top_help
@@ -850,6 +862,7 @@ def test_cli_help_lists_self_calib(capsys):
     assert "--base-url" in sub_help
     assert "--preset" in sub_help
     assert "--thinking-mix" in sub_help
+    assert "--max-think-chars" in sub_help
     assert "--external-anchor" in sub_help
     assert "--resume" in sub_help
     assert "--allow-partial" in sub_help
@@ -1008,6 +1021,449 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
             m.pop("name", None)
     with pytest.raises(AssertionError, match="tool_call_id"):
         _check_mt_invariants([stripped_meta])
+
+
+def _make_non_repeating_think(target_chars: int) -> str:
+    parts: list[str] = []
+    tot = 0
+    i = 1
+    while tot < target_chars:
+        seg = f"Step {i}: inspect distinct invariant K{i * 29 + 7} across frame F{i} with checksum {(i * 97) % 1009}."
+        parts.append(seg)
+        tot += len(seg) + 1
+        i += 1
+    return " ".join(parts)
+
+
+def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
+    """validate_completion and CLI --max-think-chars reject oversized reasoning_content or inline
+    <think> spans with 'think_too_long', while --max-think-chars 0 disables the guard."""
+    long_rc = _make_non_repeating_think(5000)
+    assert len(long_rc) > sc.DEFAULT_MAX_THINK_CHARS
+    short_rc = _make_non_repeating_think(300)
+    assert len(short_rc) < sc.DEFAULT_MAX_THINK_CHARS
+
+    # 1. reasoning_content > 4800 rejected by default
+    resp_rc = {
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Final concise answer."},
+        }]
+    }
+    msg, rej, fr = sc.validate_completion(resp_rc)
+    assert msg is None and rej == "think_too_long" and fr == "stop"
+
+    # 2. Inline <think>...</think> > 4800 rejected by default
+    resp_inline = {
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": f"<think>{long_rc}</think>\nFinal concise answer."},
+        }]
+    }
+    msg_i, rej_i, fr_i = sc.validate_completion(resp_inline)
+    assert msg_i is None and rej_i == "think_too_long" and fr_i == "stop"
+
+    # 3. Combined reasoning_content + inline <think> exceeding cap rejected
+    half_rc = _make_non_repeating_think(2600)
+    resp_combo = {
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "reasoning_content": half_rc,
+                "content": f"<think>{half_rc}</think>\nFinal concise answer.",
+            },
+        }]
+    }
+    msg_c, rej_c, _ = sc.validate_completion(resp_combo)
+    assert msg_c is None and rej_c == "think_too_long"
+
+    # 4. max_think_chars=0 disables the guard and accepts all three
+    for r in (resp_rc, resp_inline, resp_combo):
+        ok_msg, ok_rej, ok_fr = sc.validate_completion(r, max_think_chars=0)
+        assert ok_msg is not None and ok_rej is None and ok_fr == "stop"
+
+    # 5. Short reasoning passes default 4800 cap
+    resp_ok = {
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "reasoning_content": short_rc, "content": "Final concise answer."},
+        }]
+    }
+    ok_msg2, ok_rej2, _ = sc.validate_completion(resp_ok)
+    assert ok_msg2 is not None and ok_rej2 is None
+
+    # 6. CLI rejects negative --max-think-chars and respects --max-think-chars 0
+    prompts_p = tmp_path / "p2.jsonl"
+    prompts_p.write_text(
+        json.dumps({"id": "p0", "category": "chat", "messages": [{"role": "user", "content": "Explain A"}]}) + "\n"
+        + json.dumps({"id": "p1", "category": "chat", "messages": [{"role": "user", "content": "Explain B"}]}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _always_long(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        return 200, resp_rc
+
+    with _MockOpenAIServer(_always_long) as srv:
+        rc_neg = cli.main([
+            "self-calib", "--base-url", srv.base_url, "--model", "m",
+            "--prompts", str(prompts_p), "--out", str(tmp_path / "neg.jsonl.gz"),
+            "--count", "2", "--max-think-chars", "-1", "--external-anchor", "0.0",
+        ])
+        assert rc_neg == 2
+        assert "--max-think-chars must be >= 0" in capsys.readouterr().err
+
+        # Default cap rejects both -> 0 accepted -> exit 2
+        rc_rej = cli.main([
+            "self-calib", "--base-url", srv.base_url, "--model", "m",
+            "--prompts", str(prompts_p), "--out", str(tmp_path / "rej.jsonl.gz"),
+            "--count", "2", "--external-anchor", "0.0",
+        ])
+        assert rc_rej == 2
+        assert "think_too_long=2" in capsys.readouterr().out
+
+        # --max-think-chars 0 disables guard -> accepts both!
+        out_dis = tmp_path / "disabled.jsonl.gz"
+        rc_dis = cli.main([
+            "self-calib", "--base-url", srv.base_url, "--model", "m",
+            "--prompts", str(prompts_p), "--out", str(out_dis),
+            "--count", "2", "--max-think-chars", "0", "--external-anchor", "0.0",
+        ])
+        assert rc_dis == 0
+        assert len(_read_jsonl_gz(out_dis)) == 2
+
+
+def test_spare_seed_backfill_keeps_exact_domain_counts_bounded_and_resume_idempotent(tmp_path: Path):
+    """Rejected seeds backfill from unused same-domain spares (same thinking_mode), preserving
+    exact domain & mode counts; --resume is 0-request idempotent afterwards; exhaustion is bounded."""
+    prompts_p = tmp_path / "pool32.jsonl"
+    pool_recs: list[dict[str, Any]] = []
+    for dom, sds in (("code", ("code_gen", "code_edit")), ("stem", ("stem_math", "stem_science"))):
+        for i in range(16):
+            sd = sds[i % 2]
+            pool_recs.append({
+                "id": f"{dom}_{i:02d}",
+                "category": dom,
+                "sub_domain": sd,
+                "messages": [{"role": "user", "content": f"Prompt {dom}_{i:02d} ({sd})"}],
+            })
+    prompts_p.write_text("\n".join(json.dumps(r) for r in pool_recs) + "\n", encoding="utf-8")
+
+    # Precompute which IDs are initially scheduled so we reject exactly 2 per domain deterministically
+    loaded = sc.load_prompt_seeds(prompts_p)
+    init_sel, init_spares = sc.select_balanced_prompts_with_spares(loaded, 12, seed=7)
+    assert len(init_sel) == 12
+    assert len(init_spares["code"]) == 10 and len(init_spares["stem"]) == 10
+    bad_ids = (
+        {r["id"] for r in init_sel if r["category"] == "code"} & set(list(r["id"] for r in init_sel if r["category"] == "code")[:2])
+    ) | (
+        set(list(r["id"] for r in init_sel if r["category"] == "stem")[:2])
+    )
+    assert len(bad_ids) == 4
+    long_rc = _make_non_repeating_think(5100)
+
+    def _backfill_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        txt = payload["messages"][-1]["content"]
+        pid = txt.split()[1]
+        ctk = payload.get("chat_template_kwargs") or {}
+        think_on = bool(ctk.get("enable_thinking", False))
+        if pid in bad_ids:
+            return 200, {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Late answer."},
+                }]
+            }
+        msg: dict[str, Any] = {"role": "assistant", "content": f"Clean final answer for {pid}."}
+        if think_on:
+            msg["reasoning_content"] = f"Brief check for {pid}."
+        return 200, {"choices": [{"finish_reason": "stop", "message": msg}]}
+
+    out_gz = tmp_path / "bf_out.jsonl.gz"
+    rep_p = tmp_path / "bf_rep.json"
+    with _MockOpenAIServer(_backfill_handler) as srv:
+        summ = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-bf16",
+            out_path=out_gz,
+            prompts_path=prompts_p,
+            count=12,
+            concurrency=4,
+            external_anchor=0.0,
+            seed=7,
+            report_json=rep_p,
+        )
+        assert summ["wrote_output"] is True
+        assert summ["accepted"] == 12
+        assert summ["rejections"] == {"think_too_long": 4}
+        assert summ["backfills_attempted"] == 4
+        assert summ["backfills_accepted"] == 4
+        assert summ["attempts"] == 16
+        assert summ["natural_eos_count"] == 16
+        assert summ["natural_eos_rate"] == pytest.approx(1.0)
+        assert summ["eos_gate_passed"] is True
+        # Exact domain counts AND exact low/off thinking-mode split preserved!
+        assert {k: v["count"] for k, v in summ["domains"].items()} == {"code": 6, "stem": 6}
+        assert summ["thinking_modes"] == {"low": 6, "off": 6}
+        assert set(summ["sub_domains"]["code"].keys()) == {"code_gen", "code_edit"}
+        assert set(summ["sub_domains"]["stem"].keys()) == {"stem_math", "stem_science"}
+
+        written = _read_jsonl_gz(out_gz)
+        assert len(written) == 12
+        assert all(r["id"] not in bad_ids for r in written)
+        assert len({r["id"] for r in written}) == 12
+
+        # Re-running with --resume on completed backfilled output MUST make 0 requests (100% idempotent!)
+        srv.requests.clear()
+        summ_resume = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-bf16",
+            out_path=out_gz,
+            prompts_path=prompts_p,
+            count=12,
+            concurrency=4,
+            external_anchor=0.0,
+            seed=7,
+            resume=True,
+        )
+        assert len(srv.requests) == 0
+        assert summ_resume["resumed"] == 12
+        assert summ_resume["accepted"] == 12
+        assert [r["id"] for r in _read_jsonl_gz(out_gz)] == [r["id"] for r in written]
+
+    # Bounded termination when EVERY reply is rejected (cap = min(len(spares), max(10, q)))
+    p20 = tmp_path / "p20.jsonl"
+    p20.write_text(
+        "\n".join(
+            json.dumps({"id": f"c_{i:02d}", "category": "chat", "messages": [{"role": "user", "content": f"Q{i}"}]})
+            for i in range(20)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _always_too_long(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        return 200, {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Answer."},
+            }]
+        }
+
+    with _MockOpenAIServer(_always_too_long) as srv:
+        summ_cap = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-bf16",
+            out_path=tmp_path / "cap_out.jsonl.gz",
+            prompts_path=p20,
+            count=4,
+            concurrency=2,
+            external_anchor=0.0,
+            seed=0,
+        )
+        # q=4, spares=16 -> backfill_cap = min(16, max(10, 4)) = 10 -> total attempts = 4 + 10 = 14!
+        assert summ_cap["accepted"] == 0
+        assert summ_cap["wrote_output"] is False
+        assert summ_cap["backfills_attempted"] == 10
+        assert summ_cap["attempts"] == 14
+        assert summ_cap["rejections"] == {"think_too_long": 14}
+        assert len(srv.requests) == 14
+
+
+def test_stratified_sub_domain_and_sub_lang_proportional_across_counts():
+    """Stratified (sub_domain, sub_lang) sampling preserves every V4 subdomain proportionally at
+    count=100, 300, 600, 1200, keeps selected/spares disjoint, and handles missing metadata cleanly."""
+    seeds = sc.load_prompt_seeds()
+    pool_by_cat_sd: dict[str, Counter[str]] = {}
+    for s in seeds:
+        pool_by_cat_sd.setdefault(s["category"], Counter())[s["sub_domain"]] += 1
+
+    for want_n in (100, 300, 600, 1200):
+        selected, spares_by_cat = sc.select_balanced_prompts_with_spares(seeds, want_n, seed=0)
+        assert len(selected) == want_n
+        sel_ids = {s["id"] for s in selected}
+        spare_ids = {s["id"] for lst in spares_by_cat.values() for s in lst}
+        assert not (sel_ids & spare_ids)
+        assert len(sel_ids) + len(spare_ids) == len(seeds)
+
+        # Every single V4 sub-domain present in the seed bank is represented proportionally (within <= 1 of float target)
+        for cat, pool_sds in pool_by_cat_sd.items():
+            cat_sel = [s for s in selected if s["category"] == cat]
+            q_cat = len(cat_sel)
+            tot_cat = sum(pool_sds.values())
+            sel_sds = Counter(s["sub_domain"] for s in cat_sel)
+            assert set(sel_sds.keys()) == set(pool_sds.keys()), (
+                f"count={want_n} cat={cat} missing sub_domains: {set(pool_sds) - set(sel_sds)}"
+            )
+            for sd, pool_n in pool_sds.items():
+                expected = float(q_cat) * float(pool_n) / float(tot_cat)
+                assert abs(sel_sds[sd] - expected) <= 1.0 + 1e-9, (
+                    f"count={want_n} {cat}/{sd}: got {sel_sds[sd]}, expected ~{expected:.2f}"
+                )
+
+        # Code & multilingual sub_lang balance preserved alongside sub_domain proportionality
+        code_sl = Counter(s["sub_lang"] for s in selected if s["category"] == "code")
+        assert len(code_sl) == 7 and (max(code_sl.values()) - min(code_sl.values())) <= 1
+        multi_sl = Counter(s["sub_lang"] for s in selected if s["category"] == "multilingual")
+        assert len(multi_sl) == 10
+        if want_n <= 600:
+            assert (max(multi_sl.values()) - min(multi_sl.values())) <= 1
+        else:
+            assert min(multi_sl.values()) >= 14
+
+    # Tiny sub-domain guaranteed >= 1 whenever q >= n_subdomains, plus graceful fallback with missing keys
+    tiny_pool = [
+        {"id": f"a_{i}", "category": "chat", "sub_domain": "big", "messages": [{"role": "user", "content": f"A{i}"}]}
+        for i in range(99)
+    ] + [
+        {"id": "tiny_0", "category": "chat", "sub_domain": "tiny", "messages": [{"role": "user", "content": "Tiny"}]}
+    ]
+    sel_tiny = sc.select_balanced_prompts(tiny_pool, 5, seed=0)
+    assert Counter(s["sub_domain"] for s in sel_tiny) == {"big": 4, "tiny": 1}
+
+    # Neither sub_domain nor sub_lang -> clean fallback
+    plain_pool = [
+        {"id": f"pl_{i}", "category": "general", "messages": [{"role": "user", "content": f"Plain {i}"}]}
+        for i in range(10)
+    ]
+    sel_pl, sp_pl = sc.select_balanced_prompts_with_spares(plain_pool, 4, seed=3)
+    assert len(sel_pl) == 4 and len(sp_pl["general"]) == 6
+    assert not ({s["id"] for s in sel_pl} & {s["id"] for s in sp_pl["general"]})
+
+    # Only sub_lang (no sub_domain) -> balanced round-robin fallback
+    lang_only = [
+        {"id": f"lo_{i}", "category": "code", "sub_lang": ("py", "rs", "go")[i % 3], "messages": [{"role": "user", "content": f"L{i}"}]}
+        for i in range(12)
+    ]
+    sel_lo, sp_lo = sc.select_balanced_prompts_with_spares(lang_only, 6, seed=1)
+    assert Counter(s["sub_lang"] for s in sel_lo) == {"py": 2, "rs": 2, "go": 2}
+    assert len(sp_lo["code"]) == 6
+
+
+def test_end_to_end_self_calib_v2_low_off_mix_backfill_and_ingest(tmp_path: Path):
+    """End-to-end mock HTTP server test feeding self_calib v2 output directly into fitq.text.ingest:
+    exact low:50/off:50 mix, oversized <think> rejected & backfilled so 0 cut-off <think> rows enter
+    output, exact 7-domain counts, and tools/tool_calls/reasoning_content preserved."""
+    from fitq.text.schema import CANONICAL_V4_DOMAINS
+
+    long_think = _make_non_repeating_think(5200)
+    short_think = _make_non_repeating_think(240)
+    seen_think_lock = threading.Lock()
+    think_calls = {"n": 0}
+
+    def _v2_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        ctk = payload.get("chat_template_kwargs") or {}
+        think_on = bool(ctk.get("enable_thinking", False))
+        if think_on:
+            assert payload.get("reasoning_effort") == "low"
+            with seen_think_lock:
+                think_calls["n"] += 1
+                n_call = think_calls["n"]
+            # First 4 thinking calls emit oversized reasoning (2 via reasoning_content, 2 via inline <think>)
+            if n_call in (1, 2):
+                return 200, {
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": long_think,
+                            "content": "Concise final answer after long reasoning.",
+                        },
+                    }]
+                }
+            if n_call in (3, 4):
+                return 200, {
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": f"<think>{long_think}</think>\nConcise final answer after long inline think.",
+                        },
+                    }]
+                }
+
+        tools = payload.get("tools")
+        if tools and payload["messages"][-1]["role"] == "user":
+            fn_name = tools[0]["function"]["name"]
+            msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_v2_1",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": json.dumps({"limit": 3})},
+                }],
+            }
+            if think_on:
+                msg["reasoning_content"] = short_think
+            return 200, {"choices": [{"finish_reason": "tool_calls", "message": msg}]}
+
+        body = (
+            "Detailed verified explanation covering invariants, boundary checks, concrete implementation "
+            "steps, complexity bounds, and deterministic validation output for calibration."
+        )
+        msg = {"role": "assistant", "content": body}
+        if think_on:
+            msg["reasoning_content"] = short_think
+        return 200, {"choices": [{"finish_reason": "stop", "message": msg}]}
+
+    out_gz = tmp_path / "self_calib_v2_e2e.jsonl.gz"
+    rep_p = tmp_path / "self_calib_v2_rep.json"
+
+    # count=100 gives exact even quotas? 20,16,15,14,13,12,10 -> let's use count=40 (8,6,6,6,5,5,4 -> low=21,off=19)
+    # Use explicit count=50 or count=40 and verify exact expected domain quotas & low/off only!
+    with _MockOpenAIServer(_v2_handler) as srv:
+        summ = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-bf16-moe",
+            out_path=out_gz,
+            count=40,
+            concurrency=4,
+            external_anchor=0.0,
+            seed=0,
+            report_json=rep_p,
+        )
+
+    assert summ["wrote_output"] is True
+    assert summ["accepted"] == 40
+    assert summ["rejections"] == {"think_too_long": 4}
+    assert summ["backfills_attempted"] == 4
+    assert summ["backfills_accepted"] == 4
+    assert set(summ["thinking_modes"].keys()) == {"low", "off"}
+    assert sum(summ["thinking_modes"].values()) == 40
+    assert set(summ["domains"].keys()) == set(CANONICAL_V4_DOMAINS)
+    assert set(summ["sub_domains"].keys()) == set(CANONICAL_V4_DOMAINS)
+
+    recs = _read_jsonl_gz(out_gz)
+    assert len(recs) == 40
+    for r in recs:
+        asst = r["messages"][-1]
+        t_ch, nt_ch = sc.split_think_and_target_chars(
+            asst.get("content", ""),
+            asst.get("reasoning_content"),
+            asst.get("tool_calls"),
+        )
+        assert t_ch <= sc.DEFAULT_MAX_THINK_CHARS, f"oversized think slipped into output: {t_ch}"
+        assert nt_ch > 0
+        assert "<think>" not in (asst.get("content") or "") or "</think>" in (asst.get("content") or "")
+
+    # Feed directly into fitq.text.ingest and verify 0 cut-off <think> rows & preserved tools/reasoning
+    tok = _IngestToolsTok()
+    ing = ingest.ingest_calibration_text(
+        [str(out_gz)],
+        tmp_path,
+        tmp_path / "v2_ingested",
+        rows=21,
+        seq_len=96,
+        domain_weights=ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS,
+        tokenizer=tok,
+    )
+    man = ing["manifest"]
+    assert man["rows"] == 21
+    assert set(man["categories"].keys()) == set(CANONICAL_V4_DOMAINS)
+    assert tok.tools_rendered >= 4
+    assert tok.thinking_enabled_calls >= 1
+
 
 
 
