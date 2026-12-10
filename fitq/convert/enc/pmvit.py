@@ -37,7 +37,8 @@ _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 def clear_workspaces() -> int:
     """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
-    (``hx_pmfast32``, ``hx_pmsplit``). Guarded with ``hasattr``; never builds or imports new extensions."""
+    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_q2_fused``). Guarded with ``hasattr``; never builds or imports
+    new extensions."""
     from fitq.convert.runtime import build as _build
 
     cleared = 0
@@ -235,6 +236,9 @@ def deferred_status(every: int = 32, *, allow_split_microbatch: bool = False, no
 PRUNE_RAW = True
 PRUNE_SY = False
 SYAV_FUSED_KERNEL = True
+# Multi-arch (sm >= 80) fused 2-pass + histogram top-K encoder for Q2 split-trellis code t3p5 (L=24, kS_c=6,
+# K in 512..2048, bit-identical states; retry tiles fall back cleanly to pmsplit.cu). False = pmsplit everywhere.
+Q2_FUSED_KERNEL = True
 # Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
 # re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
 SPOT_CALLS = 512
@@ -582,6 +586,48 @@ class PMCode:
         st[i], s1[i], s2[i] = st2, e1, e2
         return st, s1, s2
 
+    def q2_fused_ok(self, X, K=None) -> bool:
+        """pmsplit_q2_fused.cu runs this encode: any sm >= 80 CUDA GPU, Q2 split-trellis code (t3p5: L=24, kS_c=6)
+        on the fast plan with constrained end, K in 512..2048, and 8..64 steps in a multiple of 8. The plan
+        (`kernel_plan`) stays 'pmsplit': states are 0-bit identical, and retry tiles fall back to pmsplit.cu."""
+        K = K or self.keep
+        n = X.shape[1]
+        return (
+            Q2_FUSED_KERNEL
+            and self.is_split
+            and self.kernel != "generic"
+            and self.end == "constrained"
+            and bool(self.is_q2)
+            and self.L == 24
+            and self.kS_c == 6
+            and 512 <= K <= 2048
+            and 8 <= n <= 64
+            and n % 8 == 0
+            and X.is_cuda
+            and torch.cuda.get_device_capability(X.device)[0] >= 8
+        )
+
+    def _encode_q2_fused(self, X, K):
+        """Both tail-biting passes on pmsplit_q2_fused.cu -> (states, pass-1 status or None, pass-2 status or None).
+        Tiles handed back in `retry` (non-standard fv, non-finite or |x| > 1e15, non-convergence) run the exact two
+        pmsplit passes, which also report their status / KernelStatusError."""
+        X = self._x4(X)
+        B, h = X.shape[0], X.shape[1] // 2
+        st, retry = load("hx_pmsplit_q2_fused").encode_tiles(
+            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+        )
+        if not retry.numel():
+            return st, None, None
+        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        i = retry.long()
+        Xr = X[i].contiguous()
+        z = torch.zeros(i.numel(), dtype=torch.int32, device=X.device)
+        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), z, h, keep=K)
+        st2, e2 = self.forward(Xr, o, o, keep=K)
+        st[i], s1[i], s2[i] = st2, e1, e2
+        return st, s1, s2
+
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
         X = self._x4(X)
@@ -914,9 +960,11 @@ class PMCode:
             elif not bool(fin_x):
                 raise KernelStatusError(f"{self.name}: non-finite targets (NaN / inf) in this call")
         ks_step = self.kS_c if self.is_split else self.kS
+        if info is None and self.is_split and self.q2_fused_ok(X, keep):
+            st, s1, s2 = self._encode_q2_fused(X, keep or self.keep)
         # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
         # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!
-        if (
+        elif (
             self.is_split
             and X.is_cuda
             and X.shape[0] >= 256
@@ -978,11 +1026,12 @@ class PMCode:
                 st, s2 = self.forward_widen(X, o_in, keep=keep)
             else:
                 st, s2 = self.forward(X, o_in, o_in, keep=keep)
-        if ctx is not None:
-            ctx.record_enc(self.name, self.end, s1, s2)
-        elif bool((s1 | s2).any()):
-            _check_status(s1, f"{self.name} pass 1")
-            _check_status(s2, f"{self.name} pass 2 ({self.end})")
+        if s1 is not None:
+            if ctx is not None:
+                ctx.record_enc(self.name, self.end, s1, s2)
+            elif bool((s1 | s2).any()):
+                _check_status(s1, f"{self.name} pass 1")
+                _check_status(s2, f"{self.name} pass 2 ({self.end})")
         if info is not None:
             info.update(o=o, pass1=st1)
         return st
