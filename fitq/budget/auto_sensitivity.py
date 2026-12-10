@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -903,7 +904,11 @@ def run_auto_sensitivity(
             arch.read_pool = own_read_pool
         sched_info = arch_schedule_info(arch, n_layers=n_layers)
         sched, is_looped, has_history, apps_of = sched_info.sched, sched_info.is_looped, sched_info.has_history, sched_info.apps_of
-        raw_cache_cap = min(4 << 30, max(1 << 30, (8 << 30) // max(1, num_shards))) if is_looped else 0
+        avail_host_ram = _available_host_ram_bytes()
+        raw_cache_cap = (
+            min(32 << 30, max(1 << 30, int(max(0, avail_host_ram) * 0.20) // max(1, num_shards)))
+            if is_looped else 0
+        )
         prefetcher = _LayerPrefetcher(
             arch, dev=dev, raw_cache_cap_bytes=raw_cache_cap,
             priority_layers={l for l, apps in apps_of.items() if len(apps) > 1},
@@ -1044,7 +1049,7 @@ def run_auto_sensitivity(
                 )
             else:
                 live_slots = 2
-            ram_budget = max(512 << 20, min(4 << 30, stream_ram_cap_bytes))
+            ram_budget = max(512 << 20, stream_ram_cap_bytes // 2)
             max_rows_fit = max(row_bs, int(ram_budget // max(1, live_slots * row_bytes)))
             macro_bs = max(row_bs, (max_rows_fit // row_bs) * row_bs)
             for m0 in range(0, ex_B, macro_bs):
@@ -1128,10 +1133,27 @@ def run_auto_sensitivity(
             except ValueError as e:
                 raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
         else:
-            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(_available_host_ram_bytes(), num_shards)
-        hist_ram_cap_bytes = max(2 << 30, (8 << 30) // max(1, num_shards))
-        q_cache_cap_bytes = max(2 << 30, (16 << 30) // max(1, num_shards))
+            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(avail_host_ram, num_shards)
+        hist_ram_cap_bytes = max(2 << 30, stream_ram_cap_bytes // 2)
+        q_cache_cap_bytes = max(2 << 30, min(16 << 30, stream_ram_cap_bytes // 2))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
+        t_sweep0 = time.monotonic()
+        prog_tag = "clean" if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
+        last_prog_t = t_sweep0
+
+        def _maybe_log_progress(phase: str, done_i: int, total_i: int, extra: str = "") -> None:
+            nonlocal last_prog_t
+            now = time.monotonic()
+            if total_i <= 0 or (now - last_prog_t) < 30.0:
+                return
+            last_prog_t = now
+            pct = 100.0 * float(done_i) / float(total_i)
+            sfx = f", {extra}" if extra else ""
+            print(
+                f"[fitq auto_sensitivity] {prog_tag} {phase} {done_i}/{total_i} "
+                f"({pct:.0f}%, spill={streams.disk_count}{sfx}, {now - t_sweep0:.0f}s)",
+                file=sys.stderr, flush=True,
+            )
 
         def _qcache_key(pid: int, pt: str) -> int:
             return (pid << 1) | (1 if pt == "hi" else 0)
@@ -1487,7 +1509,7 @@ def run_auto_sensitivity(
                 layers_to_run, h_cur_cpu = list(range(n_layers)), h_embed_cpu
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     row_b_est = int(h_cur_cpu[0].numel()) * int(h_cur_cpu.element_size()) if (h_cur_cpu is not None and h_cur_cpu.shape[0] > 0) else 0
-                    if int(extra_route_ids.shape[0]) * row_b_est <= max(512 << 20, min(2 << 30, stream_ram_cap_bytes // 2)):
+                    if int(extra_route_ids.shape[0]) * row_b_est <= max(512 << 20, stream_ram_cap_bytes // 2):
                         h_extra_cpu = torch.cat([arch.embed(extra_route_ids[r0:min(int(extra_route_ids.shape[0]), r0 + row_bs)]).detach().cpu()
                                                  for r0 in range(0, int(extra_route_ids.shape[0]), row_bs)], dim=0)
                     else:
@@ -1510,7 +1532,7 @@ def run_auto_sensitivity(
                         h_cur_cpu, h_out_cpu = clean_reader.get_full(l), clean_reader.get_full(l + 1)
                     want_pin = dev.type == "cuda" and (clean_reader is not None or need_iso or need_direct_here or need_anchor_here)
                     h_cur_run = (h_cur_cpu.to(dev, dtype) if (want_pin and int(h_cur_cpu.numel()) * int(h_cur_cpu.element_size())
-                                 <= min(512 << 20, _vram_budget_bytes(dev, reserve_gib=4.0))) else h_cur_cpu)
+                                 <= min(2 << 30, _vram_budget_bytes(dev, reserve_gib=6.0))) else h_cur_cpu)
                     with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
                         if clean_reader is None:
                             h_out_cpu = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=need_clean_routes,
@@ -1532,6 +1554,7 @@ def run_auto_sensitivity(
                     h_cur_cpu = None if clean_reader is not None else h_out_cpu
                     del h_out_cpu
                 _free_mem(dev)
+                _maybe_log_progress("layer", pos_l + 1, len(layers_to_run), f"streams={len(fused_streams)}")
 
             del h_extra_cpu
             if clean_reader is None and defer_extra_routes and extra_route_ids is not None:
@@ -1565,6 +1588,7 @@ def run_auto_sensitivity(
                             clean_entries_written[str(app_idx + 1)] = _write_clean_bin(cache_path, f"h{app_idx + 1:03d}.bin", y_clean)
                         del y_clean, layer_mod
                     _free_mem(dev)
+                    _maybe_log_progress("clean_step", app_idx + 1, len(sched))
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     _run_extra_routing_pass(extra_route_ids, extra_route_domains)
             h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache(hist_store)
@@ -1599,6 +1623,7 @@ def run_auto_sensitivity(
                                      need_anchor_here=need_anchor_here, emit_stream=_emit_looped)
                     del layer_mod, y0_by_app
                 _free_mem(dev)
+                _maybe_log_progress("probe_layer", pos_v + 1, len(layers_to_visit), f"streams={len(looped_streams)}")
 
             if looped_streams:
                 _stream_slice = lambda slot, r0, r1: streams.get_slice(slot, r0, r1, drop_cache=True)  # noqa: E731
@@ -1646,6 +1671,7 @@ def run_auto_sensitivity(
                         for jk in [jk for jk in ov if last_use.get(int(jk), -1) <= app2]:
                             streams.pop(ov.pop(jk))
                     _free_mem(dev)
+                    _maybe_log_progress("prop_step", pos_a + 1, len(active_apps), f"active={len(active)}")
                 for s in looped_streams:
                     final_eval_items.append((
                         s["pt"], s["kind"], s["key"],
