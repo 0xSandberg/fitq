@@ -127,16 +127,16 @@ def _round_head_chunk(
     if head_choice is None or head_choice == "plain6":
         q = Plain8Quantizer("lm_head") if head_choice is None else Plain6Quantizer("lm_head")
         cap = _Capture(q, Wr.shape[0], Din)
-        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol)
+        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(torch.float16).cpu())
     elif head_chol is not None:
         q = head_choice.quantizer("lm_head")
         cap = _Capture(q, Wr.shape[0], Din)
-        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol)
+        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
         got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(torch.float16).cpu())
     else:
-        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head"))],
+        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head"), consume_w=True)],
                         damp=ctx.damp, lazy=ctx.lazy)["lm_head"]
         Q = r.Q
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32

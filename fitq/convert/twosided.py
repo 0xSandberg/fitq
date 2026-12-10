@@ -805,6 +805,7 @@ class Item:
     Hop: torch.Tensor | None = None
     group: str | None = None
     precomputed_in: tuple[torch.Tensor, ...] | None = None
+    consume_w: bool = False
 
 
 @dataclass
@@ -894,7 +895,7 @@ def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[s
             hp[id(it.H)] = (blocks, cols, it.H[ch][:, ch])
         blocks, cols, Hp = hp[id(it.H)]
         perm[it.name] = (blocks, cols)
-        pit.append(replace(it, W=it.W[:, cols.to(it.W.device)], H=Hp, precomputed_in=None))
+        pit.append(replace(it, W=it.W[:, cols.to(it.W.device)], H=Hp, precomputed_in=None, consume_w=True))
     del hp
     out = _round_storage_order(pit, damp, lazy, log)
     del pit
@@ -994,14 +995,30 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     res: dict[str, Result] = {}
     for b in batches:
         t0 = time.time()
-        jobs, caps = [], []
+        jobs, caps, job_inplace = [], [], []
         for u in b:
-            W = u[0].W if len(u) == 1 else torch.cat([it.W for it in u])
+            if len(u) == 1:
+                W = u[0].W
+                can_inplace = bool(u[0].consume_w)
+            else:
+                W = torch.cat([it.W for it in u])
+                can_inplace = True
             caps.append(_Capture(u[0].q, *W.shape))
             jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+            job_inplace.append(can_inplace)
+        # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
+        if len(jobs) > 1:
+            ptr_counts: dict[int, int] = {}
+            for jW, _, _, _ in jobs:
+                p = jW.data_ptr()
+                ptr_counts[p] = ptr_counts.get(p, 0) + 1
+            job_inplace = [
+                flag and ptr_counts.get(jW.data_ptr(), 0) == 1
+                for flag, (jW, _, _, _) in zip(job_inplace, jobs)
+            ]
         if len(jobs) == 1:
             W, H, q, what = jobs[0]
-            Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what)]
+            Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, inplace=job_inplace[0])]
         else:
             cls = type(jobs[0][2])
             cap_of = {id(c.q): c for c in caps}
@@ -1012,7 +1029,7 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                     cap_of[id(q)].record(wb, col)
                 return outs
 
-            Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+            Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
         dt = time.time() - t0
         ntot = sum(j[0].numel() for j in jobs)
         for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):

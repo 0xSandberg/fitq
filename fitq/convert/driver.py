@@ -277,6 +277,7 @@ def main(argv=None):
         settings=st,
         offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk,
+        tap_chunk=a.tap_chunk,
     )
     arch.offload_log = log
     if a.read_threads < 0:
