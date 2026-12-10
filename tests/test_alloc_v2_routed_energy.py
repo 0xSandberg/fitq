@@ -365,8 +365,8 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
         "routed_energy": {"gate_up": re_gu, "down": re_dn, "counts": rc},
     }))
 
-    # 1. Direct _evaluate_per_expert_option enforces t3 floor at target_mean=3.0 (even with allow_lowbit=True -> None!)
-    #    while gently splitting < 3.0 layers (target_mean=2.5 under allow_lowbit=True) within [2.0, 3.5] with +0 B!
+    # 1. Direct _evaluate_per_expert_option splits cleanly at target_mean=3.0 and 2.5 under allow_lowbit=True
+    #    within [2.0, 6.0] with exact +0 B budget conservation (<= 4 distinct codes)!
     u_ex = next(u for u in info["units"] if u.is_expert)
     rc_loaded = automap._load_route_counts(sdir_v2)
     re_loaded = automap._load_routed_energy(sdir_v2)
@@ -374,7 +374,12 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
     opt_3_lb1 = automap._evaluate_per_expert_option(
         u_ex, "3", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=True,
     )
-    assert opt_3_lb1 is None, "target_mean=3.0 must enforce t3 floor (zero t2/t2p5 leakage even with allow_lowbit=True)"
+    assert opt_3_lb1 is not None
+    ws_3 = opt_3_lb1["widths"]
+    assert 2 <= len(set(ws_3)) <= 4
+    assert all(2.0 - 1e-9 <= WIDTH_BITS[w] <= 6.0 + 1e-9 for w in ws_3)
+    assert sum(WIDTH_BITS[w] for w in ws_3) == pytest.approx(3.0 * E, abs=1e-9)
+    assert WIDTH_BITS[ws_3[0]] > WIDTH_BITS[ws_3[-1]]
 
     opt_25_lb1 = automap._evaluate_per_expert_option(
         u_ex, "2.5", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=True,
@@ -382,18 +387,18 @@ def test_automap_no_3bit_cliff_exact_budget_role_mses_and_backward_compat(tmp_pa
     assert opt_25_lb1 is not None
     ws_25 = opt_25_lb1["widths"]
     assert len(set(ws_25)) >= 2 and len(set(ws_25)) <= 4
-    assert all(2.0 - 1e-9 <= WIDTH_BITS[w] <= 3.5 + 1e-9 for w in ws_25)
+    assert all(2.0 - 1e-9 <= WIDTH_BITS[w] <= 6.0 + 1e-9 for w in ws_25)
     assert sum(WIDTH_BITS[w] for w in ws_25) == pytest.approx(2.5 * E, abs=1e-9)
     assert WIDTH_BITS[ws_25[0]] > WIDTH_BITS[ws_25[-1]]
 
-    # 2. Direct _evaluate_per_expert_option at fractional mean 3.25 splits within [3.0, 4.0] with ZERO <3b!
+    # 2. Direct _evaluate_per_expert_option at fractional mean 3.25 under allow_lowbit=False splits within [3.0, 6.0] with ZERO <3b!
     opt_325_lb0 = automap._evaluate_per_expert_option(
         u_ex, "3.25", E, 2, rc_loaded, routed_energy=re_loaded, allow_lowbit=False,
     )
     assert opt_325_lb0 is not None
     ws_325 = opt_325_lb0["widths"]
     assert len(set(ws_325)) >= 2 and len(set(ws_325)) <= 4
-    assert all(3.0 - 1e-9 <= WIDTH_BITS[w] <= 4.25 + 1e-9 for w in ws_325)
+    assert all(3.0 - 1e-9 <= WIDTH_BITS[w] <= 6.0 + 1e-9 for w in ws_325)
     assert sum(WIDTH_BITS[w] for w in ws_325) == pytest.approx(3.25 * E, abs=1e-9)
 
     # 3. End-to-end automap.generate at bpw=2.85 (allow_lowbit=True) AND bpw=3.20 (BOTH allow_lowbit=False & True)
@@ -530,7 +535,8 @@ def test_per_expert_l2_domain_symmetry_t3_floor_and_max_bits_bound():
     eh_ratio = eh_l2[0] / eh_l2[1]
     assert 1.8 <= eh_ratio <= 2.35, f"expected L2 e_hit ratio ~2.0, got {eh_ratio:.3f}"
 
-    # Extreme 1000x weight skew: verify t3 floor on target_mean >= 3.0 AND max_bits = target_mean + 1.0 ceiling!
+    # Extreme 1000x weight skew: verify unclamped [2.0, 6.0] under allow_lowbit=True (freeing super-experts to t5/t6)
+    # AND strict [3.0, 6.0] floor under allow_lowbit=False (zero <3b leakage)!
     dummy_u = automap.AllocUnit("L0.experts.gate_up", 0, "experts", ("model.layers.0.mlp.experts.gate_up",), E * 64, E * 8, 1.0, is_expert=True)
     rc_extreme = {"dom": {0: [100000.0, 50000.0] + [1.0] * (E - 2)}}
     re_extreme = {
@@ -538,39 +544,46 @@ def test_per_expert_l2_domain_symmetry_t3_floor_and_max_bits_bound():
         "counts": rc_extreme,
     }
 
-    # 1) target_mean=3.0 MUST refuse lowbit drop (zero t2/t2p5 even when allow_lowbit=True)
+    # 1) target_mean=3.0 under allow_lowbit=False MUST refuse lowbit drop; under allow_lowbit=True splits cleanly!
     assert automap._evaluate_per_expert_option(
-        dummy_u, "3", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+        dummy_u, "3", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=False,
     ) is None
-
-    # 2) target_mean=3.25: floor=3.0 (zero <3b), ceiling=4.25 (max allowed width is 4.0 -> zero t5/t6!)
-    opt_325 = automap._evaluate_per_expert_option(
-        dummy_u, "3.25", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
+    opt_3 = automap._evaluate_per_expert_option(
+        dummy_u, "3", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
     )
-    assert opt_325 is not None
-    ws_325 = [WIDTH_BITS[w] for w in opt_325["widths"]]
-    assert min(ws_325) >= 3.0 - 1e-9, f"3.25 dropped below t3 floor: {ws_325}"
-    assert max(ws_325) <= 4.25 + 1e-9, f"3.25 exceeded target_mean + 1.0 ceiling: {ws_325}"
-    assert sum(ws_325) == pytest.approx(3.25 * E, abs=1e-9)
+    assert opt_3 is not None
+    ws_3 = [WIDTH_BITS[w] for w in opt_3["widths"]]
+    assert min(ws_3) >= 2.0 - 1e-9 and max(ws_3) <= 6.0 + 1e-9
+    assert max(ws_3) >= 4.0 - 1e-9, f"unclamped 3.0 failed to promote extreme super-expert: {ws_3}"
+    assert sum(ws_3) == pytest.approx(3.0 * E, abs=1e-9)
 
-    # 3) target_mean=4.0: min_bits=3.5, max_bits=5.0 -> never emits t3 or t6!
+    # 2) target_mean=3.25 under allow_lowbit=False: strictly >= 3.0 (zero <3b), uncapped ceiling up to t6!
+    opt_325_lb0 = automap._evaluate_per_expert_option(
+        dummy_u, "3.25", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=False,
+    )
+    assert opt_325_lb0 is not None
+    ws_325_lb0 = [WIDTH_BITS[w] for w in opt_325_lb0["widths"]]
+    assert min(ws_325_lb0) >= 3.0 - 1e-9, f"allow_lowbit=False dropped below t3 floor: {ws_325_lb0}"
+    assert max(ws_325_lb0) <= 6.0 + 1e-9
+    assert sum(ws_325_lb0) == pytest.approx(3.25 * E, abs=1e-9)
+
+    # 3) target_mean=4.0 under allow_lowbit=True: uncapped ceiling allows super-experts to reach t5/t6!
     opt_4 = automap._evaluate_per_expert_option(
         dummy_u, "4", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
     )
     assert opt_4 is not None
     ws_4 = [WIDTH_BITS[w] for w in opt_4["widths"]]
-    assert min(ws_4) >= 3.5 - 1e-9, f"4.0 dropped below target_mean - 0.5: {ws_4}"
-    assert max(ws_4) <= 5.0 + 1e-9, f"4.0 exceeded target_mean + 1.0 ceiling: {ws_4}"
+    assert min(ws_4) >= 2.0 - 1e-9 and max(ws_4) <= 6.0 + 1e-9
+    assert max(ws_4) >= 5.0 - 1e-9, f"unclamped 4.0 failed to promote super-expert to t5+: {ws_4}"
     assert sum(ws_4) == pytest.approx(4.0 * E, abs=1e-9)
 
-    # 4) target_mean=2.75 with allow_lowbit=True: min_bits=max(2.0, 2.25)=2.25 -> zero t2! max_bits=3.75 -> max 3.5!
+    # 4) target_mean=2.75 with allow_lowbit=True: full [2.0, 6.0] with exact byte conservation!
     opt_275 = automap._evaluate_per_expert_option(
         dummy_u, "2.75", E, 2, rc_extreme, routed_energy=re_extreme, allow_lowbit=True,
     )
     assert opt_275 is not None
     ws_275 = [WIDTH_BITS[w] for w in opt_275["widths"]]
-    assert min(ws_275) >= 2.5 - 1e-9, f"2.75 leaked t2 below target_mean - 0.5: {ws_275}"
-    assert max(ws_275) <= 3.75 + 1e-9, f"2.75 exceeded target_mean + 1.0 ceiling: {ws_275}"
+    assert min(ws_275) >= 2.0 - 1e-9 and max(ws_275) <= 6.0 + 1e-9
     assert sum(ws_275) == pytest.approx(2.75 * E, abs=1e-9)
 
 

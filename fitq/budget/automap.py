@@ -1243,9 +1243,9 @@ def _evaluate_per_expert_option(
         (falling back cleanly to legacy ``expert_err_vec`` on older sensitivity tables lacking ``routed_energy``)
       - Role-specific FITQ MSE curves from ``codes_fitq10.json`` (``experts_gate_up`` / ``experts_down``)
       - ``pe.solve_capped(..., max_codes=3 if prefer_speed else 4)``
-      - Bounded width window ``[max(floor_bits, target_mean - 0.5), target_mean + 1.0]`` where
-        ``floor_bits = 3.0`` for ``target_mean >= 3.0`` (never dropping ``3.0+`` layers below ``t3``) and
-        ``2.0`` for ``target_mean < 3.0`` under ``allow_lowbit=True``
+      - Unclamped width window ``[floor_bits, 6.0]`` where ``floor_bits = 2.0`` under
+        ``allow_lowbit=True`` and ``3.0`` under ``allow_lowbit=False`` (Dirichlet smoothing +
+        ``beta=0.5`` dampen cold-expert variance without disabling splits on ``2.5``/``3.0`` layers)
       - Exact byte-budget conservation (``sum_e WIDTH_BITS[w_e] == target_mean * n_experts``)
       - ``pe.w_equiv`` + ``pe.d_at`` effective per-expert damage and routing-weighted serving reads.
     """
@@ -1293,11 +1293,11 @@ def _evaluate_per_expert_option(
             weights_e = weights_e * ((np.maximum(ee, 1e-12) / ee_mean) ** float(beta))
             weights_e = weights_e / max(1e-12, float(weights_e.mean()))
 
-    # Bounded width window: 3.0+ layers never drop below t3; <3.0 layers under allow_lowbit may gently
-    # split down to max(2.0, target_mean - 0.5); ceiling capped at target_mean + 1.0 to avoid extreme skew.
-    floor_bits = 3.0 if target_mean >= 3.0 - 1e-9 else (2.0 if allow_lowbit else 3.0)
-    min_bits = max(floor_bits, target_mean - 0.5)
-    max_bits = target_mean + 1.0
+    # Unclamped per-expert width window: Dirichlet smoothing + beta=0.5 protect cold experts;
+    # allow_lowbit=False still strictly enforces the 3.0 bpw (t3) floor.
+    floor_bits = 2.0 if allow_lowbit else 3.0
+    min_bits = floor_bits
+    max_bits = 6.0
     cands = [
         w for w in _PEREXPERT_CAND_WIDTHS
         if min_bits - 1e-9 <= WIDTH_BITS[w] <= max_bits + 1e-9
