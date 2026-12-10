@@ -20,7 +20,7 @@ def test_public_scope_excludes_heal_bench_preflight_and_pmprune():
     assert not (pkg_root / "bench").exists()
     assert not (pkg_root / "convert" / "preflight").exists()
     assert not (pkg_root / "convert" / "enc" / "pmprune32.cu").exists()
-    assert set(KERNELS.keys()) == {"hx_pmvit", "hx_pmfast32", "hx_pmsplit"}
+    assert set(KERNELS.keys()) == {"hx_pmvit", "hx_pmfast32", "hx_pmsplit", "hx_pmsplit_q2_fused"}
 
 
 def test_cli_help_and_version():
