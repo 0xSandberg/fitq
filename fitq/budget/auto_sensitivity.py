@@ -805,6 +805,7 @@ class _ReadOnlyCleanStore:
         entries = meta.get("entries") or {}
         self._disk = {idx: self._parse_entry(entries.get(str(idx)), f"entry {idx}") for idx in range(len(want_sig["schedule"]) + 1)}
         self._final_norm = self._parse_entry(meta.get("final_norm"), "final_norm entry")
+        self._views: dict[int | str, torch.Tensor] = {}
         self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
         self.route_rows_used: int | None = int(meta["route_rows_used"]) if meta.get("route_rows_used") is not None else None
 
@@ -821,17 +822,30 @@ class _ReadOnlyCleanStore:
             raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: unsupported dtype {ent['dtype']!r}")
         return (fp, tuple(int(x) for x in ent["shape"]), dt, int(ent["row_bytes"]))
 
+    def _view(self, key: int | str, meta: tuple[Path, tuple[int, ...], torch.dtype, int]) -> torch.Tensor:
+        t = self._views.get(key)
+        if t is not None:
+            return t
+        fp, shape, dt, _row_b = meta
+        numel = math.prod(shape) if shape else 0
+        if numel == 0:
+            t = torch.empty(shape, dtype=dt)
+        else:
+            t = torch.from_file(str(fp), shared=False, size=numel, dtype=dt).reshape(shape)
+        self._views[key] = t
+        return t
+
     def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
-        return _read_raw_tensor_slice(self._disk[idx], r0, r1, drop_cache=False)
+        return self._view(idx, self._disk[idx])[r0:r1]
 
     def get_full(self, idx: int) -> torch.Tensor:
-        return self.get_slice(idx, 0, int(self._disk[idx][1][0]))
+        return self._view(idx, self._disk[idx])
 
     def get_final_norm(self) -> torch.Tensor:
-        return _read_raw_tensor_slice(self._final_norm, 0, int(self._final_norm[1][0]), drop_cache=False)
+        return self._view("final_norm", self._final_norm)
 
     def close(self) -> None:
-        pass
+        self._views.clear()
 
 
 # ---------------------------------------------------------------------------------------------------- main sweep
@@ -895,7 +909,7 @@ def run_auto_sensitivity(
     prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
 
     from fitq.convert.arch import load_arch
-    arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = None
+    arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = None
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk)
@@ -1742,6 +1756,8 @@ def run_auto_sensitivity(
             prefetcher.close()
         if hist_store is not None:
             hist_store.close()
+        if clean_reader is not None and clean_reader is not hist_store:
+            clean_reader.close()
         for d_rm in (spill_dir, hist_dir):
             if d_rm is not None and d_rm.exists():
                 shutil.rmtree(d_rm, ignore_errors=True)
