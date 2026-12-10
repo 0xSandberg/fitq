@@ -377,11 +377,18 @@ def _ldlq_steps(
     return Q
 
 
-def proxy_error(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> float:
-    """Relative Hessian-weighted error tr(dW H dW^T) / tr(W H W^T).
+def proxy_errors(
+    W: torch.Tensor,
+    Q: torch.Tensor,
+    H: torch.Tensor,
+    Ho: torch.Tensor | None = None,
+) -> tuple[float, float | None]:
+    """Compute relative one-sided ``proxy`` and optional two-sided ``proxy2`` sharing ``dW @ H`` and ``W @ H``.
 
-    Prescales operands by exact powers of two before forming quadratic sums in fp64 so
-    large-magnitude weights/Hessians cannot overflow fp32 into inf/inf = NaN.
+    Prescales operands by exact powers of two before forming quadratic sums in fp64 so large-magnitude
+    weights/Hessians cannot overflow fp32 into inf/inf = NaN. When ``Ho`` is provided (scale-invariant
+    original-basis output Hessian), orthogonal invariance guarantees ``tr(Ho dW H dW^T) / tr(Ho W H W^T)``
+    matches rotated-basis ``proxy2(V W U^T, V Q U^T, U H U^T, V Ho V^T)`` without storing rotated ``Ho``.
     """
     Wf = W.float()
     dW = Wf - Q.float()
@@ -389,16 +396,31 @@ def proxy_error(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> float:
     w_max = float(torch.maximum(Wf.abs().amax(), dW.abs().amax()).item())
     h_max = float(Hf.abs().amax().item())
     if w_max == 0.0 or h_max == 0.0:
-        return 0.0
+        return 0.0, (0.0 if Ho is not None else None)
     if not (math.isfinite(w_max) and math.isfinite(h_max)):
-        return float("nan")
+        return float("nan"), (float("nan") if Ho is not None else None)
     w_scale = math.ldexp(1.0, -math.frexp(w_max)[1])
     h_scale = math.ldexp(1.0, -math.frexp(h_max)[1])
     Ws = Wf * w_scale
     dWs = dW * w_scale
     Hs = Hf * h_scale
-    num = ((dWs @ Hs).double() * dWs.double()).sum()
-    den = ((Ws @ Hs).double() * Ws.double()).sum()
+    dWH = dWs @ Hs
+    WH = Ws @ Hs
+    num = (dWH.double() * dWs.double()).sum()
+    den = (WH.double() * Ws.double()).sum()
     if float(den.item()) <= 0.0:
-        return 0.0 if float(num.item()) <= 0.0 else float("inf")
-    return float((num / den).item())
+        p1 = 0.0 if float(num.item()) <= 0.0 else float("inf")
+    else:
+        p1 = float((num / den).item())
+    p2: float | None = None
+    if Ho is not None:
+        Hof = Ho.float()
+        num2 = (dWH.double() * (Hof @ dWs).double()).sum()
+        den2 = (WH.double() * (Hof @ Ws).double()).sum()
+        p2 = float((num2 / den2.clamp_min(1e-30)).item())
+    return p1, p2
+
+
+def proxy_error(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> float:
+    """Relative Hessian-weighted error tr(dW H dW^T) / tr(W H W^T)."""
+    return proxy_errors(W, Q, H, None)[0]

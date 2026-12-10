@@ -197,7 +197,7 @@ def main(argv=None):
     from fitq.format.codes import CodeChoice, default_code, resolve_effort
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
-    from fitq.convert.layer import LayerCtx, round_dense, round_experts, shared_down_hout_from_dense
+    from fitq.convert.layer import LayerCtx, plan_expert_tap_chunks, round_dense, round_experts, shared_down_hout_from_dense
     from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
     from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
@@ -1057,7 +1057,7 @@ def main(argv=None):
                 finally:
                     if blk is not None:
                         del blk
-                        free_cuda_mem(torch.device(dev))
+                        free_cuda_mem(torch.device(dev), min_free_gib=16.0)
             loaded = [torch.load(parts / f"{tg}.pt", weights_only=False) for tg in tags]
             records, stats, orig = assemble_dense_tasks(
                 man["order"], loaded, arch.layer_prefix(l), ctx, man.get("pstats_exact")
@@ -1072,7 +1072,8 @@ def main(argv=None):
             log(f"layer {l}: dense shards assembled ({len(tags)} shards)")
             return
         E = st.value(arch.tc, "num_experts")
-        keys = [f"e{e:04d}" for e in range(0, E, a.expert_chunk)]
+        tp_f = plan_expert_tap_chunks(E, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(l), st.experts_module)
+        keys = [k for _, _, ks in tp_f for k in ks]
         if all((parts / f"{k}.pt").exists() for k in keys + ["dense"]):
             # every part saved: only shapes are needed (round_experts loads the parts, no tap, no rounding)
             I = st.value(arch.tc, "expert_width")
@@ -1560,7 +1561,7 @@ def main(argv=None):
             del hooks, recd, layer, ex
             state.update(next=ai + 1, parity=1 - par)
             done = f"layer {l} application {ai}" if looped else f"layer {l}"
-        free_cuda_mem(torch.device(dev))
+        free_cuda_mem(torch.device(dev), min_free_gib=16.0)
         state["hout"] = hout_state()
         save_state()
         for _pl, _pl_last in assembled_this_step:

@@ -160,7 +160,7 @@ def _strip_argv_flags(
 
 
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, disk/cleanup flags) from plan_signature."""
+    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, --pipeline, disk/cleanup flags) from plan_signature."""
     ephemeral_offload = ("--offload-experts", "--offload-expert-chunk")
     name = stage.get("name")
     if name == "hout":
@@ -169,27 +169,28 @@ def _normalize_stage_for_signature(stage: dict) -> dict:
             "module": stage.get("module"),
             "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", *ephemeral_offload)),
         }
+    conv_val_strip = (*ephemeral_offload, "--pipeline") if name == "convert" else ephemeral_offload
     bool_strip = _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert" else ()
     out = {
         "name": name,
         "module": stage.get("module"),
-        "argv": _strip_argv_flags(list(stage.get("argv") or ()), ephemeral_offload, bool_strip),
+        "argv": _strip_argv_flags(list(stage.get("argv") or ()), conv_val_strip, bool_strip),
     }
     if "multi_gpu" in stage:
         mg = dict(stage["multi_gpu"])
         if isinstance(mg.get("lead"), dict) and "argv" in mg["lead"]:
-            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), ephemeral_offload, bool_strip)}
+            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), conv_val_strip, bool_strip)}
         if isinstance(mg.get("workers"), list):
             mg["workers"] = [
-                {**w, "argv": _strip_argv_flags(list(w["argv"]), ephemeral_offload, bool_strip)}
+                {**w, "argv": _strip_argv_flags(list(w["argv"]), conv_val_strip, bool_strip)}
                 if isinstance(w, dict) and "argv" in w else w
                 for w in mg["workers"]
             ]
         if isinstance(mg.get("clean_argv"), list):
-            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), ephemeral_offload, bool_strip)
+            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), conv_val_strip, bool_strip)
         if isinstance(mg.get("shards"), list):
             mg["shards"] = [
-                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), ephemeral_offload, bool_strip)}
+                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), conv_val_strip, bool_strip)}
                 if isinstance(sh, dict) and "argv" in sh else sh
                 for sh in mg["shards"]
             ]
@@ -448,6 +449,25 @@ def _build_hout_waves_plan(
 def _compute_moe_tap_chunk(n_experts: int, n_gpus: int) -> int:
     """R8: Optimal multi-GPU MoE ``--tap-chunk`` (multiple of 16, bounded to [16, 64])."""
     return max(16, min(64, ((int(n_experts) // max(1, 2 * int(n_gpus))) // 16) * 16))
+
+
+def _compute_moe_pipeline_depth(
+    n_gpus: int,
+    work_dir: Path,
+    *,
+    n_rows: int,
+    seq_len: int,
+    hidden_size: int,
+    free_bytes_override: int | None = None,
+) -> int:
+    """Multi-GPU MoE ``--pipeline`` depth: ``max(3, n_gpus)`` when scratch disk permits, else bounded cleanly >= 2."""
+    target = max(3, int(n_gpus))
+    free_b = _free_disk_bytes(work_dir) if free_bytes_override is None else int(free_bytes_override)
+    if free_b is None:
+        return target
+    per_layer_b = max(1, int(max(1, n_rows)) * int(max(1, seq_len)) * (int(max(1, hidden_size)) * 2 + 64))
+    max_by_disk = max(2, int(0.35 * free_b) // per_layer_b)
+    return max(2, min(target, max_by_disk))
 
 
 def _compute_calib_bs(seq_len: int) -> int:
@@ -912,7 +932,18 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             n_exp = int(info.get("n_experts") or 0)
             tap_extra = ["--tap-chunk", str(_compute_moe_tap_chunk(n_exp, len(gpus)))] if (is_moe and n_exp > 0) else []
             if is_moe and not is_looped:
-                mg_mode, lead_tail, work_tail = "moe_lead_workers", ["--pipeline", "2", "--lead-claim-idle-min", "0", "--lead-claim-grace-min", "0"], []
+                pipe_k = _compute_moe_pipeline_depth(
+                    len(gpus),
+                    conv_work,
+                    n_rows=eff_base_rows + eff_extra_cov,
+                    seq_len=eff_seq_len,
+                    hidden_size=int(info.get("hidden_size") or 4096),
+                )
+                mg_mode, lead_tail, work_tail = (
+                    "moe_lead_workers",
+                    ["--pipeline", str(pipe_k), "--lead-claim-idle-min", "0", "--lead-claim-grace-min", "0"],
+                    [],
+                )
             elif not is_looped:
                 mg_mode, lead_tail, work_tail = "dense_lead_workers", [], []
             else:
