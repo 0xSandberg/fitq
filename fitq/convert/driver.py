@@ -588,7 +588,8 @@ def main(argv=None):
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
                        "--device", dev, "--offload-experts", a.offload_experts] + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
-                       ["--model-settings", a.model_settings] if a.model_settings else [])
+                       ["--model-settings", a.model_settings] if a.model_settings else []) + (
+                       ["--width-map", str(a.width_map)] if a.width_map else [])
                 if a.budget_min is not None:
                     hout_argv += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
                 with clock.phase("statistics"):
