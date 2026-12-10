@@ -142,7 +142,7 @@ pip install -e ".[cuda]"
 *(For CPU-only planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
 
 > **Optional (hybrid linear-attention / DeltaNet / Mamba models):** Conversion works out of the box via PyTorch's reference fallback,
-> but installing fast Triton/CUDA kernels speeds up sensitivity and activation capture by `~5×–15×`:
+> but installing fast Triton/CUDA kernels significantly speeds up linear-attention/SSM layers during `H_out`, sensitivity probing, and activation capture:
 > `pip install flash-linear-attention causal-conv1d`
 
 ### 1. Plan size, VRAM, KV cache, and bit breakdown (no GPU needed)

@@ -444,8 +444,9 @@ def linear_attention_dependency_warning(st: Any = None, cfg_json: dict | None = 
     return (
         f"Advisory: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers, "
         f"and optional fast-kernel package(s) ({missing_str}) are not installed. "
-        f"Conversion still works via PyTorch's reference fallback, which is ~5x-15x slower during "
-        f"sensitivity probing and activation capture. For fast conversion, install: "
+        f"Conversion still works via PyTorch's reference fallback, which is significantly slower on "
+        f"linear-attention/SSM layers (especially during H_out backward passes, sensitivity probing, "
+        f"and activation capture). For faster conversion, install: "
         f"pip install flash-linear-attention causal-conv1d"
     )
 

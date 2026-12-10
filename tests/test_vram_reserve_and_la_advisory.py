@@ -215,7 +215,7 @@ def test_linear_attention_dependency_warning_fires_and_stays_silent(monkeypatch)
         assert "\n" not in w
         assert "flash-linear-attention" in w and "causal-conv1d" in w
         assert "pip install flash-linear-attention causal-conv1d" in w
-        assert "5x-15x" in w
+        assert "significantly slower" in w
 
     # Missing only fla -> warns
     _mock_specs(has_fla=False, has_cc1d=True)

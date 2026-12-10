@@ -58,6 +58,8 @@ pip install -e .
 
 > **First-run CUDA compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA trellis encoder kernels via `nvcc` + `ninja` and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
 
+> **Optional fast kernels for hybrid linear-attention / DeltaNet / Mamba models:** Conversion works out of the box via PyTorch's reference fallback, but installing `pip install flash-linear-attention causal-conv1d` significantly speeds up linear-attention/SSM layers during `H_out` backward passes, sensitivity probing, and activation capture. (`fitq quantize` automatically checks for both and prints an advisory if either is missing.)
+
 ### Hardware Sizing Matrix
 
 | Model Class | Minimum GPU VRAM (`sm_80+`) | Host RAM | Fast Scratch Disk (`<out>.work`) | Multi-GPU Scaling |
