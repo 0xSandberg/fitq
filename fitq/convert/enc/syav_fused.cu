@@ -4,18 +4,18 @@
 // (t2: kS=8, t2p5: kS=10, t3: kS=12; L=32, V=4, phase period 4, shared K_T2 constant table).
 //
 // Strictly bit-identical (0 ULP, identical tie-break order) to pmfast32.cu / pm_viterbi.cu:
-//   - Fuses both tail-biting passes into one persistent-grid CUDA launch (Pass 1 with exact free-start
-//     step t=0 and L2-resident anc[K] ping-pong overlap propagation, zero Pass-1 backtrack writes; Pass 2
-//     with exact start=end=overlap and fused deterministic closure on the trailing 1-symbol steps).
-//   - Keeps the beam unsorted and buckets beam states by the low (16 - kS) group bits (with M-tier
-//     sub-ordering for t2p5/t3) so runs share byte-0+1 evaluation and prune via exact FMA lower bounds
-//     before touching lanes 2+3.
-//   - Predicts pruning thresholds via 1D per-lane histogram convolutions (64 bins) and selects top-K
-//     survivors via exact 256-bin histogram refinement + single-warp bitonic sort.
-//   - Zero ABI device-call stack spills (all helpers inlined; select_beam streams buf from SMEM).
-//   - Tiles that cannot be completed on the fast path (non-standard constants, non-finite or |x| > 1e15
-//     targets, or non-convergent threshold search) are returned by index so the caller encodes and
-//     status-checks them via pmfast32.cu with zero silent fallback.
+//   - Fuses both tail-biting passes asynchronously on one CUDA stream (zero host cudaStreamSynchronize):
+//     Pass 1 with exact free-start step t=0 and L2-resident anc[K] ping-pong overlap propagation (zero
+//     Pass-1 backtrack writes); Pass 2 with exact start=end=overlap, fused deterministic closure on the
+//     trailing 1-symbol steps, and optional fused fp32 decode output.
+//   - Buckets beam states by the low (16 - kS) group bits with fine M-tier sub-ordering (16 tiers for t3,
+//     8 tiers for t2p5) so runs share byte-0+1 evaluation and prune via directed-rounding FMA lower bounds
+//     before touching lanes 2+3, with warp-aggregated hit emission.
+//   - Predicts pruning thresholds via parallel 1D 64-bin histogram convolutions and selects top-K survivors
+//     via exact 256-bin histogram refinement + single-warp bitonic sort.
+//   - Tiles with |x| > 1e15 or rare non-convergent search are handled on-stream by syav_retry_kern using
+//     exact 256-bin radix selection; non-finite targets report status = -999999 and non-standard fv
+//     reports status = 1 (zero silent fallback).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -103,6 +103,8 @@ struct SyAvFusedArgs {
   uint32_t M1;
   float K256;
   float u256;
+  float centre;
+  float unit;
   float tmul;
   int is_std_fv;
 };
@@ -111,8 +113,11 @@ struct KernelIO {
   const float* X;
   uint32_t* bt_pool;
   int64_t* states_out;
+  float* dec_out;
+  int* status_out;
   int* tile_ctr;
-  int* hdr;        // [0] = number of tiles handed back to pmfast32.cu
+  int* retry_ctr;
+  int* hdr;        // [0] = number of tiles queued for on-stream syav_retry_kern
   int* retry_idx;  // their tile indices
   int B, n, K, persistent;
 };
@@ -120,8 +125,7 @@ struct KernelIO {
 struct alignas(16) Fixed {
   float e0s[256];               // 1024 B: sorted lane-0 exact error e0(ro[pos])
   float e0lb_chunk[128];        //  512 B: chunk lower bound for eval_hits
-  int hist[NBIN];               // 1024 B: histogram / predict_T H0..H3
-  int ccur[NBIN];               // 1024 B: run-bin offsets / predict_T HM,H01,H23,P
+  int hist[NBIN];               // 1024 B: histogram / predict_T H0..H3 & Q
   uint8_t ro[256];              //  256 B: sorted byte-0 residues
   unsigned long long wbest[32]; //  256 B: warp reduction scratch (up to 32 warps)
   uint32_t dm_u[4];             //   16 B: atomicMin targets for dm1..dm3
@@ -133,12 +137,11 @@ struct alignas(16) Fixed {
   int Kcur, cnt, next, ndrop;
   int eb, prev_acc, ecur, flag;
   int m_eb, nsup, besti, o_state;
-  int fail, tile_b;
+  int fail, tile_b, bad_nf, pad0;
   float Mspan;
   unsigned umax_sel;
   unsigned umin, umax, umin_sel, ub;
   unsigned long long cut;
-  unsigned long long pad2;
 };
 
 static_assert((sizeof(Fixed) & 15) == 0, "Fixed must be 16-byte aligned");
@@ -159,11 +162,11 @@ struct Lay {
   static constexpr int CL_BITS = 16 - KS;
   static constexpr uint32_t CL_MASK = (1u << CL_BITS) - 1u;
   static constexpr int N_CL = 1 << CL_BITS;
-  // M-tier sub-bucketing inside each cl run (keeps same cl adjacent, orders states low-M to high-M):
+  // Fine M-tier sub-bucketing inside each cl run (keeps same cl adjacent, orders states low-M to high-M):
   //   t2 (N_CL=256): 0 tier bits (256 bins)
-  //   t2p5 (N_CL=64): 2 tier bits (256 bins)
-  //   t3 (N_CL=16): 2 tier bits (64 bins)
-  static constexpr int TIER_BITS = (KS == 8) ? 0 : 2;
+  //   t2p5 (N_CL=64): 3 tier bits (512 bins, 8 fine M-tiers)
+  //   t3 (N_CL=16): 4 tier bits (256 bins, 16 fine M-tiers)
+  static constexpr int TIER_BITS = (KS == 12) ? 4 : ((KS == 10) ? 3 : 0);
   static constexpr int N_TIERS = 1 << TIER_BITS;
   static constexpr int N_PERM_BINS = N_CL << TIER_BITS;
   static constexpr int NW = NT / 32;
@@ -193,6 +196,7 @@ struct Lay {
   static constexpr int total = (u_eval > u_hhead) ? u_eval : u_hhead;
   static_assert(o_ring - o_head >= BUF * 2, "head must fit BUF u16s for dedup nxt");
   static_assert(o_lst_e - o_head >= BUF * 4, "head+ring+perm must fit BUF u32s for select_beam sel_u");
+  static_assert(total - o_lst_e >= 512 * 4, "lst_e region must fit 512-bin ccur / predict_T scratch");
 
   static __device__ __forceinline__ Fixed* F() { return reinterpret_cast<Fixed*>(g_smem); }
   static __device__ __forceinline__ float* xs() { return reinterpret_cast<float*>(g_smem + o_xs); }
@@ -204,6 +208,7 @@ struct Lay {
   static __device__ __forceinline__ uint16_t* perm() { return reinterpret_cast<uint16_t*>(g_smem + o_perm); }
   static __device__ __forceinline__ float* lst_e() { return reinterpret_cast<float*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ sym_t* lst_s() { return reinterpret_cast<sym_t*>(g_smem + o_lst_s); }
+  static __device__ __forceinline__ int* ccur() { return reinterpret_cast<int*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ int* hhead() { return reinterpret_cast<int*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ uint16_t* nxt() { return reinterpret_cast<uint16_t*>(g_smem + o_head); }
 
@@ -326,10 +331,11 @@ __device__ __forceinline__ float warp_min(float v) {
   return v;
 }
 
-__device__ __forceinline__ void scan_hist256(Fixed* const F, int need, int lane) {
+__device__ __forceinline__ void scan_hist256_raw(
+    const int* __restrict__ h, int need, int lane, int& out_eb, int& out_prev, int& out_meb) {
   int acc = 0, ebl = NBIN - 1, prev = 0, meb = 0;
   for (int b0 = 0; b0 < NBIN; b0 += 32) {
-    const int hv = F->hist[b0 + lane];
+    const int hv = h[b0 + lane];
     int inc = hv;
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -346,6 +352,14 @@ __device__ __forceinline__ void scan_hist256(Fixed* const F, int need, int lane)
     }
     acc += __shfl_sync(FULL, inc, 31);
   }
+  out_eb = ebl;
+  out_prev = prev;
+  out_meb = meb;
+}
+
+__device__ __forceinline__ void scan_hist256(Fixed* const F, int need, int lane) {
+  int ebl, prev, meb;
+  scan_hist256_raw(F->hist, need, lane, ebl, prev, meb);
   if (lane == 0) {
     F->eb = ebl;
     F->prev_acc = prev;
@@ -364,7 +378,8 @@ __device__ __forceinline__ void prepare_step(
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const float x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
 
-  if (tid < L::N_PERM_BINS) F->ccur[tid] = 0;
+  int* const ccur = L::ccur();
+  for (int i = tid; i < L::N_PERM_BINS; i += NT) ccur[i] = 0;
   if (tid < 3) F->dm_u[tid] = 0x7F800000u;
   __syncthreads();
 
@@ -396,7 +411,7 @@ __device__ __forceinline__ void prepare_step(
           const int mt = min(L::N_TIERS - 1, max(0, (int)((L::bM()[j] - Mmin_cur) * inv_m)));
           bin = (bin << L::TIER_BITS) | mt;
         }
-        atomicAdd(&F->ccur[bin], 1);
+        atomicAdd(&ccur[bin], 1);
       }
     }
   }
@@ -469,19 +484,19 @@ __device__ __forceinline__ void prepare_step(
     int acc = 0;
     for (int b0 = 0; b0 < L::N_PERM_BINS; b0 += 32) {
       const int idx = b0 + lane;
-      const int cc = (idx < L::N_PERM_BINS) ? F->ccur[idx] : 0;
+      const int cc = (idx < L::N_PERM_BINS) ? ccur[idx] : 0;
       int inc = cc;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
         const int y = __shfl_up_sync(FULL, inc, off);
         if (lane >= off) inc += y;
       }
-      if (idx < L::N_PERM_BINS) F->ccur[idx] = acc + (inc - cc);
+      if (idx < L::N_PERM_BINS) ccur[idx] = acc + (inc - cc);
       acc += __shfl_sync(FULL, inc, 31);
     }
     if constexpr (KS == 12) {
       __syncwarp(FULL);
-      if (lane < 16) F->cl_off[lane] = F->ccur[lane << L::TIER_BITS];
+      if (lane < 16) F->cl_off[lane] = ccur[lane << L::TIER_BITS];
       if (lane == 16) F->cl_off[16] = Kcur;
     }
   }
@@ -498,7 +513,7 @@ __device__ __forceinline__ void prepare_step(
             const int mt = min(L::N_TIERS - 1, max(0, (int)((L::bM()[j] - Mmin_cur) * inv_m)));
             bin = (bin << L::TIER_BITS) | mt;
           }
-          const int pos = atomicAdd(&F->ccur[bin], 1);
+          const int pos = atomicAdd(&ccur[bin], 1);
           L::perm()[pos] = (uint16_t)j;
         }
       }
@@ -507,7 +522,7 @@ __device__ __forceinline__ void prepare_step(
   }
 }
 
-// 1D 64-bin histogram convolution threshold predictor for SyAv (normal steps & free first step).
+// Parallel 1D 64-bin histogram convolution threshold predictor for SyAv (normal steps & free first step).
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, bool FREE0>
 __device__ __forceinline__ void predict_T(
     const SyAvFusedArgs& a, int Kcur, float target, int ph, int cbits, uint32_t cmask, uint32_t cval,
@@ -521,10 +536,10 @@ __device__ __forceinline__ void predict_T(
   int* const H1 = F->hist + 64;
   int* const H2 = F->hist + 128;
   int* const H3 = F->hist + 192;
-  int* const HM = F->ccur + 0;
-  float* const H01 = reinterpret_cast<float*>(F->ccur + 64);
-  float* const H23 = reinterpret_cast<float*>(F->ccur + 128);
-  float* const P = reinterpret_cast<float*>(F->ccur + 192);
+  int* const HM = L::ccur() + 0;
+  float* const H01 = reinterpret_cast<float*>(L::ccur() + 64);
+  float* const H23 = reinterpret_cast<float*>(L::ccur() + 128);
+  float* const P = reinterpret_cast<float*>(L::ccur() + 192);
 
   const float em0 = F->em0;
   const float em1 = F->dm1 * F->dm1;
@@ -814,17 +829,18 @@ __device__ __forceinline__ void eval_hits(
   int nsup = 0;
 
   if constexpr (KS == 12) {
-    // t3 (N_CL=16, N_CH=128): stripe the 128 chunks across 8 parallel tasks per cl bin (128 tasks total).
-    // Every (state, symbol) pair is evaluated for byte-1 ONCE with full 16..32-warp load balance!
-    constexpr int N_STRIPE = 8;
+    // t3 (N_CL=16, N_CH=128): stripe chunks across 8 parallel tasks per cl bin (16 for NT=1024).
+    constexpr int N_STRIPE = (NT >= 1024) ? 16 : 8;
+    constexpr int STRIPE_SH = (N_STRIPE == 16) ? 4 : 3;
+    constexpr int STRIPE_MASK = N_STRIPE - 1;
     constexpr int N_TASKS = 16 * N_STRIPE;
     while (true) {
       int task = 0;
       if (lane == 0) task = atomicAdd(&F->next, 1);
       task = __shfl_sync(FULL, task, 0);
       if (task >= N_TASKS) break;
-      const int cl = task >> 3;
-      const int stripe = task & 7;
+      const int cl = task >> STRIPE_SH;
+      const int stripe = task & STRIPE_MASK;
       if (cbits == 8 && stripe != 0) continue;
       const int s0 = F->cl_off[cl];
       const int s1 = F->cl_off[cl + 1];
@@ -921,6 +937,7 @@ __device__ __forceinline__ void eval_hits(
             const uint32_t gb = __shfl_sync(FULL, g, src);
             const uint32_t hiCp = (gb << KS) * Cp;
             const float Mb = __shfl_sync(FULL, M, src);
+            const float e01_cap = __fsub_ru(T, __fadd_rd(Mb, __fadd_rd(__fmul_rd(dm2, dm2), __fmul_rd(dm3, dm3))));
             const uint32_t jb = __shfl_sync(FULL, j, src);
             const uint32_t rg = __shfl_sync(FULL, rgj, src);
             const bool run_mates = mate && __any_sync(FULL, rg != jb);
@@ -938,10 +955,7 @@ __device__ __forceinline__ void eval_hits(
                 const int eic = v_[k] ? ei : 0;
                 s_[k] = (uint32_t)my_s[eic];
                 e01_[k] = my_e[eic];
-                if (v_[k]) {
-                  const float lb1 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_[k]));
-                  v_[k] = (Mb + lb1 < T);
-                }
+                if (v_[k]) v_[k] = (e01_[k] <= e01_cap);
                 any_live = any_live || v_[k];
               }
               if (!__any_sync(FULL, any_live)) continue;
@@ -992,11 +1006,17 @@ __device__ __forceinline__ void eval_hits(
                       nsup += __popc(hm0) - __popc(__ballot_sync(FULL, hit));
                     }
                   }
-                  if (hit) {
-                    const int idx = atomicAdd(&F->cnt, 1);
-                    if (idx < BUF) {
-                      L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
-                                      (unsigned long long)((jb << KS) | s);
+                  const unsigned hm = __ballot_sync(FULL, hit);
+                  if (hm) {
+                    int bw = 0;
+                    if (lane == 0) bw = atomicAdd(&F->cnt, __popc(hm));
+                    bw = __shfl_sync(FULL, bw, 0);
+                    if (hit) {
+                      const int idx = bw + __popc(hm & below);
+                      if (idx < BUF) {
+                        L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                                        (unsigned long long)((jb << KS) | s);
+                      }
                     }
                   }
                 }
@@ -1100,6 +1120,10 @@ __device__ __forceinline__ void eval_hits(
           const uint32_t gb = __shfl_sync(FULL, g, src);
           const uint32_t hiCp = (gb << KS) * Cp;
           const float Mb = __shfl_sync(FULL, M, src);
+          float e01_cap = QINF;
+          if constexpr (L::TIER_BITS > 0) {
+            e01_cap = __fsub_ru(T, __fadd_rd(Mb, __fadd_rd(__fmul_rd(dm2, dm2), __fmul_rd(dm3, dm3))));
+          }
           const uint32_t jb = __shfl_sync(FULL, j, src);
           const uint32_t rg = __shfl_sync(FULL, rgj, src);
           const bool run_mates = mate && __any_sync(FULL, rg != jb);
@@ -1118,10 +1142,7 @@ __device__ __forceinline__ void eval_hits(
               s_[k] = (uint32_t)my_s[eic];
               e01_[k] = my_e[eic];
               if constexpr (L::TIER_BITS > 0) {
-                if (v_[k]) {
-                  const float lb1 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_[k]));
-                  v_[k] = (Mb + lb1 < T);
-                }
+                if (v_[k]) v_[k] = (e01_[k] <= e01_cap);
               }
               any_live = any_live || v_[k];
             }
@@ -1180,11 +1201,27 @@ __device__ __forceinline__ void eval_hits(
                     nsup += __popc(hm0) - __popc(__ballot_sync(FULL, hit));
                   }
                 }
-                if (hit) {
-                  const int idx = atomicAdd(&F->cnt, 1);
-                  if (idx < BUF) {
-                    L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
-                                    (unsigned long long)((jb << KS) | s);
+                if constexpr (KS == 8) {
+                  if (hit) {
+                    const int idx = atomicAdd(&F->cnt, 1);
+                    if (idx < BUF) {
+                      L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                                      (unsigned long long)((jb << KS) | s);
+                    }
+                  }
+                } else {
+                  const unsigned hm = __ballot_sync(FULL, hit);
+                  if (hm) {
+                    int bw = 0;
+                    if (lane == 0) bw = atomicAdd(&F->cnt, __popc(hm));
+                    bw = __shfl_sync(FULL, bw, 0);
+                    if (hit) {
+                      const int idx = bw + __popc(hm & below);
+                      if (idx < BUF) {
+                        L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                                        (unsigned long long)((jb << KS) | s);
+                      }
+                    }
                   }
                 }
               }
@@ -1873,25 +1910,35 @@ __device__ __forceinline__ void encode_one_tile(
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const int n = io.n, K = io.K;
 
-  int bad_x = 0;
+  int bad_x = 0, bad_nf = 0;
   const int n4 = n * 4;
   const int n4_u = (n4 + NT - 1) & ~(NT - 1);
   for (int i = tid; i < n4_u; i += NT) {
     if (i < n4) {
       const float xv = io.X[(size_t)b * (size_t)n4 + i];
       L::xs()[i] = xv;
-      if (!(fabsf(xv) <= X_LIMIT)) bad_x = 1;
+      if (!isfinite(xv)) bad_nf = 1;
+      else if (!(fabsf(xv) <= X_LIMIT)) bad_x = 1;
     }
   }
   if (tid == 0) {
     F->o_state = 0;
     F->flag = 0;
+    F->bad_nf = 0;
   }
   __syncthreads();
   __syncwarp(FULL);
+  bad_nf = __reduce_or_sync(FULL, bad_nf);
   bad_x = __reduce_or_sync(FULL, bad_x);
-  if (lane == 0 && bad_x) atomicOr(&F->flag, bad_x);
+  if (lane == 0) {
+    if (bad_nf) atomicOr(&F->bad_nf, 1);
+    if (bad_x) atomicOr(&F->flag, 1);
+  }
   __syncthreads();
+  if (F->bad_nf) {
+    if (tid == 0) io.status_out[b] = -999999;
+    return;
+  }
   if (F->flag) {
     if (tid == 0) io.retry_idx[atomicAdd(&io.hdr[0], 1)] = b;
     return;
@@ -2083,8 +2130,16 @@ __device__ __forceinline__ void encode_one_tile(
   for (int t = tid; t < n_u; t += NT) {
     if (t < n) {
       const uint32_t prev = (t == 0) ? g_end : us[t - 1];
-      io.states_out[(size_t)b * (size_t)n + (size_t)t] =
-          (int64_t)((prev << KS) | (us[t] & L::SYM_MASK));
+      const uint32_t st32 = (prev << KS) | (us[t] & L::SYM_MASK);
+      io.states_out[(size_t)b * (size_t)n + (size_t)t] = (int64_t)st32;
+      if (io.dec_out != nullptr) {
+        const uint32_t w = syav_word(st32 * a.K0[t & 3], a.M1);
+        float* const dst = io.dec_out + ((size_t)b * (size_t)n + (size_t)t) * 4;
+        dst[0] = ((float)(w & 0xFFu) - a.centre) * a.unit;
+        dst[1] = ((float)((w >> 8) & 0xFFu) - a.centre) * a.unit;
+        dst[2] = ((float)((w >> 16) & 0xFFu) - a.centre) * a.unit;
+        dst[3] = ((float)(w >> 24) - a.centre) * a.unit;
+      }
     }
   }
 }
@@ -2113,6 +2168,514 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) syav_fused_kern(
   }
 }
 
+// ----------------------------------------------------------------------------------------- on-stream exact radix retry kernel
+template <int KS>
+struct RetrySmem {
+  static constexpr int KM = 2048;
+  static constexpr int LG = 32 - KS;
+  static constexpr int LB = LG - KS;
+  static constexpr uint32_t MASK_G = (1u << LG) - 1u;
+  static constexpr uint32_t MASK_B = (1u << LB) - 1u;
+  static constexpr uint32_t SYM_MASK = (1u << KS) - 1u;
+  static constexpr int HB = 11;
+
+  float xs[NMAX * 4];
+  uint32_t bG[KM];
+  float bM[KM];
+  uint32_t outG[KM];
+  float outM[KM];
+  uint32_t outBt[KM];
+  int head[KM];
+  uint16_t ring[KM];
+  int hist[NBIN];
+  unsigned long long wbest[8];
+  CloseKey wclose[8];
+  uint32_t us[NMAX];
+  uint16_t syms[NMAX];
+  int tile_b, Kcur, cnt_fin, eb, prev_acc, m_eb, o_state, besti, fail;
+  unsigned umin, umax, ub;
+};
+
+template <int KS>
+__global__ void __launch_bounds__(256, 1) syav_retry_kern(
+    const __grid_constant__ SyAvFusedArgs a,
+    const __grid_constant__ KernelIO io) {
+  if (io.hdr[0] == 0) return;
+  using R = RetrySmem<KS>;
+  constexpr int NT = 256;
+  constexpr int NW = 8;
+  constexpr int N_CLOSE = (KS == 8) ? 3 : ((KS == 10) ? 2 : 1);
+  R* const S = reinterpret_cast<R*>(g_smem);
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  const int n = io.n, K = io.K, h = n / 2, t0 = n - N_CLOSE;
+  uint32_t* const bt_tile = io.bt_pool + (size_t)blockIdx.x * (size_t)n * (size_t)K;
+  uint32_t* const anc0 = bt_tile;
+  uint32_t* const anc1 = bt_tile + K;
+
+  while (true) {
+    __syncthreads();
+    if (tid == 0) {
+      const int ri = atomicAdd(io.retry_ctr, 1);
+      S->tile_b = (ri < io.hdr[0]) ? io.retry_idx[ri] : -1;
+    }
+    __syncthreads();
+    const int b = S->tile_b;
+    if (b < 0) break;
+
+    const int n4 = n * 4;
+    const int n4_u = (n4 + NT - 1) & ~(NT - 1);
+    for (int i = tid; i < n4_u; i += NT) {
+      if (i < n4) S->xs[i] = io.X[(size_t)b * (size_t)n4 + i];
+    }
+    if (tid == 0) { S->o_state = 0; S->fail = 0; }
+    __syncthreads();
+
+    bool tile_failed = false;
+    for (int pass = 0; pass < 2 && !tile_failed; pass++) {
+      const bool is_pass2 = (pass != 0);
+      const int n_loop = is_pass2 ? t0 : n;
+      const int shift = is_pass2 ? 0 : (n - h);
+      const uint32_t g_end = (uint32_t)S->o_state & R::MASK_G;
+
+      if (tid == 0) {
+        if (is_pass2) { S->bG[0] = g_end; S->bM[0] = 0.0f; S->Kcur = 1; }
+        else { S->Kcur = 0; }
+      }
+      __syncthreads();
+
+      for (int t = 0; t < n_loop; t++) {
+        const int ph = t & 3;
+        const uint32_t Cp = a.K0[ph];
+        const bool free0 = (!is_pass2) && (t == 0);
+        const int Kcur = S->Kcur;
+        int tx = t + shift;
+        if (tx >= n) tx -= n;
+        const float x0 = S->xs[4 * tx + 0], x1 = S->xs[4 * tx + 1];
+        const float x2 = S->xs[4 * tx + 2], x3 = S->xs[4 * tx + 3];
+
+        int cbits = 0;
+        uint32_t cmask = 0u, cval = 0u;
+        if (is_pass2) {
+          const int dd = n - 1 - t;
+          const int cb = R::LG - dd * KS;
+          if (dd >= 1 && cb > 0) {
+            cbits = cb;
+            cmask = (1u << cb) - 1u;
+            cval = (g_end >> (dd * KS)) & cmask;
+          }
+        }
+
+        if (!free0) {
+          for (int hh = tid; hh < R::KM; hh += NT) S->head[hh] = -1;
+          __syncthreads();
+          const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+          for (int j = tid; j < Kcur_u; j += NT) {
+            if (j < Kcur) {
+              const uint32_t bk = S->bG[j] & R::MASK_B;
+              S->ring[j] = (uint16_t)atomicExch(&S->head[(int)((bk * 0x9E3779B1u) >> (32 - R::HB))], j);
+            }
+          }
+          __syncthreads();
+          uint16_t rj[8];
+          #pragma unroll
+          for (int r = 0; r < 8; r++) {
+            const int j = r * NT + tid;
+            uint32_t out_j = (uint32_t)j;
+            if (j < Kcur) {
+              const uint32_t bk = S->bG[j] & R::MASK_B;
+              uint32_t pn = (uint32_t)S->ring[j];
+              while (pn != 0xFFFFu) {
+                if ((S->bG[pn] & R::MASK_B) == bk) { out_j = pn; break; }
+                pn = (uint32_t)S->ring[pn];
+              }
+              if (out_j == (uint32_t)j) {
+                pn = (uint32_t)S->head[(int)((bk * 0x9E3779B1u) >> (32 - R::HB))];
+                while (pn != (uint32_t)j) {
+                  if ((S->bG[pn] & R::MASK_B) == bk) { out_j = pn; break; }
+                  pn = (uint32_t)S->ring[pn];
+                }
+              }
+            }
+            rj[r] = (uint16_t)out_j;
+          }
+          __syncthreads();
+          #pragma unroll
+          for (int r = 0; r < 8; r++) {
+            const int j = r * NT + tid;
+            if (j < Kcur) S->ring[j] = rj[r];
+          }
+          __syncthreads();
+        }
+
+        auto is_winner = [&](uint32_t j, uint32_t gj, float Mj, uint32_t s, float cost) __attribute__((always_inline)) -> bool {
+          uint32_t m = (uint32_t)S->ring[j];
+          const uint32_t mb_bits = __float_as_uint(Mj);
+          while (m != j) {
+            const uint32_t gm = S->bG[m];
+            const float Mm = S->bM[m];
+            const float cm = Mm + err4m(syav_word(((gm << KS) | s) * Cp, a.M1), x0, x1, x2, x3, a.K256, a.u256);
+            if (cm < cost || (cm == cost && (__float_as_uint(Mm) < mb_bits ||
+                                             (__float_as_uint(Mm) == mb_bits && gm < gj)))) {
+              return false;
+            }
+            m = (uint32_t)S->ring[m];
+          }
+          return true;
+        };
+
+        // mode 0: count finite + min/max cost; mode 1: 256-bin cost histogram in [c_lo, c_lo + (256<<sh));
+        // mode 2: 256-bin u histogram for cu==c_lo in [u_lo, u_lo + (256<<sh)); mode 3: emit <= (c_lo, u_lo).
+        auto scan_radix = [&](int mode, uint32_t c_lo, uint32_t u_lo, int sh) {
+          __syncthreads();
+          if (mode == 1 || mode == 2) S->hist[tid] = 0;
+          if (tid == 0) {
+            S->cnt_fin = 0;
+            if (mode == 0) {
+              S->umin = 0x7F800000u;
+              S->umax = 0u;
+            }
+          }
+          __syncthreads();
+          int l_fin = 0;
+          uint32_t l_min = 0x7F800000u, l_max = 0u;
+          const uint32_t c_hi = (mode == 1 && sh < 24) ? (c_lo + (256u << sh) - 1u) : 0x7F7FFFFFu;
+          if (free0) {
+            constexpr uint32_t NG = 1u << R::LG;
+            for (uint32_t u = (uint32_t)tid; u < NG; u += NT) {
+              const float cst = err4m(syav_word(u * Cp, a.M1), x0, x1, x2, x3, a.K256, a.u256);
+              const uint32_t cu = __float_as_uint(cst);
+              if (cu < 0x7F800000u) {
+                if (mode == 0) {
+                  l_fin++;
+                  l_min = min(l_min, cu);
+                  l_max = max(l_max, cu);
+                } else if (mode == 1) {
+                  if (cu >= c_lo && cu <= c_hi) {
+                    const uint32_t bi = (cu - c_lo) >> sh;
+                    if (bi < (uint32_t)NBIN) atomicAdd(&S->hist[(int)bi], 1);
+                  }
+                } else if (mode == 2) {
+                  if (cu == c_lo && u >= u_lo) {
+                    const uint32_t bi = (u - u_lo) >> sh;
+                    if (bi < (uint32_t)NBIN) atomicAdd(&S->hist[(int)bi], 1);
+                  }
+                } else {
+                  if (cu < c_lo || (cu == c_lo && u <= u_lo)) {
+                    const int pos = atomicAdd(&S->cnt_fin, 1);
+                    if (pos < K) { S->outG[pos] = u; S->outM[pos] = cst; S->outBt[pos] = u; }
+                  }
+                }
+              }
+            }
+          } else {
+            const uint32_t n_valid = 1u << (KS - cbits);
+            const uint64_t total = (uint64_t)Kcur * (uint64_t)n_valid;
+            const uint64_t total_u = (total + NT - 1) & ~((uint64_t)NT - 1);
+            for (uint64_t idx = (uint64_t)tid; idx < total_u; idx += NT) {
+              if (idx < total) {
+                const uint32_t j = (uint32_t)(idx / n_valid);
+                const uint32_t si = (uint32_t)(idx - (uint64_t)j * n_valid);
+                const uint32_t s = (cbits == 0) ? si : ((si << cbits) | cval);
+                const uint32_t gj = S->bG[j];
+                const float Mj = S->bM[j];
+                const float cst = Mj + err4m(syav_word(((gj << KS) | s) * Cp, a.M1), x0, x1, x2, x3, a.K256, a.u256);
+                const uint32_t cu = __float_as_uint(cst);
+                if (cu < 0x7F800000u) {
+                  bool need_chk = (mode == 0);
+                  if (mode == 1) need_chk = (cu >= c_lo && cu <= c_hi);
+                  else if (mode == 2) need_chk = (cu == c_lo);
+                  else if (mode == 3) need_chk = (cu <= c_lo);
+                  if (need_chk) {
+                    const uint32_t u = ((gj & R::MASK_B) << KS) | s;
+                    bool pass_u = true;
+                    if (mode == 2) pass_u = (u >= u_lo && ((u - u_lo) >> sh) < (uint32_t)NBIN);
+                    else if (mode == 3) pass_u = (cu < c_lo || u <= u_lo);
+                    if (pass_u && is_winner(j, gj, Mj, s, cst)) {
+                      if (mode == 0) {
+                        l_fin++;
+                        l_min = min(l_min, cu);
+                        l_max = max(l_max, cu);
+                      } else if (mode == 1) {
+                        const uint32_t bi = (cu - c_lo) >> sh;
+                        if (bi < (uint32_t)NBIN) atomicAdd(&S->hist[(int)bi], 1);
+                      } else if (mode == 2) {
+                        atomicAdd(&S->hist[(int)((u - u_lo) >> sh)], 1);
+                      } else {
+                        const int pos = atomicAdd(&S->cnt_fin, 1);
+                        if (pos < K) { S->outG[pos] = u; S->outM[pos] = cst; S->outBt[pos] = (j << KS) | s; }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (mode == 0) {
+            __syncwarp(FULL);
+            l_fin = __reduce_add_sync(FULL, l_fin);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+              l_min = min(l_min, __shfl_xor_sync(FULL, l_min, off));
+              l_max = max(l_max, __shfl_xor_sync(FULL, l_max, off));
+            }
+            if (lane == 0) {
+              if (l_fin) atomicAdd(&S->cnt_fin, l_fin);
+              atomicMin(&S->umin, l_min);
+              atomicMax(&S->umax, l_max);
+            }
+          }
+          __syncthreads();
+        };
+
+        scan_radix(0, 0u, R::MASK_G, 0);
+        const int n_fin = S->cnt_fin;
+        if (n_fin <= 0) {
+          if (tid == 0) io.status_out[b] = -(t + 1);
+          tile_failed = true;
+          break;
+        }
+
+        uint32_t T_cut = 0x7F800000u;
+        uint32_t u_cut = R::MASK_G;
+        if (n_fin > K) {
+          uint32_t c_lo = S->umin;
+          const uint32_t c_max = S->umax;
+          int need = K;
+          int m_eb = n_fin;
+          if (c_max > c_lo) {
+            int sh = hist_shift(c_max - c_lo + 1u);
+            while (true) {
+              scan_radix(1, c_lo, 0u, sh);
+              if (wid == 0) {
+                int ebl, prev, meb;
+                scan_hist256_raw(S->hist, need, lane, ebl, prev, meb);
+                if (lane == 0) { S->eb = ebl; S->prev_acc = prev; S->m_eb = meb; }
+              }
+              __syncthreads();
+              c_lo += (uint32_t)S->eb << sh;
+              need -= S->prev_acc;
+              m_eb = S->m_eb;
+              if (sh == 0 || m_eb == need) break;
+              sh = (sh > 8) ? (sh - 8) : 0;
+            }
+            if (m_eb == need && sh > 0) {
+              T_cut = c_lo + ((1u << sh) - 1u);
+            } else {
+              T_cut = c_lo;
+            }
+          } else {
+            T_cut = c_lo;
+          }
+          if (m_eb > need) {
+            uint32_t u_lo = 0u;
+            int u_sh = (R::LG > 16) ? 16 : 8;
+            while (true) {
+              scan_radix(2, T_cut, u_lo, u_sh);
+              if (wid == 0) {
+                int ebl, prev, meb;
+                scan_hist256_raw(S->hist, need, lane, ebl, prev, meb);
+                if (lane == 0) { S->eb = ebl; S->prev_acc = prev; S->m_eb = meb; }
+              }
+              __syncthreads();
+              u_lo += (uint32_t)S->eb << u_sh;
+              need -= S->prev_acc;
+              m_eb = S->m_eb;
+              if (u_sh == 0 || m_eb == need) break;
+              u_sh = (u_sh > 8) ? (u_sh - 8) : 0;
+            }
+            u_cut = (u_sh > 0 && m_eb == need) ? (u_lo + ((1u << u_sh) - 1u)) : u_lo;
+          }
+        }
+
+        scan_radix(3, T_cut, u_cut, 0);
+        const int next_K = min(n_fin, K);
+        const int next_Ku = (next_K + NT - 1) & ~(NT - 1);
+        uint32_t* dst_ptr = nullptr;
+        const uint32_t* src_anc = nullptr;
+        int anc_mode = 0;
+        if (is_pass2) { anc_mode = 0; dst_ptr = bt_tile + (size_t)t * (size_t)K; }
+        else if (t < h - 1) { anc_mode = 1; }
+        else if (t == h - 1) { anc_mode = 2; dst_ptr = (t & 1) ? anc1 : anc0; }
+        else { anc_mode = 3; src_anc = ((t - 1) & 1) ? anc1 : anc0; dst_ptr = (t & 1) ? anc1 : anc0; }
+
+        for (int k = tid; k < next_Ku; k += NT) {
+          if (k < next_K) {
+            S->bG[k] = S->outG[k];
+            S->bM[k] = S->outM[k];
+            if (anc_mode == 0) dst_ptr[k] = S->outBt[k];
+            else if (anc_mode == 2) dst_ptr[k] = S->outG[k];
+            else if (anc_mode == 3) dst_ptr[k] = src_anc[S->outBt[k] >> KS];
+          }
+        }
+        if (tid == 0) S->Kcur = next_K;
+        __syncthreads();
+      }
+      if (tile_failed) break;
+
+      if (!is_pass2) {
+        const int Kcur = S->Kcur;
+        const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+        unsigned long long best = ~0ull;
+        for (int k = tid; k < Kcur_u; k += NT) {
+          if (k < Kcur) {
+            best = min(best, ((unsigned long long)__float_as_uint(S->bM[k]) << 32) | (unsigned long long)S->bG[k]);
+          }
+        }
+        __syncwarp(FULL);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(FULL, best, off));
+        if (lane == 0) S->wbest[wid] = best;
+        if (tid == 0) S->besti = -1;
+        __syncthreads();
+        if (wid == 0) {
+          best = (lane < NW) ? S->wbest[lane] : ~0ull;
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(FULL, best, off));
+          if (lane == 0) S->wbest[0] = best;
+        }
+        __syncthreads();
+        const unsigned long long best_cut = S->wbest[0];
+        const uint32_t gbest = (uint32_t)best_cut;
+        for (int k = tid; k < Kcur_u; k += NT) {
+          if (k < Kcur && S->bG[k] == gbest) S->besti = k;
+        }
+        __syncthreads();
+        if (tid == 0) {
+          if (best_cut >= 0x7F80000000000000ull || S->besti < 0) {
+            io.status_out[b] = -n;
+            S->fail = 1;
+          } else {
+            const uint32_t* const anc_final = (((n - 1) & 1) ? anc1 : anc0);
+            S->o_state = (int)anc_final[S->besti];
+          }
+        }
+        __syncthreads();
+        if (S->fail) { tile_failed = true; break; }
+      }
+    }
+    if (tile_failed) continue;
+
+    const uint32_t g_end = (uint32_t)S->o_state & R::MASK_G;
+    const int Kcur = S->Kcur;
+    const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+    CloseKey best{0x7F800000u, 0x7F800000u, 0xFFFFFFFFu, 0x7F800000u, 0xFFFFFFFFu, 0x7F800000u, 0xFFFFFFFFu, -1};
+    if constexpr (KS == 8) {
+      const uint32_t sf0 = (g_end >> 16) & 0xFFu, sf1 = (g_end >> 8) & 0xFFu, sf2 = g_end & 0xFFu;
+      const float* const xs0 = S->xs + 4 * t0;
+      for (int j = tid; j < Kcur_u; j += NT) {
+        if (j < Kcur) {
+          const uint32_t gj = S->bG[j];
+          const float mj = S->bM[j];
+          const uint32_t s0 = (gj << 8) | sf0, u0 = s0 & 0xFFFFFFu;
+          const float c0 = mj + err4m(syav_word(s0 * a.K0[1], a.M1), xs0[0], xs0[1], xs0[2], xs0[3], a.K256, a.u256);
+          const uint32_t s1 = (u0 << 8) | sf1, u1 = s1 & 0xFFFFFFu;
+          const float c1 = c0 + err4m(syav_word(s1 * a.K0[2], a.M1), xs0[4], xs0[5], xs0[6], xs0[7], a.K256, a.u256);
+          const uint32_t s2 = (u1 << 8) | sf2;
+          const float c2 = c1 + err4m(syav_word(s2 * a.K0[3], a.M1), xs0[8], xs0[9], xs0[10], xs0[11], a.K256, a.u256);
+          if (c2 < QINF) {
+            const CloseKey cand{__float_as_uint(c2), __float_as_uint(c1), u1,
+                                __float_as_uint(c0), u0, __float_as_uint(mj), gj, j};
+            if (close_better(cand, best)) best = cand;
+          }
+        }
+      }
+    } else if constexpr (KS == 10) {
+      const uint32_t sf1 = (g_end >> 10) & 0x3FFu, sf2 = g_end & 0x3FFu;
+      const float* const xs1 = S->xs + 4 * t0;
+      for (int j = tid; j < Kcur_u; j += NT) {
+        if (j < Kcur) {
+          const uint32_t gj = S->bG[j];
+          const float mj = S->bM[j];
+          const uint32_t s1 = (gj << 10) | sf1, u1 = s1 & 0x3FFFFFu;
+          const float c1 = mj + err4m(syav_word(s1 * a.K0[2], a.M1), xs1[0], xs1[1], xs1[2], xs1[3], a.K256, a.u256);
+          const uint32_t s2 = (u1 << 10) | sf2;
+          const float c2 = c1 + err4m(syav_word(s2 * a.K0[3], a.M1), xs1[4], xs1[5], xs1[6], xs1[7], a.K256, a.u256);
+          if (c2 < QINF) {
+            const CloseKey cand{__float_as_uint(c2), __float_as_uint(c1), u1, 0u, 0u, __float_as_uint(mj), gj, j};
+            if (close_better(cand, best)) best = cand;
+          }
+        }
+      }
+    } else {
+      const uint32_t sf2 = g_end & 0xFFFu;
+      const float* const xs2 = S->xs + 4 * t0;
+      for (int j = tid; j < Kcur_u; j += NT) {
+        if (j < Kcur) {
+          const uint32_t gj = S->bG[j];
+          const float mj = S->bM[j];
+          const uint32_t s2 = (gj << 12) | sf2;
+          const float c2 = mj + err4m(syav_word(s2 * a.K0[3], a.M1), xs2[0], xs2[1], xs2[2], xs2[3], a.K256, a.u256);
+          if (c2 < QINF) {
+            const CloseKey cand{__float_as_uint(c2), 0u, 0u, 0u, 0u, __float_as_uint(mj), gj, j};
+            if (close_better(cand, best)) best = cand;
+          }
+        }
+      }
+    }
+    __syncwarp(FULL);
+    best = warp_reduce_close(best);
+    if (lane == 0) S->wclose[wid] = best;
+    __syncthreads();
+    if (wid == 0) {
+      CloseKey wb{0x7F800000u, 0x7F800000u, 0xFFFFFFFFu, 0x7F800000u, 0xFFFFFFFFu, 0x7F800000u, 0xFFFFFFFFu, -1};
+      if (lane < NW) wb = S->wclose[lane];
+      wb = warp_reduce_close(wb);
+      if (lane == 0) { S->besti = wb.j; S->ub = wb.c2; }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      int j = S->besti;
+      if (S->ub >= 0x7F800000u || j < 0) {
+        io.status_out[b] = -n;
+        S->fail = 1;
+      } else {
+        if constexpr (KS == 8) {
+          S->syms[t0 + 0] = (uint16_t)((g_end >> 16) & 0xFFu);
+          S->syms[t0 + 1] = (uint16_t)((g_end >> 8) & 0xFFu);
+          S->syms[t0 + 2] = (uint16_t)(g_end & 0xFFu);
+        } else if constexpr (KS == 10) {
+          S->syms[t0 + 0] = (uint16_t)((g_end >> 10) & 0x3FFu);
+          S->syms[t0 + 1] = (uint16_t)(g_end & 0x3FFu);
+        } else {
+          S->syms[t0 + 0] = (uint16_t)(g_end & 0xFFFu);
+        }
+        for (int t = t0 - 1; t >= 0; t--) {
+          const uint32_t entry = bt_tile[(size_t)t * (size_t)K + j];
+          S->syms[t] = (uint16_t)(entry & R::SYM_MASK);
+          j = (int)(entry >> KS);
+        }
+        uint32_t g = g_end;
+        for (int t = 0; t < n; t++) {
+          g = ((g << KS) | (uint32_t)S->syms[t]) & R::MASK_G;
+          S->us[t] = g;
+        }
+        S->fail = 0;
+      }
+    }
+    __syncthreads();
+    if (S->fail) continue;
+
+    const int n_u = (n + NT - 1) & ~(NT - 1);
+    for (int t = tid; t < n_u; t += NT) {
+      if (t < n) {
+        const uint32_t prev = (t == 0) ? g_end : S->us[t - 1];
+        const uint32_t st32 = (prev << KS) | (S->us[t] & R::SYM_MASK);
+        io.states_out[(size_t)b * (size_t)n + (size_t)t] = (int64_t)st32;
+        if (io.dec_out != nullptr) {
+          const uint32_t w = syav_word(st32 * a.K0[t & 3], a.M1);
+          float* const dst = io.dec_out + ((size_t)b * (size_t)n + (size_t)t) * 4;
+          dst[0] = ((float)(w & 0xFFu) - a.centre) * a.unit;
+          dst[1] = ((float)((w >> 8) & 0xFFu) - a.centre) * a.unit;
+          dst[2] = ((float)((w >> 16) & 0xFFu) - a.centre) * a.unit;
+          dst[3] = ((float)(w >> 24) - a.centre) * a.unit;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // ----------------------------------------------------------------------------------------- host plumbing
 
 struct DevInfo {
@@ -2127,10 +2690,9 @@ struct BeamWorkspace {
   std::mutex mu;
   torch::Tensor bt;
   int64_t bt_cap = 0;
-  torch::Tensor meta;   // [4] int32: [0] = retry count, [2] = tile counter
+  torch::Tensor meta;   // [4] int32: [0] = retry_cnt, [1] = unused, [2] = tile_ctr, [3] = retry_ctr
   torch::Tensor retry;  // [retry_cap] int32
   int64_t retry_cap = 0;
-  int* h_hdr = nullptr; // pinned host [2] int32
 
   explicit BeamWorkspace(int device_idx) : dev(device_idx) {}
 
@@ -2138,21 +2700,11 @@ struct BeamWorkspace {
     try {
       if (dev >= 0) {
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
-        if (h_hdr) {
-          cudaError_t e = cudaFreeHost(h_hdr);
-          if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void)cudaGetLastError();
-          h_hdr = nullptr;
-        }
         bt.reset();
         meta.reset();
         retry.reset();
-      } else if (h_hdr) {
-        cudaError_t e = cudaFreeHost(h_hdr);
-        if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void)cudaGetLastError();
-        h_hdr = nullptr;
       }
     } catch (...) {
-      h_hdr = nullptr;
     }
   }
 
@@ -2161,13 +2713,6 @@ struct BeamWorkspace {
 
   void ensure(int64_t bt_elems, int64_t retry_need, const torch::Device& tdev) {
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(tdev);
-    if (!h_hdr) {
-      int* ptr = nullptr;
-      C10_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), 2 * sizeof(int), cudaHostAllocDefault));
-      ptr[0] = 0;
-      ptr[1] = 0;
-      h_hdr = ptr;
-    }
     if (!meta.defined()) {
       meta = torch::zeros({4}, opts_i32);
     }
@@ -2253,6 +2798,8 @@ static SyAvFusedArgs make_args(int64_t C0, int64_t C1, const at::Tensor& fv, dou
   const bool unit_ok = std::isfinite(unit) && (unit > 0.0);
   a.K256 = (float)(8388608.0 + (double)c256);
   a.u256 = (float)unit / 256.0f;
+  a.centre = (float)centre;
+  a.unit = (float)unit;
   a.tmul = tmul;
 
   int std_ok = (a6 == 1 && C2 == 0u && M2 == 0u && R5 == 0 && (rflag & ~0x11Fll) == 0 &&
@@ -2267,25 +2814,34 @@ static SyAvFusedArgs make_args(int64_t C0, int64_t C1, const at::Tensor& fv, dou
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int MIN_BLKS, int UNR>
 static void dispatch_one(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
-    const float* Xp, int B, int n, int K, const SyAvFusedArgs& a, int64_t* states_p) {
+    const float* Xp, int B, int n, int K, const SyAvFusedArgs& a,
+    int64_t* states_p, float* dec_p, int* status_p) {
   constexpr int smem = Lay<KS, KM, BUF_V, NT, CAP, HS>::total;
+  constexpr int retry_smem = (int)((sizeof(RetrySmem<KS>) + 15) & ~15);
   auto kern = syav_fused_kern<KS, KM, BUF_V, NT, CAP, HS, MIN_BLKS, UNR>;
+  auto rkern = syav_retry_kern<KS>;
   TORCH_CHECK(smem <= di.max_smem, "syav_fused: required SMEM ", smem, " exceeds opt-in limit ", di.max_smem);
+  TORCH_CHECK(retry_smem <= di.max_smem, "syav_fused: retry SMEM ", retry_smem, " exceeds opt-in limit ", di.max_smem);
   const int active_blks = configure_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
+  (void)configure_kernel(dev, reinterpret_cast<const void*>(rkern), retry_smem, 256);
+
   const int nres = std::max(1, di.sm_count * active_blks);
   const bool persistent = (B > nres);
   const int grid = persistent ? nres : B;
+  const int retry_grid = std::min(grid, std::min(B, std::max(1, di.sm_count)));
 
   ws.ensure((int64_t)grid * (int64_t)n * (int64_t)K, (int64_t)B, tdev);
-  ws.h_hdr[0] = 0;
 
   int* meta_p = ws.meta.data_ptr<int>();
-  C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 3 * sizeof(int), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
   KernelIO io{};
   io.X = Xp;
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
   io.states_out = states_p;
+  io.dec_out = dec_p;
+  io.status_out = status_p;
   io.tile_ctr = meta_p + 2;
+  io.retry_ctr = meta_p + 3;
   io.hdr = meta_p;
   io.retry_idx = ws.retry.data_ptr<int>();
   io.B = B;
@@ -2295,62 +2851,77 @@ static void dispatch_one(
 
   kern<<<grid, NT, smem, stream>>>(a, io);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  rkern<<<retry_grid, 256, retry_smem, stream>>>(a, io);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int KS>
 static void dispatch_ks(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
-    const float* Xp, int B, int n, int K, const SyAvFusedArgs& a, int64_t* states_p) {
+    const float* Xp, int B, int n, int K, const SyAvFusedArgs& a,
+    int64_t* states_p, float* dec_p, int* status_p) {
   if constexpr (KS == 12) {
-    // t3 (NBK=256) needs BUF>=2048 at K=512 to avoid mate thrashing; NT=1024 minimizes tail latency for small/medium B,
-    // while KM=512 + BUF=2048 + NT=256 fits 4 blk/SM on sm_80 for peak sustained throughput at large B.
     if (K <= 512) {
       if (B <= di.sm_count) {
-        dispatch_one<KS, 512, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 512, 2048, 1024, 96, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else if (B <= 3 * di.sm_count) {
+        dispatch_one<KS, 512, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       } else {
-        dispatch_one<KS, 512, 2048, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 512, 2048, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       }
     } else if (K <= 1024) {
       if (B <= di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       } else {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       }
-    } else {
-      dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-    }
-  } else if constexpr (KS == 10) {
-    if (K <= 512) {
-      if (B <= 2 * di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      } else {
-        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      }
-    } else if (K <= 1024) {
-      if (B <= di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      } else {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      }
-    } else {
-      dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-    }
-  } else {
-    if (K <= 512) {
-      if (B <= 2 * di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      } else {
-        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
-      }
-    } else if (K <= 1024) {
-      dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       if (B <= di.sm_count || !two_blk_fits) {
-        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       } else {
-        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p);
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      }
+    }
+  } else if constexpr (KS == 10) {
+    if (K <= 512) {
+      if (B <= 2 * di.sm_count) {
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else {
+        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      }
+    } else if (K <= 1024) {
+      if (B <= di.sm_count) {
+        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else {
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      }
+    } else {
+      constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
+      const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
+      if (B <= di.sm_count || !two_blk_fits) {
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else {
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      }
+    }
+  } else {
+    if (K <= 512) {
+      if (B <= 2 * di.sm_count) {
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else {
+        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      }
+    } else if (K <= 1024) {
+      dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+    } else {
+      constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
+      const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
+      if (B <= di.sm_count || !two_blk_fits) {
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      } else {
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
       }
     }
   }
@@ -2358,12 +2929,17 @@ static void dispatch_ks(
 
 }  // namespace
 
-// Tail-biting encode (both passes) of targets X [B, n, 4] (CUDA fp32; n a multiple of 8 in 8..64) for FITQ 1.0
-// SyAv codes (L = 32, kS in {8, 10, 12}, K in 1..2048). Returns {states [B, n] int64, retry [M] int32}:
-// tiles listed in `retry` must be encoded via pmfast32.cu (which also reports their status).
+// Asynchronous tail-biting encode (both passes, zero host cudaStreamSynchronize) of targets X [B, n, 4]
+// (CUDA fp32; n a multiple of 8 in 8..64) for FITQ 1.0 SyAv codes (L = 32, kS in {8, 10, 12}, K in 1..2048).
+// Optional `out_dec` ([B, n, 4] contiguous CUDA fp32) receives bit-exact decoded weights when provided.
+// Returns {states [B, n] int64, status [B] int32}:
+//   status[b] == 0: encoded successfully;
+//   status[b] == 1: non-standard fv constants (caller must route to pmfast32.cu);
+//   status[b] == -999999: non-finite targets (NaN / Inf);
+//   status[b] < 0: lost every finite candidate at step -status[b] - 1.
 std::vector<torch::Tensor> encode_tiles(
     torch::Tensor X, int64_t kS, int64_t K, int64_t C0, int64_t C1, torch::Tensor fv,
-    double centre, double unit) {
+    double centre, double unit, c10::optional<torch::Tensor> out_dec = c10::nullopt) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4 && X.size(0) > 0,
               "syav_fused: X must be a non-empty CUDA float32 [B, n, 4]");
   TORCH_CHECK(X.size(0) <= std::numeric_limits<int>::max(), "syav_fused: batch size exceeds int32 range");
@@ -2375,6 +2951,16 @@ std::vector<torch::Tensor> encode_tiles(
 
   const int B = static_cast<int>(X.size(0));
   const int n = static_cast<int>(X.size(1));
+  float* dec_p = nullptr;
+  if (out_dec.has_value() && out_dec->defined()) {
+    const auto& dec = *out_dec;
+    TORCH_CHECK(dec.is_cuda() && dec.dtype() == torch::kFloat32 && dec.is_contiguous() &&
+                    dec.dim() == 3 && dec.size(0) == B && dec.size(1) == n && dec.size(2) == 4 &&
+                    dec.device() == X.device(),
+                "syav_fused: out_dec must be contiguous CUDA float32 [B, n, 4] on X.device()");
+    dec_p = dec.data_ptr<float>();
+  }
+
   const at::cuda::OptionalCUDAGuard device_guard(X.device());
   const int dev = X.get_device();
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
@@ -2383,31 +2969,27 @@ std::vector<torch::Tensor> encode_tiles(
   auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
   auto states = torch::empty({B, n}, opts_i64);
 
-  const float tmul = (kS == 12) ? 1.28f : ((kS == 8) ? 1.22f : 1.30f);
+  const float tmul = (kS == 12) ? 1.26f : ((kS == 8) ? 1.22f : ((K >= 1024) ? 1.16f : 1.26f));
   const SyAvFusedArgs a = make_args(C0, C1, fv, centre, unit, tmul);
-  if (!a.is_std_fv) return {states, torch::arange(B, opts_i32)};
+  if (!a.is_std_fv) return {states, torch::ones({B}, opts_i32)};
 
+  auto status = torch::zeros({B}, opts_i32);
   const DevInfo di = get_dev_info(dev);
   auto ws = get_workspace(dev, stream);
   std::lock_guard<std::mutex> ws_lock(ws->mu);
   const float* Xp = Xc.data_ptr<float>();
   int64_t* states_p = states.data_ptr<int64_t>();
+  int* status_p = status.data_ptr<int>();
 
   if (kS == 8) {
-    dispatch_ks<8>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
+    dispatch_ks<8>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
   } else if (kS == 10) {
-    dispatch_ks<10>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
+    dispatch_ks<10>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
   } else {
-    dispatch_ks<12>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p);
+    dispatch_ks<12>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
   }
 
-  C10_CUDA_CHECK(cudaMemcpyAsync(ws->h_hdr, ws->meta.data_ptr<int>(), 2 * sizeof(int), cudaMemcpyDeviceToHost,
-                                 stream));
-  C10_CUDA_CHECK(cudaStreamSynchronize(stream));
-  const int retry_cnt = ws->h_hdr[0];
-  TORCH_CHECK(retry_cnt >= 0 && retry_cnt <= B, "syav_fused: invalid retry count ", retry_cnt, " for batch ", B);
-  if (retry_cnt == 0) return {states, torch::empty({0}, opts_i32)};
-  return {states, ws->retry.narrow(0, 0, retry_cnt).clone()};
+  return {states, status};
 }
 
 void clear_workspace() {
@@ -2420,6 +3002,10 @@ void clear_workspace() {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("encode_tiles", &encode_tiles, "FITQ 1.0 SyAv fused 2-pass beam Viterbi encoder");
+  m.def("encode_tiles", &encode_tiles,
+        py::arg("X"), py::arg("kS"), py::arg("K"), py::arg("C0"), py::arg("C1"),
+        py::arg("fv"), py::arg("centre"), py::arg("unit"),
+        py::arg("out_dec") = c10::nullopt,
+        "FITQ 1.0 SyAv fused 2-pass beam Viterbi encoder (asynchronous, optional fused out_dec)");
   m.def("clear_workspace", &clear_workspace, "Release persistent per-stream CUDA workspaces");
 }
