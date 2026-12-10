@@ -604,30 +604,20 @@ class PMCode:
         )
 
     def _encode_q2_fused(self, X, K):
-        """Both tail-biting passes on pmsplit_q2_fused.cu -> (states, pass-1 status or None, pass-2 status or None).
-        Tiles handed back in `retry` (non-standard fv, non-finite or |x| > 1e15, non-convergence) run the exact two
-        pmsplit passes, which also report their status / KernelStatusError."""
+        """Both tail-biting passes on pmsplit_q2_fused.cu -> (states, status, status).
+        Fully asynchronous (zero per-launch CPU-GPU sync): non-finite tiles set status[b] = -999999 in-kernel,
+        and any rare retry tiles (|x| > 1e15, non-convergence, non-standard fv) are resolved on-stream by the
+        conditional exact retry kernel."""
         X = self._x4(X)
-        B, h = X.shape[0], X.shape[1] // 2
-        st, retry = load("hx_pmsplit_q2_fused").encode_tiles(
+        st, status = load("hx_pmsplit_q2_fused").encode_tiles(
             X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
         )
-        if not retry.numel():
-            return st, None, None
-        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        i = retry.long()
-        Xr = X[i].contiguous()
-        z = torch.zeros(i.numel(), dtype=torch.int32, device=X.device)
-        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), z, h, keep=K)
-        st2, e2 = self.forward(Xr, o, o, keep=K)
-        st[i], s1[i], s2[i] = st2, e1, e2
-        return st, s1, s2
+        return st, status, status
 
     def sm12x_ok(self, X, K=None) -> bool:
         """pmsplit_sm12x.cu runs this encode: an sm_80+ card, a Q3 split code (L 32, kS_c 8) on the fast plan with
         the constrained end, keep in 512..2048 (K < 512 stays on pmsplit.cu), 8..64 steps in a multiple of 8. The plan
-        (`kernel_plan`) stays 'pmsplit': same states, and the tiles the kernel hands back are encoded by pmsplit."""
+        (`kernel_plan`) stays 'pmsplit': same states, and rare edge tiles resolve on-stream via exact retry."""
         K = K or self.keep
         n = X.shape[1]
         if not (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
@@ -638,24 +628,15 @@ class PMCode:
         return cap in SM12X_ARCHS or cap[0] >= 8
 
     def _encode_sm12x(self, X, K):
-        """Both tail-biting passes on pmsplit_sm12x.cu -> (states, pass-1 status or None, pass-2 status or None).
-        The tiles the kernel hands back (non-finite or huge targets, no converged threshold) run the two pmsplit
-        passes of `_encode`, which also sets their status."""
+        """Both tail-biting passes on pmsplit_sm12x.cu -> (states, status, status).
+        Fully asynchronous (zero per-launch CPU-GPU sync): non-finite tiles set status[b] = -999999 in-kernel,
+        and any rare retry tiles (|x| > 1e15, non-convergence, non-standard fv) are resolved on-stream by the
+        conditional exact retry kernel."""
         X = self._x4(X)
-        B, h = X.shape[0], X.shape[1] // 2
-        st, retry = load("hx_pmsplit_sm12x").encode_tiles(X, self.f_bits, self.sc, self.delta, K, self.fv,
-                                                          self.centre, self.unit)
-        if not retry.numel():
-            return st, None, None
-        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        i = retry.long()
-        Xr = X[i].contiguous()
-        z = torch.zeros(i.numel(), dtype=torch.int32, device=X.device)
-        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), z, h, keep=K)
-        st2, e2 = self.forward(Xr, o, o, keep=K)
-        st[i], s1[i], s2[i] = st2, e1, e2
-        return st, s1, s2
+        st, status = load("hx_pmsplit_sm12x").encode_tiles(
+            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+        )
+        return st, status, status
 
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
