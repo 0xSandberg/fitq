@@ -190,10 +190,12 @@ def deferred_status(every: int = 32, *, allow_split_microbatch: bool = False, no
 # Optional fast-path flags for widened-end and SyAv kernels (reserved for kernel A/B testing).
 PRUNE_RAW = True
 PRUNE_SY = False
-# Blackwell sm_120 / sm_121 only: constrained tail-biting encodes of the Q3 split codes (t4 / t5 / t6) run on
-# pmsplit_sm12x.cu (bit-identical states; tiles it hands back go through pmsplit). False = pmsplit everywhere.
+# Ampere+ (sm_80 and newer): constrained tail-biting encodes of the Q3 split codes (t4 / t5 / t6) at
+# K in SM12X_MIN_K..2048 run on pmsplit_sm12x.cu (bit-identical states; tiles it hands back go through pmsplit;
+# K < SM12X_MIN_K stays on pmsplit.cu where it is faster). False = pmsplit everywhere.
 SM12X_KERNEL = True
-SM12X_ARCHS = ((12, 0), (12, 1))
+SM12X_ARCHS = ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1))
+SM12X_MIN_K = 512
 # Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
 # re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
 SPOT_CALLS = 512
@@ -491,14 +493,17 @@ class PMCode:
         return {"pass1": p1, "pass2": p1 if self.end == "constrained" else self.widen_kernel()}
 
     def sm12x_ok(self, X, K=None) -> bool:
-        """pmsplit_sm12x.cu runs this encode: an sm_120 / sm_121 card, a Q3 split code (L 32, kS_c 8) on the fast
-        plan with the constrained end, keep <= 2048, 8..64 steps in a multiple of 8. The plan (`kernel_plan`) stays
-        'pmsplit': same states, and the tiles the kernel hands back are encoded by pmsplit."""
+        """pmsplit_sm12x.cu runs this encode: an sm_80+ card, a Q3 split code (L 32, kS_c 8) on the fast plan with
+        the constrained end, keep in 512..2048 (K < 512 stays on pmsplit.cu), 8..64 steps in a multiple of 8. The plan
+        (`kernel_plan`) stays 'pmsplit': same states, and the tiles the kernel hands back are encoded by pmsplit."""
         K = K or self.keep
         n = X.shape[1]
-        return (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
-                and not self.is_q2 and self.L == 32 and self.kS_c == 8 and K <= 2048 and 8 <= n <= 64 and n % 8 == 0
-                and X.is_cuda and tuple(torch.cuda.get_device_capability(X.device)) in SM12X_ARCHS)
+        if not (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
+                and not self.is_q2 and self.L == 32 and self.kS_c == 8 and SM12X_MIN_K <= K <= 2048
+                and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
+            return False
+        cap = tuple(torch.cuda.get_device_capability(X.device))
+        return cap in SM12X_ARCHS or cap[0] >= 8
 
     def _encode_sm12x(self, X, K):
         """Both tail-biting passes on pmsplit_sm12x.cu -> (states, pass-1 status, pass-2 status). The tiles the

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""pmsplit_sm12x.cu (Blackwell sm_120 / sm_121 kernel beside pmsplit.cu): dispatch rules on the CPU, and on an
-sm_120 / sm_121 card bit-exact states against pmsplit (fast) and pmsplit_ref for the Q3 split codes, the edge batch
-of test_pmsplit_fast, short sequences, large batches (persistent grid), and the non-finite status."""
+"""pmsplit_sm12x.cu (Ampere+ sm_80+ fast beam kernel beside pmsplit.cu): dispatch rules on the CPU, and on an
+sm_80+ card bit-exact states against pmsplit (fast) and pmsplit_ref for the Q3 split codes at K in 512..2048, the
+edge batch of test_pmsplit_fast, short sequences, large batches (persistent grid), and the non-finite status."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,27 +17,32 @@ from fitq.format.codes import CodeChoice
 from tests.test_pmsplit_fast import _make_stress_batch
 
 
-def _sm12x() -> bool:
-    return torch.cuda.is_available() and tuple(torch.cuda.get_device_capability()) in pmvit.SM12X_ARCHS
+def _sm80_plus() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    cap = tuple(torch.cuda.get_device_capability())
+    return cap in pmvit.SM12X_ARCHS or cap[0] >= 8
 
 
-needs_sm12x = pytest.mark.skipif(not _sm12x(), reason="sm_120 / sm_121 card required")
+needs_sm12x = pytest.mark.skipif(not _sm80_plus(), reason="sm_80+ CUDA card required")
 
 
 def test_sm12x_kernel_is_arch_scoped():
-    """The kernel is registered for sm_120 / sm_121 only; every other architecture keeps its kernel set."""
+    """The kernel is registered for sm_80+ architectures; pre-Ampere keeps its kernel set."""
     assert "hx_pmsplit_sm12x" not in build.KERNELS
     src, _, archs = build.ARCH_KERNELS["hx_pmsplit_sm12x"]
-    assert archs == pmvit.SM12X_ARCHS == ((12, 0), (12, 1))
+    assert archs == pmvit.SM12X_ARCHS
+    assert (8, 0) in archs and (8, 6) in archs and (8, 9) in archs and (9, 0) in archs and (12, 0) in archs
     assert (Path(pmvit.__file__).resolve().parent / "pmsplit_sm12x.cu").samefile(build.HERE / src)
-    assert build.arch_kernels((8, 0)) == [] and build.arch_kernels((8, 6)) == []
-    assert build.arch_kernels((12, 0)) == build.arch_kernels((12, 1)) == ["hx_pmsplit_sm12x"]
+    assert build.arch_kernels((7, 5)) == []
+    for cc in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)):
+        assert build.arch_kernels(cc) == ["hx_pmsplit_sm12x"]
     if not torch.cuda.is_available():
         assert set(build.sources()) == set(build.KERNELS)
 
 
 def test_sm12x_dispatch_rules_cpu():
-    """Never taken off-card, for Q2 (t3p5), on the generic plan, or with the switch off; the plan stays pmsplit."""
+    """Never taken off-card, for Q2 (t3p5), on the generic plan, for K < 512, or with the switch off."""
     X = torch.zeros(2, 64, 4)
     for name in ("t3p5", "t4", "t5", "t6"):
         pm = CodeChoice(name, effort="keep1024", kernel="auto", snapshot="1.0").pm
@@ -50,7 +55,8 @@ def _encode(name, K, X, *, kernel="auto", sm12x=True):
     old = pmvit.SM12X_KERNEL
     pmvit.SM12X_KERNEL = sm12x
     try:
-        assert pm.sm12x_ok(X) == (sm12x and kernel == "auto" and name != "t3p5" and K <= 2048)
+        expected = sm12x and kernel == "auto" and name != "t3p5" and pmvit.SM12X_MIN_K <= K <= 2048
+        assert pm.sm12x_ok(X) == expected
         return pm, pm.encode(X, True)
     finally:
         pmvit.SM12X_KERNEL = old
@@ -61,7 +67,8 @@ def test_cuda_sm12x_bit_exact_codes_keeps_and_edges():
     X = _make_stress_batch().cuda()
     n_compared = 0
     for name in ("t4", "t5", "t6"):
-        for K in (64, 512, 1024, 2048):
+        # K < 512 stays on pmsplit.cu; K in 512..2048 runs on pmsplit_sm12x.cu
+        for K in (64, 256, 512, 1024, 2048):
             pm, st = _encode(name, K, X)
             _, st_fast = _encode(name, K, X, sm12x=False)
             _, st_ref = _encode(name, K, X, kernel="generic")

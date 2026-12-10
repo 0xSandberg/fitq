@@ -59,10 +59,14 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_pmfast32": ("enc/pmfast32.cu", []),
     "hx_pmsplit": ("enc/pmsplit.cu", []),
 }
-# Kernels of single architectures, built and loaded only there (name -> source, extra flags, compute capabilities);
-# every other architecture never builds, loads or signs them.
+# Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
+# pre-Ampere architectures never build, load or sign them.
 ARCH_KERNELS = {
-    "hx_pmsplit_sm12x": ("enc/pmsplit_sm12x.cu", [], ((12, 0), (12, 1))),   # Blackwell RTX / GB10: beside hx_pmsplit
+    "hx_pmsplit_sm12x": (
+        "enc/pmsplit_sm12x.cu",
+        [],
+        ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
+    ),
 }
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
@@ -84,7 +88,8 @@ def kernel_entry(name: str) -> tuple:
 
 def arch_kernels(arch: tuple) -> list:
     """Names of the ARCH_KERNELS built for compute capability `arch`."""
-    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if tuple(arch) in archs]
+    t = tuple(arch)
+    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
 
 
 def sources() -> dict:
@@ -270,7 +275,7 @@ def load(name: str, arch: tuple | None = None):
         )
     if torch.cuda.is_available() and arch != dev:
         raise RuntimeError(f"{name}: build for sm_{arch[0]}{arch[1]} requested on a device of capability {dev}")
-    if name in ARCH_KERNELS and arch not in ARCH_KERNELS[name][2]:
+    if name in ARCH_KERNELS and name not in arch_kernels(arch):
         raise RuntimeError(f"{name}: a kernel of {ARCH_KERNELS[name][2]} only, requested for sm_{arch[0]}{arch[1]}")
     if (name, arch) in _LOADED:
         return _LOADED[name, arch]
