@@ -474,3 +474,52 @@ def test_round_items_consume_w_and_alias_guard_bit_exact():
     assert torch.equal(W_shared, W1)
     assert torch.equal(r_alias["a1"].Q, r_safe["a"].Q)
     assert torch.equal(r_alias["a2"].Q, r_safe["a"].Q)
+
+
+def test_sensitivity_post_merge_cleans_clean_cache_and_shards(tmp_path: Path):
+    """After sensitivity shard merge verifies sensitivity.json, transient clean_cache and shard_* dirs are deleted."""
+    import json
+    from fitq.convert.runtime.subprocess_orch import run_parallel_shard_merge
+
+    sens_dir = tmp_path / "sensitivity"
+    cc_dir = sens_dir / "clean_cache"
+    sh0 = sens_dir / "shard_0"
+    sh1 = sens_dir / "shard_1"
+    for d in (cc_dir, sh0, sh1):
+        d.mkdir(parents=True)
+        (d / "dummy.bin").write_bytes(b"x" * 1024)
+    (cc_dir / "clean_meta.json").write_text("{}", encoding="utf-8")
+    (sh0 / "shard_0_of_2.json").write_text("{}", encoding="utf-8")
+    (sh1 / "shard_1_of_2.json").write_text("{}", encoding="utf-8")
+
+    stage = {
+        "name": "sensitivity",
+        "module": "fitq.budget.auto_sensitivity",
+        "multi_gpu": {
+            "gpus": ["0", "1"],
+            "clean_cache_dir": str(cc_dir),
+            "clean_argv": ["--clean-only"],
+            "shards": [
+                {"gpu": "0", "shard": "0/2", "out": str(sh0), "argv": []},
+                {"gpu": "1", "shard": "1/2", "out": str(sh1), "argv": []},
+            ],
+            "merge_argv": ["--merge", str(sh0), str(sh1), "--out", str(sens_dir)],
+        },
+    }
+
+    # Planted control: merge returns 0 but fails to write valid sensitivity.json -> MUST NOT delete clean_cache/shards
+    rc_bad = run_parallel_shard_merge(stage, keep_work=True, run_stage_fn=lambda _m, _a, extra_env=None: 0)
+    assert rc_bad == 0
+    assert cc_dir.is_dir() and sh0.is_dir() and sh1.is_dir()
+
+    # Valid merge writes verified sensitivity.json with non-empty units -> cleans clean_cache + shard_0 + shard_1
+    def _ok_merge(_m, _a, extra_env=None):
+        (sens_dir / "sensitivity.json").write_text(json.dumps({"units": [{"uid": "L0.attn"}]}), encoding="utf-8")
+        return 0
+
+    rc_ok = run_parallel_shard_merge(stage, keep_work=True, run_stage_fn=_ok_merge)
+    assert rc_ok == 0
+    assert (sens_dir / "sensitivity.json").is_file()
+    assert not cc_dir.exists()
+    assert not sh0.exists()
+    assert not sh1.exists()

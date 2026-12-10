@@ -369,6 +369,33 @@ def run_parallel_shard_merge(
                     removed += 1
         if removed:
             print(f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}", flush=True)
+    if merge_rc == 0 and stage.get("name") == "sensitivity" and merge_out_dir is not None:
+        sens_p = merge_out_dir / "sensitivity.json"
+        sens_ok = False
+        if sens_p.is_file():
+            try:
+                sens_doc = json.loads(sens_p.read_text(encoding="utf-8"))
+                sens_ok = isinstance(sens_doc, dict) and bool(sens_doc.get("units"))
+            except (OSError, json.JSONDecodeError):
+                sens_ok = False
+        if sens_ok:
+            merged_res, removed = merge_out_dir.resolve(), 0
+            to_clean: list[Path] = []
+            if mg.get("clean_cache_dir"):
+                to_clean.append(Path(mg["clean_cache_dir"]))
+            for wave_shards in waves:
+                for sh in wave_shards:
+                    if sh.get("out"):
+                        to_clean.append(Path(sh["out"]))
+            for c_path in to_clean:
+                if not c_path.is_dir():
+                    continue
+                c_res = c_path.resolve()
+                if c_res != merged_res and c_res not in merged_res.parents:
+                    shutil.rmtree(c_path, ignore_errors=True)
+                    removed += 1
+            if removed:
+                print(f"[fitq quantize] cleaned up {removed} sensitivity transient dir(s) after verifying {sens_p}", flush=True)
     return merge_rc
 
 
