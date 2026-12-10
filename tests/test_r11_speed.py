@@ -144,7 +144,7 @@ def test_ldlq_end_to_end_parity():
         import fitq.convert.rounding as rmod
 
         orig = rmod.hinv_chol
-        rmod.hinv_chol = lambda mat, what="H": orig(mat, what, mode=mode)
+        rmod.hinv_chol = lambda mat, what="H", **kw: orig(mat, what, mode=mode, **kw)
         try:
             q = Plain8Quantizer("test")
             Q = ldlq(W, H, q, damp=0.01, lazy=128, what="test")
