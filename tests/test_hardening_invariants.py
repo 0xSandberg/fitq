@@ -791,7 +791,7 @@ def test_group_d_merge_shards_planted_fault_controls(tmp_path: Path):
 
 
 def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
-    """Nested systemd/Slurm cgroup v2 caps must be enforced via /proc/self/cgroup and stream cache capped <= 32 GiB aggregate."""
+    """Nested systemd/Slurm cgroup v2 caps must be enforced via /proc/self/cgroup and stream cache scaled safely."""
     from fitq.convert.runner import available_host_ram_bytes
 
     mi = tmp_path / "meminfo"
@@ -836,9 +836,19 @@ def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
     )
     assert avail_parent == (12 << 30), f"expected 12 GiB parent slice headroom, got {avail_parent}"
 
-    # Aggregate stream RAM cap across shards on huge-RAM (450 GiB) box must stay <= 32 GiB total (old bug grabbed ~135 GiB!)
-    for n_shards in (1, 2, 4, 8):
-        per_shard = auto_sensitivity._default_stream_ram_cap_bytes(450 << 30, n_shards)
-        assert per_shard * n_shards <= (32 << 30), f"aggregate {per_shard * n_shards} exceeded 32 GiB for {n_shards} shards"
+    # High-RAM (225 GiB / 450 GiB) multi-shard hosts must leave OS + per-shard headroom while NOT choking at 32 GiB
+    for avail_gib in (88, 225, 450):
+        avail_b = avail_gib << 30
+        for n_shards in (1, 2, 4, 8):
+            per_shard = auto_sensitivity._default_stream_ram_cap_bytes(avail_b, n_shards)
+            agg = per_shard * n_shards
+            assert agg <= int(avail_b * 0.65), f"aggregate {agg} exceeded 65% of {avail_gib} GiB for {n_shards} shards"
+            assert avail_b - agg >= min(avail_b // 2, (8 << 30) + (7 << 30) * n_shards), (
+                f"insufficient headroom left on {avail_gib} GiB / {n_shards} shards: agg={agg}"
+            )
+    # 225 GiB host with 4 shards gets >= 35 GiB/shard (avoids thrashing SSD on 1 GiB mHC / MoE streams)
+    assert auto_sensitivity._default_stream_ram_cap_bytes(225 << 30, 4) >= (35 << 30)
+    # 88 GiB cgroup-capped host with 4 shards leaves >= 36 GiB headroom (<= 52 GiB aggregate)
+    assert auto_sensitivity._default_stream_ram_cap_bytes(88 << 30, 4) * 4 <= (52 << 30)
     # Tight 8 GiB box with 4 shards stays bounded (<= 2 GiB aggregate)
     assert auto_sensitivity._default_stream_ram_cap_bytes(8 << 30, 4) * 4 <= (2 << 30)
