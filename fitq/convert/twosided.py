@@ -107,6 +107,42 @@ def _dev_index(vals: list, dev) -> torch.Tensor:
 _STATE_ATTRS = ("s", "_floored_nz")  # per-row scale + scale-floor state set by fit_group
 
 
+def precompute_twosided_in(
+    H: torch.Tensor, damp: float, d: int = 16, what: str = "Hessian"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute shared input-side two-sided LDLQ factors ``(dead, Ui, Uibinv_rev, Ui3_rev)`` once for an input
+    Hessian ``H`` shared across multiple two-sided projections (0-bit identical to per-job ``_Job.__init__``)."""
+    if not bool(torch.isfinite(H).all()):
+        raise HessianError(f"{what}: input Hessian contains NaN or Inf")
+    Hc = H.to(dtype=torch.float64, copy=True)
+    Hc = (Hc + Hc.T).mul_(0.5)
+    dead = torch.diagonal(Hc) <= 0
+    live = ~dead
+    if bool(dead.any()):
+        Hc[dead, :] = 0.0
+        Hc[:, dead] = 0.0
+    mean_live = torch.diagonal(Hc)[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
+    Hc.diagonal().add_(damp * mean_live)
+    if bool(dead.any()):
+        Hc[dead, dead] = 1.0
+    if not bool(torch.isfinite(Hc).all()):
+        raise HessianError(f"{what}: damped Hessian is non-finite")
+    Ui64 = hinv_chol(Hc, f"{what}: input Hessian")
+    del Hc
+    Ui = Ui64.float()
+    del Ui64
+    n = int(Ui.shape[0])
+    if n % d != 0:
+        raise ValueError(f"{what}: input width {n} is not divisible by block_cols {d}")
+    Uibinv = _diag_block_inv(Ui, d)
+    if not (torch.isfinite(Ui).all() and torch.isfinite(Uibinv).all()):
+        raise ValueError(f"{what}: non-finite two-sided input Hessian factor")
+    Uibinv_rev = Uibinv.flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+    del Uibinv
+    Ui3_rev = Ui.view(n // d, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+    return dead, Ui, Uibinv_rev, Ui3_rev
+
+
 class _Job:
     """One matrix of a two-sided LDLQ run: precomputation, per-wavefront targets (prepare) and feedback (finish)."""
 
@@ -114,8 +150,15 @@ class _Job:
         W = W.float()
         m, n = W.shape
         q.fit(W, H)
+        pre_uibinv_rev = None
+        pre_ui3_rev = None
         if precomputed_in is not None:
-            dead, Ui = precomputed_in
+            if len(precomputed_in) == 4:
+                dead, Ui, pre_uibinv_rev, pre_ui3_rev = precomputed_in
+            elif len(precomputed_in) == 2:
+                dead, Ui = precomputed_in
+            else:
+                raise ValueError(f"{what}: precomputed_in must be a 2-tuple or 4-tuple, got len {len(precomputed_in)}")
             if not bool(torch.isfinite(W).all()):
                 raise ValueError(f"{what}: weight matrix contains non-finite values")
             if tuple(dead.shape) != (n,) or tuple(Ui.shape) != (n, n):
@@ -161,24 +204,44 @@ class _Job:
         self.R, self.C = m // tr, n // d
         self.ng, self.gt = n // G, G // d  # scale groups per row, tiles per group
         self.steps = self.R + self.C - 1
-        Uibinv = _diag_block_inv(Ui, d)
+        s0_w, s1_w = W.stride()
+        self._w_row_major = (s1_w == 1 and s0_w == n)
+        self._w_col_major = (s0_w == 1 and s1_w == m and not self._w_row_major)
+        self._w_tile_stride = (tr * self.C - 1) * d
+        self._w_row_stride = self.C * d
+        self._w_col_tile_stride = d * m - tr
         if self.blk_size is None:
             self.Uobinv_T = _diag_block_inv(Uo, tr).transpose(1, 2).contiguous()  # U_o[r,r]^-T
             uo_fin = torch.isfinite(Uo).all()
         else:
             uo_fin = torch.isfinite(Uo_blk).all()
-        if not (
-            torch.isfinite(Ui).all()
-            and uo_fin
-            and torch.isfinite(Uibinv).all()
-            and torch.isfinite(self.Uobinv_T).all()
-        ):
-            raise ValueError(f"{what}: non-finite two-sided Hessian factor")
-        # Win #4: pre-reverse along block-col axis while preserving column-major inner strides
-        # (d*d, 1, d) and (d*n, 1, d) so finish() uses zero-copy slices AND cuBLAS executes CUBLAS_OP_N
-        # (100% bit-identical to Uibinv[c] / Ui3[c, :, n_lo:] with 0 ULP divergence).
-        self.Uibinv_rev = Uibinv.flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
-        del Uibinv
+        if pre_uibinv_rev is not None and pre_ui3_rev is not None:
+            if tuple(pre_uibinv_rev.shape) != (self.C, d, d) or tuple(pre_ui3_rev.shape) != (self.C, d, n):
+                raise ValueError(
+                    f"{what}: precomputed_in reversed factor shapes "
+                    f"{(tuple(pre_uibinv_rev.shape), tuple(pre_ui3_rev.shape))} != expected {((self.C, d, d), (self.C, d, n))}"
+                )
+            if not (uo_fin and torch.isfinite(self.Uobinv_T).all() and torch.isfinite(Ui).all()
+                    and torch.isfinite(pre_uibinv_rev).all() and torch.isfinite(pre_ui3_rev).all()):
+                raise ValueError(f"{what}: non-finite two-sided Hessian factor")
+            self.Uibinv_rev = pre_uibinv_rev if pre_uibinv_rev.device == W.device else pre_uibinv_rev.to(W.device)
+            self.Ui3_rev = pre_ui3_rev if pre_ui3_rev.device == W.device else pre_ui3_rev.to(W.device)
+        else:
+            Uibinv = _diag_block_inv(Ui, d)
+            if not (
+                torch.isfinite(Ui).all()
+                and uo_fin
+                and torch.isfinite(Uibinv).all()
+                and torch.isfinite(self.Uobinv_T).all()
+            ):
+                raise ValueError(f"{what}: non-finite two-sided Hessian factor")
+            # Win #4: pre-reverse along block-col axis while preserving column-major inner strides
+            # (d*d, 1, d) and (d*n, 1, d) so finish() uses zero-copy slices AND cuBLAS executes CUBLAS_OP_N
+            # (100% bit-identical to Uibinv[c] / Ui3[c, :, n_lo:] with 0 ULP divergence).
+            self.Uibinv_rev = Uibinv.flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+            del Uibinv
+            self.Ui3_rev = Ui.view(self.C, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+        del Ui
         self.Gm = torch.zeros(m, n, device=W.device)
         self.Q = torch.empty_like(W)
         self.W4 = W.view(self.R, tr, self.C, d)
@@ -208,11 +271,10 @@ class _Job:
             self.UoA_blk = None
             self.UoA_blk_rev = None
             del Uo, uo_p
-        self.Ui3_rev = Ui.view(self.C, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
-        del Ui
         self.state = {}
-        self.ar = torch.arange(tr, device=W.device)
-        self.ar_R = torch.arange(self.R, device=W.device)
+        need_ar = (self.ng > 1) or (not self._w_row_major and not self._w_col_major)
+        self.ar = torch.arange(tr, device=W.device) if need_ar else None
+        self.ar_R = torch.arange(self.R, device=W.device) if need_ar else None
         self.states = None
 
     def _blk_bmm_groups(self, a_indices: list[int], g_indices: list[int], ng: int, G: int) -> torch.Tensor:
@@ -277,8 +339,96 @@ class _Job:
             parts.append(torch.bmm(uo_rev, gm_asc).flip(0))
         return torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
 
+    def _wavefront_target(self, a0: int, a1: int, c_hi: int, c_lo: int, s: int, use_blk: bool,
+                          UoA_rev: torch.Tensor | None, kmax: int) -> torch.Tensor:
+        """Compute X = W_diag - UoA @ Gm preserving exact per-tile memory strides of W4[a, :, c, :] - bmm(...)
+        for both row-major and column-major rotated weights (0-ULP cuBLAS parity, zero index_kernel gather)."""
+        T, tr, d, C, m = a1 + 1 - a0, self.tr, self.d, self.C, self.m
+        if self._w_row_major:
+            W_diag = torch.as_strided(
+                self.W,
+                size=(T, tr, d),
+                stride=(self._w_tile_stride, self._w_row_stride, 1),
+                storage_offset=(a0 * tr * C + c_hi) * d,
+            )
+            bmm_out = (
+                self._blk_bmm_wavefront(a0, a1, s)
+                if use_blk
+                else torch.bmm(UoA_rev, self.Gm[:kmax].view(kmax, C, d)[:, c_lo:c_hi + 1, :].permute(1, 0, 2)).flip(0)
+            )
+            return torch.sub(W_diag, bmm_out, out=bmm_out)
+        if self._w_col_major:
+            W_diag_rev = torch.as_strided(
+                self.W,
+                size=(T, tr, d),
+                stride=(self._w_col_tile_stride, 1, m),
+                storage_offset=a1 * tr + c_lo * d * m,
+            )
+            X_buf = torch.empty((T, d, tr), device=self.W.device, dtype=self.W.dtype).transpose(1, 2)
+            if use_blk:
+                bmm_out = self._blk_bmm_wavefront(a0, a1, s)
+                torch.sub(W_diag_rev.flip(0), bmm_out, out=X_buf)
+                return X_buf
+            bmm_raw = torch.bmm(UoA_rev, self.Gm[:kmax].view(kmax, C, d)[:, c_lo:c_hi + 1, :].permute(1, 0, 2))
+            torch.sub(W_diag_rev, bmm_raw, out=X_buf)
+            return X_buf.transpose(1, 2).flip(0).transpose(1, 2)
+        a = self.ar_R[a0:a1 + 1]
+        c = s - a
+        bmm_out = (
+            self._blk_bmm_wavefront(a0, a1, s)
+            if use_blk
+            else torch.bmm(UoA_rev, self.Gm[:kmax].view(kmax, C, d)[:, c_lo:c_hi + 1, :].permute(1, 0, 2)).flip(0)
+        )
+        return self.W4[a, :, c, :] - bmm_out
+
+    def _prepare_ng1(self, s: int, *, defer_fit: bool = False):
+        """Fast path for row-grouped codes (ng == 1): zero gidx/rows/c allocations, zero-copy W diagonal view,
+        and optional deferred fit_group target Xg so _lockstep can batch fit_group across all active jobs."""
+        R, C, tr, d = self.R, self.C, self.tr, self.d
+        a0, a1 = max(0, s - (C - 1)), min(R - 1, s)
+        c_hi = s - a0
+        c_lo = s - a1
+        a_sl = slice(a0, a1 + 1)
+        use_blk = self.blk_size is not None
+        UoA_rev = None
+        kmax = 0
+        if not use_blk:
+            a_rev_sl = slice(R - 1 - a1, R - a0)
+            kmax = (a1 + 1) * tr  # U_o[:, r] is zero below row block r
+            UoA_rev = self.UoA_all_rev[a_rev_sl, :, :kmax]  # [T, tr, kmax] in reversed a order (a1..a0), zero-copy!
+        Xg_defer = None
+        if s < R:
+            if use_blk:
+                Fg = self._blk_bmm_groups([s], [0], 1, self.n)
+            else:
+                Fg = torch.bmm(UoA_rev[0:1], self.Gm[:kmax].unsqueeze(0))  # [1, tr, n]
+            r_start = s * tr
+            Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
+            if defer_fit:
+                Xg_defer = Xg
+            else:
+                q = self.q
+                q.fit_group(Xg, 0)
+                dev = self.W.device
+                for k in _STATE_ATTRS:
+                    v = getattr(q, k, None)
+                    if isinstance(v, torch.Tensor) and v.dim() == 2 and v.shape[0] == tr:
+                        if k not in self.state:
+                            self.state[k] = torch.zeros(self.m, 1, device=dev, dtype=v.dtype)
+                        self.state[k][r_start:r_start + tr, 0] = v[:, 0]
+        X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
+        c_rev_sl = slice(C - 1 - c_hi, C - c_lo)
+        self.cur = (s, a0, a1, c_hi, c_lo, a_sl, c_rev_sl)
+        if defer_fit:
+            return X, Xg_defer
+        row_sl = slice(a0 * tr, (a1 + 1) * tr)
+        st = {k: v[row_sl] for k, v in self.state.items()}
+        return X, st
+
     def prepare(self, s):
         """Targets of wavefront s: X [T, tr, d] and the per-row quantiser state {attr: [T*tr, 1]}."""
+        if self.ng == 1:
+            return self._prepare_ng1(s, defer_fit=False)
         R, C, tr, d, G, ng, gt, q = self.R, self.C, self.tr, self.d, self.G, self.ng, self.gt, self.q
         dev = self.W.device
         a0, a1 = max(0, s - (C - 1)), min(R - 1, s)
@@ -289,6 +439,8 @@ class _Job:
         c_l = [s - x for x in range(a0, a1 + 1)]   # = c on the host (no device read: Search4bit)
         rows = (a.unsqueeze(1) * tr + self.ar).flatten()  # [T*tr]
         use_blk = self.blk_size is not None
+        UoA_rev = None
+        kmax = 0
         if not use_blk:
             a_rev_sl = slice(R - 1 - a1, R - a0)
             kmax = (a1 + 1) * tr  # U_o[:, r] is zero below row block r
@@ -337,23 +489,42 @@ class _Job:
                         self.state[k][grow, gi.repeat_interleave(tr)] = v[:, 0]
         c_hi = s - a0
         c_lo = s - a1
-        if use_blk:
-            X = self.W4[a, :, c, :] - self._blk_bmm_wavefront(a0, a1, s)
-        else:
-            Gc_asc = self.Gm[:kmax].view(kmax, C, d)[:, c_lo:c_hi + 1, :].permute(1, 0, 2)  # [T, kmax, d], zero-copy!
-            X = self.W4[a, :, c, :] - torch.bmm(UoA_rev, Gc_asc).flip(0)
+        X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
         gidx = (c // gt).repeat_interleave(tr)
         st = {k: v[rows, gidx].unsqueeze(1) for k, v in self.state.items()}
         c_rev_sl = slice(C - 1 - c_hi, C - c_lo)
-        self.cur = (s, a_sl, a, c, c_lo, c_rev_sl)
+        self.cur = (s, a0, a1, c_hi, c_lo, a_sl, c_rev_sl)
         return X, st
 
     def finish(self, X, Qt, states):
-        s, a_sl, a, c, c_min, c_rev_sl = self.cur
-        self.Q4[a, :, c, :] = Qt
+        s, a0, a1, c_hi, c_min, a_sl, c_rev_sl = self.cur
+        T = a1 + 1 - a0
+        if self._w_row_major:
+            torch.as_strided(
+                self.Q,
+                size=(T, self.tr, self.d),
+                stride=(self._w_tile_stride, self._w_row_stride, 1),
+                storage_offset=(a0 * self.tr * self.C + c_hi) * self.d,
+            ).copy_(Qt)
+        elif self._w_col_major:
+            torch.as_strided(
+                self.Q,
+                size=(T, self.tr, self.d),
+                stride=(self._w_col_tile_stride, 1, self.m),
+                storage_offset=a1 * self.tr + c_min * self.d * self.m,
+            ).copy_(Qt.flip(0))
+        else:
+            a = self.ar_R[a_sl]
+            self.Q4[a, :, s - a, :] = Qt
+        nsteps = states.shape[1]
         if self.states is None:
-            self.states = torch.empty(self.R, self.C, states.shape[1], dtype=torch.int64, device=states.device)
-        self.states[a, c] = states
+            self.states = torch.empty(self.R, self.C, nsteps, dtype=torch.int64, device=states.device)
+        torch.as_strided(
+            self.states,
+            size=(T, nsteps),
+            stride=((self.C - 1) * nsteps, 1),
+            storage_offset=(a0 * self.C + c_hi) * nsteps,
+        ).copy_(states)
         if s == self.steps - 1:
             return
         E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], X - Qt), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
@@ -375,19 +546,77 @@ _STREAMS: dict = {}
 def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     """wavefronts of `jobs` in lockstep: wavefront s of every matrix quantised in one call of jobs[0]'s quantiser"""
     from fitq.convert.enc import pmvit
+    from fitq.convert.trellis import _TileTrellisQuantizer
 
     q0 = jobs[0].q
     d = jobs[0].d
+    can_batch_fit = (
+        len(jobs) > 1
+        and type(q0).fit_group is _TileTrellisQuantizer.fit_group
+        and all(j.ng == 1 and type(j.q).fit_group is _TileTrellisQuantizer.fit_group for j in jobs)
+    )
+    if can_batch_fit:
+        for j in jobs:
+            dev = j.W.device
+            if "s" not in j.state:
+                j.state["s"] = torch.zeros(j.m, 1, device=dev, dtype=torch.float32)
+            if "_floored_nz" not in j.state:
+                j.state["_floored_nz"] = torch.zeros(j.m, 1, device=dev, dtype=torch.bool)
     with pmvit.deferred_status(every=32, allow_split_microbatch=(len(jobs) == 1 and not in_pipelined)):
         for s in range(max(j.steps for j in jobs)):
             act = [j for j in jobs if s < j.steps]
-            parts = [j.prepare(s) for j in act]
-            Xs = [p[0] for p in parts]
-            X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
-            keys = set(parts[0][1])
-            assert all(set(p[1]) == keys for p in parts), "quantiser state differs between matrices"
-            for k in keys:
-                setattr(q0, k, torch.cat([p[1][k] for p in parts]))
+            if can_batch_fit:
+                Xs = []
+                by_width: dict[int, list[tuple[_Job, torch.Tensor]]] = {}
+                for j in act:
+                    Xj, Xg = j._prepare_ng1(s, defer_fit=True)
+                    Xs.append(Xj)
+                    if Xg is not None:
+                        by_width.setdefault(Xg.shape[1], []).append((j, Xg))
+                for grp in by_width.values():
+                    if len(grp) == 1:
+                        jg, Xg = grp[0]
+                        jg.q.fit_group(Xg, 0)
+                        r0 = s * tr
+                        jg.state["s"][r0:r0 + tr, 0] = jg.q.s[:, 0]
+                        jg.state["_floored_nz"][r0:r0 + tr, 0] = jg.q._floored_nz[:, 0]
+                    else:
+                        Xg_all = torch.cat([xg for _, xg in grp], dim=0)
+                        segs = [(jg.q.tensor_name, tr) for jg, _ in grp]
+                        q0.fit_group(Xg_all, 0, scale_segments=segs)
+                        s_all = q0.s[:, 0]
+                        fnz_all = q0._floored_nz[:, 0]
+                        r0 = s * tr
+                        off = 0
+                        for jg, _ in grp:
+                            jg.state["s"][r0:r0 + tr, 0] = s_all[off:off + tr]
+                            jg.state["_floored_nz"][r0:r0 + tr, 0] = fnz_all[off:off + tr]
+                            off += tr
+                X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
+                if len(act) == 1:
+                    j0 = act[0]
+                    a0, a1 = j0.cur[1], j0.cur[2]
+                    rsl = slice(a0 * tr, (a1 + 1) * tr)
+                    q0.s = j0.state["s"][rsl]
+                    q0._floored_nz = j0.state["_floored_nz"][rsl]
+                else:
+                    q0.s = torch.cat([j.state["s"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
+                    q0._floored_nz = torch.cat([j.state["_floored_nz"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
+                q0._has_floored_nz = None
+            else:
+                parts = [j.prepare(s) for j in act]
+                Xs = [p[0] for p in parts]
+                X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
+                if len(parts) == 1:
+                    for k, v in parts[0][1].items():
+                        setattr(q0, k, v)
+                else:
+                    keys = set(parts[0][1])
+                    assert all(set(p[1]) == keys for p in parts), "quantiser state differs between matrices"
+                    for k in keys:
+                        setattr(q0, k, torch.cat([p[1][k] for p in parts]))
+                if hasattr(q0, "_has_floored_nz"):
+                    q0._has_floored_nz = None
             T = X.shape[0]
             Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
             sts = q0.last_states
@@ -507,7 +736,7 @@ class Item:
     q: object
     Hop: torch.Tensor | None = None
     group: str | None = None
-    precomputed_in: tuple[torch.Tensor, torch.Tensor] | None = None
+    precomputed_in: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass
@@ -629,17 +858,40 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     """round_items in storage order (the decided recipe)."""
     out: dict[str, Result] = {}
     two = [it for it in items if it.Hop is not None]
+    # Deduplicate input-side Cholesky + reversed block inverses across two-sided projections sharing the same H tensor
+    # (e.g. q/k/v or gate/up sharing rotated Hq in round_dense): 0-bit identical and reduces peak VRAM.
+    h_counts: dict[int, int] = {}
+    for it in two:
+        if it.precomputed_in is None:
+            hid = id(it.H)
+            h_counts[hid] = h_counts.get(hid, 0) + 1
+    pre_in_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     # lockstep groups by canonical encoder value key (never fragile CodeChoice object identity)
     by_code: dict = {}
     for it in two:
         by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
-    for part in by_code.values():
-        t0 = time.time()
-        res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
-        dt = time.time() - t0
-        ntot = sum(it.W.numel() for it in part)
-        for it, (Q, states, s) in zip(part, res):
-            out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
+    try:
+        for part in by_code.values():
+            t0 = time.time()
+            specs = []
+            for it in part:
+                pin = it.precomputed_in
+                if pin is None:
+                    hid = id(it.H)
+                    if h_counts.get(hid, 0) >= 2:
+                        if hid not in pre_in_cache:
+                            d_it = getattr(it.q, "block_cols", 16)
+                            if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
+                                pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
+                        pin = pre_in_cache.get(hid)
+                specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
+            res = ldlq2_multi(specs, damp=damp)
+            dt = time.time() - t0
+            ntot = sum(it.W.numel() for it in part)
+            for it, (Q, states, s) in zip(part, res):
+                out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
+    finally:
+        pre_in_cache.clear()
     one = [it for it in items if it.Hop is None]
     units: list[list[Item]] = []
     for it in one:
