@@ -20,11 +20,11 @@ from fitq.budget.rules import WIDTH_ORDER
 from fitq.convert import hout
 from fitq.text import ingest
 from fitq.text.kl_mask import (
-    find_last_think_close_token_pos,
     infer_kl_mask_from_tokens,
     kl_mask_sha256,
     kl_mask_to_hout_scale,
     select_chat_window_start,
+    window_truncates_inside_think,
 )
 from fitq.text.schema import CANONICAL_V4_SUB_DOMAINS
 
@@ -645,17 +645,18 @@ def test_deepseek_v41_16k_unoffset_topk_carry_and_p0_guards(tmp_path: Path):
     assert torch.allclose(U32, torch.eye(8, dtype=torch.float32) * 0.5, atol=1e-6)
 
 
-# ---------------------------------------------------------------------------------------------------- Think-Close Windowing
-def test_think_close_aware_chat_windowing_and_planted_control(tmp_path: Path):
-    """</think>-aware select_chat_window_start & find_last_think_close_token_pos prevent long reasoning traces
-    from filling a seq_len window with 100% <think> tokens and 0 final-answer tokens (with planted RED control)."""
+# ---------------------------------------------------------------------------------------------------- Think-Truncation Demotion
+def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypatch):
+    """window_truncates_inside_think + ingest.py deferred_think_overflow demote cut-off <think> essays
+    behind intact complete docs so every core row starts cleanly at token 0 with question + answer intact."""
 
     class _ThinkSpecialTok:
         eos_token_id = 3
         vocab_size = 2048
         THINK_OPEN = 1500
         THINK_CLOSE = 1501
-        CUSTOM_CLOSE = 1502
+        CUSTOM_OPEN = 1502
+        CUSTOM_CLOSE = 1503
 
         def apply_chat_template(
             self,
@@ -678,7 +679,12 @@ def test_think_close_aware_chat_windowing_and_planted_control(tmp_path: Path):
         def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
             out: list[int] = []
             i = 0
-            specials = (("<think>", self.THINK_OPEN), ("</think>", self.THINK_CLOSE), ("</custom_think>", self.CUSTOM_CLOSE))
+            specials = (
+                ("<think>", self.THINK_OPEN),
+                ("</think>", self.THINK_CLOSE),
+                ("<custom_think>", self.CUSTOM_OPEN),
+                ("</custom_think>", self.CUSTOM_CLOSE),
+            )
             while i < len(s):
                 hit = False
                 for tag, tid in specials:
@@ -693,90 +699,98 @@ def test_think_close_aware_chat_windowing_and_planted_control(tmp_path: Path):
             return out
 
     tok = _ThinkSpecialTok()
+    seq_len = 512
 
-    # 1) Long <think> doc: prompt 0..250, <think> 250..2400 (closing tag at 2399), code answer 2400..3000, seq_len=2048
-    n_tok = 3000
-    seq_len = 2048
-    ids = [20] * 250 + [tok.THINK_OPEN] + [30] * (2399 - 251) + [tok.THINK_CLOSE] + [40] * (n_tok - 2400)
-    assert len(ids) == n_tok
-    dmask = [False] * 250 + [True] * (n_tok - 250)
+    # 1) Unit checks on window_truncates_inside_think (list & torch.Tensor)
+    # 1a. Unclosed <think> inside seq_len window -> True (must demote!)
+    w_unclosed = [20] * 60 + [tok.THINK_OPEN] + [30] * (seq_len - 61)
+    m_unclosed = [False] * 60 + [True] * (seq_len - 60)
+    assert window_truncates_inside_think(w_unclosed, m_unclosed, tok) is True
+    assert window_truncates_inside_think(torch.tensor(w_unclosed), torch.tensor(m_unclosed), tok) is True
 
-    tc_pos = find_last_think_close_token_pos(ids, dmask, tok)
-    assert tc_pos == 2400
-    assert find_last_think_close_token_pos(torch.tensor(ids), torch.tensor(dmask), tok) == 2400
+    # 1a-ii. Qwen3/Qwen4 template boundary: <think>\n emitted in add_generation_prompt (unmasked) right before assistant tokens!
+    m_genprompt_boundary = [False] * 62 + [True] * (seq_len - 62)
+    assert window_truncates_inside_think(w_unclosed, m_genprompt_boundary, tok) is True
 
-    # Planted-fault RED control: old windowing (think_close_pos=None) returns w0=0 with ZERO code answer tokens!
-    old_w0 = select_chat_window_start(dmask, seq_len)
-    assert old_w0 == 0
-    old_post_tokens = sum(1 for i in range(old_w0, old_w0 + seq_len) if i >= 2400 and dmask[i])
-    assert old_post_tokens == 0, "planted control: old windowing must drop 100% of post-think answer"
+    # 1b. Closed </think> but < 32 masked answer tokens left before cutoff -> True (must demote!)
+    w_barely = [20] * 60 + [tok.THINK_OPEN] + [30] * (seq_len - 70) + [tok.THINK_CLOSE] + [40] * 8
+    m_barely = [False] * 60 + [True] * (seq_len - 60)
+    assert window_truncates_inside_think(w_barely, m_barely, tok) is True
 
-    # Fixed windowing (both list and torch.Tensor): w0 > 0, </think> inside window, ALL 600 code tokens included!
-    for m_in in (dmask, torch.tensor(dmask, dtype=torch.bool)):
-        w0 = select_chat_window_start(m_in, seq_len, think_close_pos=tc_pos)
-        assert w0 > 0
-        assert w0 <= 2399 < w0 + seq_len, "</think> closing tag must stay inside window"
-        post_tokens = sum(1 for i in range(w0, w0 + seq_len) if i >= 2400 and dmask[i])
-        assert post_tokens == 600, f"expected all 600 code answer tokens, got {post_tokens}"
+    # 1c. Closed </think> with >= 32 masked final-answer tokens intact -> False (keep!)
+    w_complete = [20] * 60 + [tok.THINK_OPEN] + [30] * 150 + [tok.THINK_CLOSE] + [40] * (seq_len - 212)
+    m_complete = [False] * 60 + [True] * (seq_len - 60)
+    assert window_truncates_inside_think(w_complete, m_complete, tok) is False
 
-    # 2) Short <think> doc (</think> at 599, tc_pos=600, >= 64 post-think tokens already inside [0..2048)): w0 == 0!
-    ids_short = [20] * 100 + [tok.THINK_OPEN] + [30] * 498 + [tok.THINK_CLOSE] + [40] * 1900
-    dmask_short = [False] * 100 + [True] * (len(ids_short) - 100)
-    tc_short = find_last_think_close_token_pos(ids_short, dmask_short, tok)
-    assert tc_short == 600
-    assert select_chat_window_start(dmask_short, seq_len, think_close_pos=tc_short) == 0
-    assert select_chat_window_start(torch.tensor(dmask_short), seq_len, think_close_pos=tc_short) == 0
+    # 1d. Non-thinking chat doc & <think> inside unmasked user prompt -> False!
+    w_nothink = [20] * 60 + [40] * (seq_len - 60)
+    assert window_truncates_inside_think(w_nothink, m_complete, tok) is False
+    w_prompt_think = [20] * 10 + [tok.THINK_OPEN] + [20] * 49 + [40] * (seq_len - 60)
+    assert window_truncates_inside_think(w_prompt_think, m_complete, tok) is False
 
-    # 3) Normal non-thinking chat doc & unclosed <think> doc & </think> in unmasked user prompt: unchanged!
-    ids_nothink = [20] * 250 + [40] * 2750
-    assert find_last_think_close_token_pos(ids_nothink, dmask, tok) is None
-    assert select_chat_window_start(dmask, seq_len, think_close_pos=None) == 0
+    # 1e. Custom think_start/think_end from st.chat
+    st_custom = type("_St", (), {"chat": {"think_start": "<custom_think>", "think_end": "</custom_think>"}})()
+    w_cust = [20] * 60 + [tok.CUSTOM_OPEN] + [30] * (seq_len - 61)
+    assert window_truncates_inside_think(w_cust, m_unclosed, tok, st=st_custom) is True
 
-    ids_unclosed = [20] * 250 + [tok.THINK_OPEN] + [30] * 2749
-    assert find_last_think_close_token_pos(ids_unclosed, dmask, tok) is None
+    # 1f. select_chat_window_start NEVER jumps past a normal user prompt to chase </think>
+    long_doc_mask = [False] * 100 + [True] * 2900
+    assert select_chat_window_start(long_doc_mask, 2048) == 0
 
-    ids_prompt_tag = [20] * 50 + [tok.THINK_CLOSE] + [20] * 199 + [40] * 2750
-    assert find_last_think_close_token_pos(ids_prompt_tag, dmask, tok) is None
+    # 2) End-to-end ingest demotion + planted-fault RED control:
+    #    3 overflow <think> docs (n_tok > 512, cut off mid-<think>) + 3 intact shorter complete docs (n_tok ~ 280)
+    #    Requesting rows=1 @ seq_len=512 MUST select the intact complete docs (starting from token 0 with Q + </think> + A)
+    #    and demote the 3 overflow <think> docs!
+    recs = [
+        {
+            "category": "stem",
+            "sub_domain": "stem_math",
+            "messages": [
+                {"role": "user", "content": f"Overflow question {i}: " + ("Q" * 30)},
+                {"role": "assistant", "reasoning_content": "T" * 600, "content": "FINAL_OVERFLOW_ANS"},
+            ],
+        }
+        for i in range(3)
+    ] + [
+        {
+            "category": "stem",
+            "sub_domain": "stem_math",
+            "messages": [
+                {"role": "user", "content": f"Clean question {i}: " + ("U" * 30)},
+                {"role": "assistant", "reasoning_content": "R" * 80, "content": "C" * 160},
+            ],
+        }
+        for i in range(3)
+    ]
+    p = tmp_path / "mixed_think_overflow.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
 
-    # 4) Custom think_end tag from st.chat works cleanly
-    st_custom = type("_St", (), {"chat": {"think_end": "</custom_think>"}})()
-    ids_custom = [20] * 250 + [30] * 2149 + [tok.CUSTOM_CLOSE] + [40] * 600
-    assert find_last_think_close_token_pos(ids_custom, dmask, tok, st=st_custom) == 2400
-
-    # 5) End-to-end ingest_calibration_text shifts long <think> chat doc into </think> + code answer!
-    rec = {
-        "category": "code",
-        "sub_domain": "code_gen",
-        "messages": [
-            {"role": "user", "content": "U" * 80},
-            {"role": "assistant", "reasoning_content": "T" * 1000, "content": "C" * 300},
-        ],
-    }
-    p = tmp_path / "long_think.jsonl"
-    p.write_text(json.dumps(rec) + "\n", encoding="utf-8")
-    out = tmp_path / "ing_think"
-    ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=1, seq_len=512, tokenizer=tok, seed=0)
-    row_ids = torch.load(out / "tokens.pt", weights_only=True)[0].tolist()
+    # Fixed ingest: demotes overflow <think> docs and picks intact complete docs!
+    out_fixed = tmp_path / "ing_fixed"
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fixed, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    row_fixed = torch.load(out_fixed / "tokens.pt", weights_only=True)[0].tolist()
     c_tok = 10 + (ord("C") % 200)
-    assert tok.THINK_CLOSE in row_ids, "ingest must keep </think> inside the windowed row"
-    assert row_ids.count(c_tok) == 300, f"ingest must include all 300 code answer tokens, got {row_ids.count(c_tok)}"
+    u_tok = 10 + (ord("U") % 200)
+    assert tok.THINK_CLOSE in row_fixed, "selected row must contain closing </think>"
+    assert row_fixed.count(u_tok) >= 30, "selected row must keep intact user question from token 0"
+    assert row_fixed.count(c_tok) >= 160, "selected row must contain intact final answer"
 
-    # 6) auto_sensitivity 2048->1024 sub-windowing also shifts past long <think> when tokenizer is provided
-    cdir = tmp_path / "sens_think"
-    cdir.mkdir()
-    sens_row = [20] * 100 + [tok.THINK_OPEN] + [30] * 1298 + [tok.THINK_CLOSE] + [40] * 648
-    assert len(sens_row) == 2048
-    sens_km = [False] * 100 + [True] * 1948
-    torch.save(torch.tensor([sens_row], dtype=torch.int64), cdir / "tokens.pt")
-    torch.save(torch.tensor([sens_km], dtype=torch.bool), cdir / "kl_mask.pt")
-    (cdir / "manifest.json").write_text(
-        json.dumps({"format": "fitq-calib-ingest/1", "rows": 1, "base_rows": 1, "seq_len": 2048, "row_categories": ["code"]}),
-        encoding="utf-8",
+    # Planted-fault RED control: disabling window_truncates_inside_think causes ingest to pick the cut-off <think> doc!
+    monkeypatch.setattr(ingest, "window_truncates_inside_think", lambda *a, **kw: False)
+    out_fault = tmp_path / "ing_planted_fault"
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fault, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    row_fault = torch.load(out_fault / "tokens.pt", weights_only=True)[0].tolist()
+    assert tok.THINK_OPEN in row_fault and tok.THINK_CLOSE not in row_fault, (
+        "planted fault control: without demotion, overflow <think> doc must dominate first_unbroken and truncate!"
     )
-    sel_ids, _, _, _, _, _, _, _ = auto_sensitivity._load_calib_tokens_stratified_plan(
-        cdir, max_rows=1, max_tokens=1024, tokenizer=tok, return_kl_mask=True,
-    )
-    sel_list = sel_ids[0].tolist()
-    assert tok.THINK_CLOSE in sel_list, "auto_sensitivity 1024 sub-window must retain </think>"
-    assert sel_list.count(40) == 648, f"auto_sensitivity 1024 sub-window must retain all 648 answer tokens, got {sel_list.count(40)}"
+    monkeypatch.undo()
+
+    # 3) Last-resort fallback: if a domain ONLY has overflow <think> docs (e.g. long_context), ingest still fills rows
+    p_only = tmp_path / "only_overflow.jsonl"
+    p_only.write_text("\n".join(json.dumps(r) for r in recs[:2]) + "\n", encoding="utf-8")
+    out_fb = tmp_path / "ing_overflow_fallback"
+    ingest.ingest_calibration_text([str(p_only)], tmp_path, out_fb, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    ids_fb = torch.load(out_fb / "tokens.pt", weights_only=True)
+    assert ids_fb.shape == (1, 512)
+
 

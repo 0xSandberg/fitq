@@ -33,7 +33,6 @@ from fitq.text.ingest import (
 )
 from fitq.text.kl_mask import (
     build_token_kl_mask_from_spans as _build_token_kl_mask_from_spans,
-    find_last_think_close_token_pos as _find_last_think_close_token_pos,
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
     select_chat_window_start as _select_chat_window_start,
 )
@@ -149,8 +148,7 @@ def _load_eval_tokens(
 
     For JSONL / chat / text / HF dataset inputs, each row contains at most ONE single document
     (never concatenating unrelated documents across boundaries) with right-padding excluded via
-    ``valid_mask`` and optional assistant-turn selection via ``score_mask`` (using ``</think>``-aware
-    windowing when ``kl_mask="auto"``).
+    ``valid_mask`` and optional assistant-turn selection via ``score_mask`` when ``kl_mask="auto"``.
     Bare ``.pt`` tensors and pre-packed directories apply ``kl_mask.pt`` / inferred chat masks under
     ``kl_mask="auto"`` when available, or score all tokens under ``kl_mask="off"``.
     """
@@ -329,8 +327,7 @@ def _load_eval_tokens(
         if is_chat and has_asst_role and kl_mask_mode == "auto":
             doc_mask = _build_token_kl_mask_from_spans(len(full_ids), asst_tok_spans)
             if was_trunc:
-                tc_pos = _find_last_think_close_token_pos(full_ids, doc_mask, tok)
-                w0 = _select_chat_window_start(doc_mask, int(seq_len), think_close_pos=tc_pos)
+                w0 = _select_chat_window_start(doc_mask, int(seq_len))
             doc_ids = full_ids[w0 : w0 + int(seq_len)]
             doc_len = len(doc_ids)
             if doc_len < 2:

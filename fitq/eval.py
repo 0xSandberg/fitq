@@ -1726,7 +1726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
                    help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
     p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto",
-                   help="Assistant-only chat KL masking: auto (default: score assistant tokens on chat records with </think>-aware windowing and all valid tokens on raw non-chat records) or off (score all valid tokens without chat masking or window shifting)")
+                   help="Assistant-only chat KL masking: auto (default: score assistant tokens on chat records and all valid tokens on raw non-chat records) or off (score all valid tokens without chat masking)")
     p.add_argument("--batch-size", type=int, default=None,
                    help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
     p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")

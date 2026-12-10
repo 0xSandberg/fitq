@@ -2489,27 +2489,45 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     assert _kl(q_asst, sm_a) > 0.05
     assert _kl(q_asst, sm_o) > 0.02
 
-    # 3. </think>-aware windowing in eval_text under --kl-mask auto vs prefix slice under --kl-mask off
-    think_jsonl = tmp_path / "long_think_eval.jsonl"
+    # 3. Long-system-prompt windowing in eval_text under --kl-mask auto (shifts to cover assistant turn)
+    #    while normal-prompt thinking docs stay anchored at token 0 (NEVER jumping mid-<think> past user prompt!)
+    long_sys_jsonl = tmp_path / "long_sys_eval.jsonl"
+    long_sys_rec = {
+        "category": "chat",
+        "messages": [
+            {"role": "system", "content": "S" * 160},
+            {"role": "user", "content": "Ask."},
+            {"role": "assistant", "content": "LONG_SYS_ASSISTANT_ANSWER_1234567890"},
+        ],
+    }
+    long_sys_jsonl.write_text(json.dumps(long_sys_rec) + "\n", encoding="utf-8")
+    ids_ta, _, sm_ta, info_ta = _load_eval_tokens(
+        [str(long_sys_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="auto", tokenizer=tok
+    )
+    ids_to, _, sm_to, info_to = _load_eval_tokens(
+        [str(long_sys_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="off", tokenizer=tok
+    )
+    txt_ta = "".join(chr(int(x)) for x in ids_ta[0].tolist())
+    txt_to = "".join(chr(int(x)) for x in ids_to[0].tolist())
+    assert "LONG_SYS_ASSISTANT_ANSWER" in txt_ta
+    assert "LONG_SYS_ASSISTANT_ANSWER" not in txt_to  # off keeps naive prefix slice
+    assert info_ta["kl_mask_mode"] == "auto" and info_to["kl_mask_mode"] == "off"
+
+    # Normal-prompt thinking doc MUST stay anchored at token 0 (keep user question intact!)
+    think_jsonl = tmp_path / "normal_think_eval.jsonl"
     think_rec = {
         "category": "code",
         "messages": [
-            {"role": "user", "content": "Solve this."},
+            {"role": "user", "content": "KEEP_THIS_QUESTION"},
             {"role": "assistant", "reasoning_content": "T" * 180, "content": "FINAL_CODE_OK_1234567890_DONE"},
         ],
     }
     think_jsonl.write_text(json.dumps(think_rec) + "\n", encoding="utf-8")
-    ids_ta, _, sm_ta, info_ta = _load_eval_tokens(
+    ids_nt, _, _, _ = _load_eval_tokens(
         [str(think_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="auto", tokenizer=tok
     )
-    ids_to, _, sm_to, info_to = _load_eval_tokens(
-        [str(think_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="off", tokenizer=tok
-    )
-    txt_ta = "".join(chr(int(x)) for x in ids_ta[0].tolist())
-    txt_to = "".join(chr(int(x)) for x in ids_to[0].tolist())
-    assert "</think>" in txt_ta and "FINAL_CODE_OK" in txt_ta
-    assert "FINAL_CODE_OK" not in txt_to  # off keeps naive prefix slice
-    assert info_ta["kl_mask_mode"] == "auto" and info_to["kl_mask_mode"] == "off"
+    txt_nt = "".join(chr(int(x)) for x in ids_nt[0].tolist())
+    assert "KEEP_THIS_QUESTION" in txt_nt, "eval must never drop the user question to jump mid-<think>"
 
     # 4. Safe fallback when chat row has 0 masked assistant tokens inside window: fallback_unmasked_rows == 1, no NaN!
     no_asst_jsonl = tmp_path / "zero_asst_win.jsonl"

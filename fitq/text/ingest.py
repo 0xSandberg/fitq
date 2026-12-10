@@ -45,8 +45,8 @@ from fitq.text.chat import (
 )
 from fitq.text.kl_mask import (
     build_token_kl_mask_from_spans,
-    find_last_think_close_token_pos,
     select_chat_window_start,
+    window_truncates_inside_think,
 )
 from fitq.text.schema import (
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
@@ -876,6 +876,7 @@ def _pack_single_bucket(
     RowRec = tuple[list[int], list[bool], tuple[str | None, str | None]]
     first_unbroken: list[RowRec] = []
     first_unbroken_by_sl: dict[str, list[RowRec]] = {k: [] for k in strat_keys} if strat_keys else {}
+    deferred_think_overflow: list[RowRec] = []
     extra_doc_chunks: list[list[RowRec]] = []
     fb_by_sl: dict[str, tuple[list[int], list[bool]]] = {k: ([], []) for k in strat_keys} if strat_keys else {}
     fallback_stream: list[int] = []
@@ -897,12 +898,13 @@ def _pack_single_bucket(
             meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl)
             sl_key = (doc_sl if (isinstance(doc_sl, str) and doc_sl) else "") if strat_keys is not None else ""
             if n_tok >= seq_len:
-                if cdoc is not None and cdoc.messages is not None:
-                    tc_pos = find_last_think_close_token_pos(ids, dmask, tok) if n_tok > seq_len else None
-                    w0 = select_chat_window_start(dmask, seq_len, think_close_pos=tc_pos)
-                else:
-                    w0 = 0
+                is_chat_doc = cdoc is not None and cdoc.messages is not None
+                w0 = select_chat_window_start(dmask, seq_len) if is_chat_doc else 0
                 item0: RowRec = (ids[w0 : w0 + seq_len], dmask[w0 : w0 + seq_len], meta)
+                if is_chat_doc and window_truncates_inside_think(item0[0], item0[1], tok):
+                    # Demote chat docs whose seq_len window cuts off mid-<think> behind complete replies.
+                    deferred_think_overflow.append(item0)
+                    continue
                 if strat_keys is not None and sub_langs is not None:
                     first_unbroken_by_sl[sl_key].append(item0)
                 else:
@@ -979,6 +981,9 @@ def _pack_single_bucket(
             round_idx += 1
 
     if no_stitch or (cap is not None and len(unbroken_items) >= cap):
+        if no_stitch and deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
+            need_ov = None if cap is None else (cap - len(unbroken_items))
+            unbroken_items.extend(deferred_think_overflow[:need_ov])
         kept = unbroken_items[:cap] if cap is not None else unbroken_items
         return [r for r, _, _ in kept], [m for _, m, _ in kept], [True] * len(kept), [mt for _, _, mt in kept]
 
@@ -1026,6 +1031,14 @@ def _pack_single_bucket(
             masks.append(fallback_mask[off : off + seq_len])
             unb_flags.append(False)
             metas.append((bucket_sd, None))
+            if cap is not None and len(rows) >= cap:
+                break
+    if deferred_think_overflow and (cap is None or len(rows) < cap):
+        for r_ov, m_ov, mt_ov in deferred_think_overflow:
+            rows.append(r_ov)
+            masks.append(m_ov)
+            unb_flags.append(True)
+            metas.append(mt_ov)
             if cap is not None and len(rows) >= cap:
                 break
     return rows, masks, unb_flags, metas

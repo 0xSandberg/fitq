@@ -100,13 +100,11 @@ from fitq.convert.runner import (
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.kl_mask import (
     effective_window_thresholds as _effective_window_thresholds,
-    find_last_think_close_token_pos as _find_last_think_close_token_pos,
     infer_kl_mask_from_tokens as _infer_kl_mask_from_tokens,
     kl_mask_sha256 as _kl_mask_sha256,
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
     select_chat_window_start as _select_chat_window_start,
     summarize_kl_mask as _summarize_kl_mask,
-    try_load_model_tokenizer as _try_load_model_tokenizer,
 )
 from fitq.text.schema import (
     extract_row_domains as _extract_row_domains,
@@ -232,19 +230,7 @@ def _load_calib_tokens_stratified_plan(
     )
     sel_domains = [all_domains[i] for i in chosen]
     if full_kl_mask is not None and full_seq > seq:
-        sens_tok = tokenizer if tokenizer is not None else _try_load_model_tokenizer(model_dir)
-        starts = [
-            _select_chat_window_start(
-                full_kl_mask[i],
-                seq,
-                think_close_pos=(
-                    _find_last_think_close_token_pos(ids[i], full_kl_mask[i], sens_tok)
-                    if sens_tok is not None
-                    else None
-                ),
-            )
-            for i in chosen
-        ]
+        starts = [_select_chat_window_start(full_kl_mask[i], seq) for i in chosen]
         sel_ids = torch.stack([ids[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0).contiguous()
         sel_kl_mask: torch.Tensor | None = torch.stack(
             [full_kl_mask[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0
