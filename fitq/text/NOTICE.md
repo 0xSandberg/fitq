@@ -1,7 +1,7 @@
 # Third-Party Data Notices — FITQ Default Corpora (v4)
 
-The FITQ v4 7-domain corpora (`default_calib_v4.jsonl.gz`, `default_eval_v4.jsonl.gz`, and
-`self_calib_seeds_v4.jsonl.gz`, described by `manifest_v4.json`) consist primarily of
+The FITQ v4 7-domain corpora (`default_calib.jsonl.gz`, `default_eval.jsonl.gz`, and
+`self_calib_seeds.jsonl.gz`, described by `default_corpora_manifest.json`) consist primarily of
 **third-party permissively licensed open datasets**, plus 70 original Morrowmake safety/boundary
 pairs (`Apache-2.0`). Third-party datasets remain governed by their original upstream licenses
 listed below.
@@ -32,14 +32,14 @@ repo blocklists), and normalized into native OpenAI `tools`/`tool_calls`/`role:"
 
 | Upstream Source | Domains | Verified SPDX License(s) | Records | URL |
 |---|---|---|---:|---|
-| `AI-MO/NuminaMath-CoT` | stem | Apache-2.0 | 473 | https://huggingface.co/datasets/AI-MO/NuminaMath-CoT |
+| `AI-MO/NuminaMath-CoT` | stem | Apache-2.0 | 472 | https://huggingface.co/datasets/AI-MO/NuminaMath-CoT |
 | `AdaMLLab/smolkalam-arabic-conversational-sft` | multilingual | Apache-2.0 | 110 | https://huggingface.co/datasets/AdaMLLab/smolkalam-arabic-conversational-sft |
 | `Agent-Ark/Toucan-1.5M` | agentic | Apache-2.0 | 476 | https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M |
 | `CohereLabs/aya_collection_language_split` | multilingual | Apache-2.0 | 7 | https://huggingface.co/datasets/CohereLabs/aya_collection_language_split |
 | `CohereLabs/aya_dataset` | multilingual | Apache-2.0 | 32 | https://huggingface.co/datasets/CohereLabs/aya_dataset |
 | `HuggingFaceFW/fineweb-2` | multilingual | ODC-BY-1.0 | 306 | https://huggingface.co/datasets/HuggingFaceFW/fineweb-2 |
 | `HuggingFaceFW/fineweb-edu` | chat, long_context | ODC-BY-1.0 | 146 | https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu |
-| `HuggingFaceTB/smoltalk` | agentic, chat | Apache-2.0 | 1192 | https://huggingface.co/datasets/HuggingFaceTB/smoltalk |
+| `HuggingFaceTB/smoltalk` | agentic, chat | Apache-2.0 | 1189 | https://huggingface.co/datasets/HuggingFaceTB/smoltalk |
 | `Lego-X/LegoFlow-SWE` | agentic | Apache-2.0 | 109 | https://huggingface.co/datasets/Lego-X/LegoFlow-SWE |
 | `LipengCS/Table-GPT` | structured | MIT | 179 | https://huggingface.co/datasets/LipengCS/Table-GPT |
 | `NousResearch/hermes-function-calling-v1` | agentic, structured | Apache-2.0 | 838 | https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1 |
@@ -59,7 +59,7 @@ repo blocklists), and normalized into native OpenAI `tools`/`tool_calls`/`role:"
 | `m-a-p/CodeFeedback-Filtered-Instruction` | code | Apache-2.0 | 470 | https://huggingface.co/datasets/m-a-p/CodeFeedback-Filtered-Instruction |
 | `morrowmake/original-safety-boundary-v4` | chat | Apache-2.0 | 70 | Original Morrowmake (`Apache-2.0`) |
 | `nebius/SWE-rebench-V2` | agentic | CC-BY-4.0 | 75 | https://huggingface.co/datasets/nebius/SWE-rebench-V2 |
-| `nvidia/HelpSteer3` | chat, code, multilingual | CC-BY-4.0 | 1385 | https://huggingface.co/datasets/nvidia/HelpSteer3 |
+| `nvidia/HelpSteer3` | chat, code, multilingual | CC-BY-4.0 | 1372 | https://huggingface.co/datasets/nvidia/HelpSteer3 |
 | `nvidia/Nemotron-Agentic-v1` | agentic | CC-BY-4.0 | 18 | https://huggingface.co/datasets/nvidia/Nemotron-Agentic-v1 |
 | `nvidia/Nemotron-Post-Training-Dataset-v1` | agentic, stem | CC-BY-4.0 | 290 | https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v1 |
 | `nvidia/Nemotron-SFT-Agentic-v2` | agentic | CC-BY-4.0 | 228 | https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2 |
@@ -69,5 +69,5 @@ repo blocklists), and normalized into native OpenAI `tools`/`tool_calls`/`role:"
 | `nvidia/OpenScience` | stem | CC-BY-4.0 | 523 | https://huggingface.co/datasets/nvidia/OpenScience |
 | `nvidia/When2Call` | agentic | CC-BY-4.0 | 279 | https://huggingface.co/datasets/nvidia/When2Call |
 | `open-r1/OpenR1-Math-220k` | stem | Apache-2.0 | 349 | https://huggingface.co/datasets/open-r1/OpenR1-Math-220k |
-| `open-thoughts/OpenThoughts-114k` | stem | Apache-2.0 | 30 | https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k |
+| `open-thoughts/OpenThoughts-114k` | stem | Apache-2.0 | 29 | https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k |
 | `tahaio/arabicpoetry` | multilingual | MIT | 6 | https://huggingface.co/datasets/tahaio/arabicpoetry |
