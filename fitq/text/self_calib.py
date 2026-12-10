@@ -11,7 +11,7 @@ Generates model-matched calibration corpora against any OpenAI-compatible
   - Native OpenAI ``tools`` schema forwarding and full preservation of
     ``reasoning_content``, ``tool_calls``, ``tools``, ``category``,
     ``sub_lang``, ``thinking_mode``, and ``finish_reason``.
-  - Configurable reasoning-effort / thinking-mode mix (``50,20,10,20`` or
+  - Configurable reasoning-effort / thinking-mode mix (``10,15,25,50`` or
     ``on:50,off:50``) with ``--no-thinking-toggle`` for single-mode models.
   - Automatic rejection of truncated replies (``finish_reason == "length"``),
     empty final answers, and runaway repetition loops (16-word / 64-char
@@ -74,7 +74,7 @@ DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
-DEFAULT_THINKING_MIX = "50,20,10,20"
+DEFAULT_THINKING_MIX = "10,15,25,50"
 DEFAULT_EXTERNAL_ANCHOR = 0.20
 
 NATURAL_EOS_FLOOR = 0.95
@@ -154,7 +154,7 @@ def parse_thinking_mix(raw: str) -> dict[str, float]:
     """Parse ``--thinking-mix`` into normalized positive mode weights.
 
     Accepts either:
-      - Positional 4-tuple ``max,med,low,off`` (e.g. ``50,20,10,20``)
+      - Positional 4-tuple ``max,med,low,off`` (e.g. ``10,15,25,50``)
       - Named pairs ``mode:weight,...`` or ``mode=weight,...`` (e.g. ``on:50,off:50``)
     """
     s = str(raw).strip()

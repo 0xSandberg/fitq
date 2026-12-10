@@ -326,6 +326,10 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
 
 
 def test_thinking_mix_parsing_and_request_kwargs():
+    assert sc.DEFAULT_THINKING_MIX == "10,15,25,50"
+    mix_default = sc.parse_thinking_mix(sc.DEFAULT_THINKING_MIX)
+    assert mix_default == pytest.approx({"max": 0.10, "med": 0.15, "low": 0.25, "off": 0.50})
+
     mix_pos = sc.parse_thinking_mix("50,20,10,20")
     assert mix_pos == pytest.approx({"max": 0.50, "med": 0.20, "low": 0.10, "off": 0.20})
 
@@ -487,7 +491,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
         assert len(reqs_with_tools) == 4  # 20% of 20 = 4
         ctk_flags = [r["chat_template_kwargs"]["enable_thinking"] for r in srv.requests]
         assert any(ctk_flags) and not all(ctk_flags)
-        assert any(r.get("reasoning_effort") == "high" for r in srv.requests)
+        assert any(r.get("reasoning_effort") in ("high", "medium", "low") for r in srv.requests)
 
     assert out_gz.is_file()
     assert not out_gz.with_name(f"{out_gz.name}.ckpt.jsonl").exists()

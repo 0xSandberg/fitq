@@ -20,6 +20,7 @@ from fitq.budget.rules import WIDTH_ORDER
 from fitq.convert import hout
 from fitq.text import ingest
 from fitq.text.kl_mask import (
+    find_last_think_close_token_pos,
     infer_kl_mask_from_tokens,
     kl_mask_sha256,
     kl_mask_to_hout_scale,
@@ -642,3 +643,140 @@ def test_deepseek_v41_16k_unoffset_topk_carry_and_p0_guards(tmp_path: Path):
     U32 = hinv_chol(A, "test", out_dtype=torch.float32)
     assert U32.dtype == torch.float32
     assert torch.allclose(U32, torch.eye(8, dtype=torch.float32) * 0.5, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------- Think-Close Windowing
+def test_think_close_aware_chat_windowing_and_planted_control(tmp_path: Path):
+    """</think>-aware select_chat_window_start & find_last_think_close_token_pos prevent long reasoning traces
+    from filling a seq_len window with 100% <think> tokens and 0 final-answer tokens (with planted RED control)."""
+
+    class _ThinkSpecialTok:
+        eos_token_id = 3
+        vocab_size = 2048
+        THINK_OPEN = 1500
+        THINK_CLOSE = 1501
+        CUSTOM_CLOSE = 1502
+
+        def apply_chat_template(
+            self,
+            msgs,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+            tools=None,
+        ) -> str:
+            parts = []
+            for m in msgs:
+                body = m.get("content", "")
+                if m.get("reasoning_content"):
+                    body = f"<think>{m['reasoning_content']}</think>{body}"
+                parts.append(f"<|im_start|>{m['role']}\n{body}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            out: list[int] = []
+            i = 0
+            specials = (("<think>", self.THINK_OPEN), ("</think>", self.THINK_CLOSE), ("</custom_think>", self.CUSTOM_CLOSE))
+            while i < len(s):
+                hit = False
+                for tag, tid in specials:
+                    if s.startswith(tag, i):
+                        out.append(tid)
+                        i += len(tag)
+                        hit = True
+                        break
+                if not hit:
+                    out.append(10 + (ord(s[i]) % 200))
+                    i += 1
+            return out
+
+    tok = _ThinkSpecialTok()
+
+    # 1) Long <think> doc: prompt 0..250, <think> 250..2400 (closing tag at 2399), code answer 2400..3000, seq_len=2048
+    n_tok = 3000
+    seq_len = 2048
+    ids = [20] * 250 + [tok.THINK_OPEN] + [30] * (2399 - 251) + [tok.THINK_CLOSE] + [40] * (n_tok - 2400)
+    assert len(ids) == n_tok
+    dmask = [False] * 250 + [True] * (n_tok - 250)
+
+    tc_pos = find_last_think_close_token_pos(ids, dmask, tok)
+    assert tc_pos == 2400
+    assert find_last_think_close_token_pos(torch.tensor(ids), torch.tensor(dmask), tok) == 2400
+
+    # Planted-fault RED control: old windowing (think_close_pos=None) returns w0=0 with ZERO code answer tokens!
+    old_w0 = select_chat_window_start(dmask, seq_len)
+    assert old_w0 == 0
+    old_post_tokens = sum(1 for i in range(old_w0, old_w0 + seq_len) if i >= 2400 and dmask[i])
+    assert old_post_tokens == 0, "planted control: old windowing must drop 100% of post-think answer"
+
+    # Fixed windowing (both list and torch.Tensor): w0 > 0, </think> inside window, ALL 600 code tokens included!
+    for m_in in (dmask, torch.tensor(dmask, dtype=torch.bool)):
+        w0 = select_chat_window_start(m_in, seq_len, think_close_pos=tc_pos)
+        assert w0 > 0
+        assert w0 <= 2399 < w0 + seq_len, "</think> closing tag must stay inside window"
+        post_tokens = sum(1 for i in range(w0, w0 + seq_len) if i >= 2400 and dmask[i])
+        assert post_tokens == 600, f"expected all 600 code answer tokens, got {post_tokens}"
+
+    # 2) Short <think> doc (</think> at 599, tc_pos=600, >= 64 post-think tokens already inside [0..2048)): w0 == 0!
+    ids_short = [20] * 100 + [tok.THINK_OPEN] + [30] * 498 + [tok.THINK_CLOSE] + [40] * 1900
+    dmask_short = [False] * 100 + [True] * (len(ids_short) - 100)
+    tc_short = find_last_think_close_token_pos(ids_short, dmask_short, tok)
+    assert tc_short == 600
+    assert select_chat_window_start(dmask_short, seq_len, think_close_pos=tc_short) == 0
+    assert select_chat_window_start(torch.tensor(dmask_short), seq_len, think_close_pos=tc_short) == 0
+
+    # 3) Normal non-thinking chat doc & unclosed <think> doc & </think> in unmasked user prompt: unchanged!
+    ids_nothink = [20] * 250 + [40] * 2750
+    assert find_last_think_close_token_pos(ids_nothink, dmask, tok) is None
+    assert select_chat_window_start(dmask, seq_len, think_close_pos=None) == 0
+
+    ids_unclosed = [20] * 250 + [tok.THINK_OPEN] + [30] * 2749
+    assert find_last_think_close_token_pos(ids_unclosed, dmask, tok) is None
+
+    ids_prompt_tag = [20] * 50 + [tok.THINK_CLOSE] + [20] * 199 + [40] * 2750
+    assert find_last_think_close_token_pos(ids_prompt_tag, dmask, tok) is None
+
+    # 4) Custom think_end tag from st.chat works cleanly
+    st_custom = type("_St", (), {"chat": {"think_end": "</custom_think>"}})()
+    ids_custom = [20] * 250 + [30] * 2149 + [tok.CUSTOM_CLOSE] + [40] * 600
+    assert find_last_think_close_token_pos(ids_custom, dmask, tok, st=st_custom) == 2400
+
+    # 5) End-to-end ingest_calibration_text shifts long <think> chat doc into </think> + code answer!
+    rec = {
+        "category": "code",
+        "sub_domain": "code_gen",
+        "messages": [
+            {"role": "user", "content": "U" * 80},
+            {"role": "assistant", "reasoning_content": "T" * 1000, "content": "C" * 300},
+        ],
+    }
+    p = tmp_path / "long_think.jsonl"
+    p.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    out = tmp_path / "ing_think"
+    ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    row_ids = torch.load(out / "tokens.pt", weights_only=True)[0].tolist()
+    c_tok = 10 + (ord("C") % 200)
+    assert tok.THINK_CLOSE in row_ids, "ingest must keep </think> inside the windowed row"
+    assert row_ids.count(c_tok) == 300, f"ingest must include all 300 code answer tokens, got {row_ids.count(c_tok)}"
+
+    # 6) auto_sensitivity 2048->1024 sub-windowing also shifts past long <think> when tokenizer is provided
+    cdir = tmp_path / "sens_think"
+    cdir.mkdir()
+    sens_row = [20] * 100 + [tok.THINK_OPEN] + [30] * 1298 + [tok.THINK_CLOSE] + [40] * 648
+    assert len(sens_row) == 2048
+    sens_km = [False] * 100 + [True] * 1948
+    torch.save(torch.tensor([sens_row], dtype=torch.int64), cdir / "tokens.pt")
+    torch.save(torch.tensor([sens_km], dtype=torch.bool), cdir / "kl_mask.pt")
+    (cdir / "manifest.json").write_text(
+        json.dumps({"format": "fitq-calib-ingest/1", "rows": 1, "base_rows": 1, "seq_len": 2048, "row_categories": ["code"]}),
+        encoding="utf-8",
+    )
+    sel_ids, _, _, _, _, _, _, _ = auto_sensitivity._load_calib_tokens_stratified_plan(
+        cdir, max_rows=1, max_tokens=1024, tokenizer=tok, return_kl_mask=True,
+    )
+    sel_list = sel_ids[0].tolist()
+    assert tok.THINK_CLOSE in sel_list, "auto_sensitivity 1024 sub-window must retain </think>"
+    assert sel_list.count(40) == 648, f"auto_sensitivity 1024 sub-window must retain all 648 answer tokens, got {sel_list.count(40)}"
+

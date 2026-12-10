@@ -43,7 +43,11 @@ from fitq.text.chat import (
     _message_char_len,
     _normalize_tool_calls,
 )
-from fitq.text.kl_mask import build_token_kl_mask_from_spans, select_chat_window_start
+from fitq.text.kl_mask import (
+    build_token_kl_mask_from_spans,
+    find_last_think_close_token_pos,
+    select_chat_window_start,
+)
 from fitq.text.schema import (
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
@@ -893,7 +897,11 @@ def _pack_single_bucket(
             meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl)
             sl_key = (doc_sl if (isinstance(doc_sl, str) and doc_sl) else "") if strat_keys is not None else ""
             if n_tok >= seq_len:
-                w0 = select_chat_window_start(dmask, seq_len) if (cdoc is not None and cdoc.messages is not None) else 0
+                if cdoc is not None and cdoc.messages is not None:
+                    tc_pos = find_last_think_close_token_pos(ids, dmask, tok) if n_tok > seq_len else None
+                    w0 = select_chat_window_start(dmask, seq_len, think_close_pos=tc_pos)
+                else:
+                    w0 = 0
                 item0: RowRec = (ids[w0 : w0 + seq_len], dmask[w0 : w0 + seq_len], meta)
                 if strat_keys is not None and sub_langs is not None:
                     first_unbroken_by_sl[sl_key].append(item0)
