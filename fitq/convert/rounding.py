@@ -11,6 +11,7 @@ weights just before the group's first column (GPTQ semantics).
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 import gc
 import math
 import os
@@ -109,9 +110,12 @@ def _lazy_size(n_in: int, d: int, G: int, lazy: int) -> int:
     return min(lazy, n_in)
 
 
-def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float):
+def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float, *, inplace: bool = False):
     """Dead-input handling (diag <= 0: the input never fires, its weight column is zeroed and H gets 1 there; standard
-    GPTQ; counted in the layer stats as dead_in) + relative diagonal damping damp * mean(diag H over live inputs)."""
+    GPTQ; counted in the layer stats as dead_in) + relative diagonal damping damp * mean(diag H over live inputs).
+
+    When ``inplace=True`` and ``W`` is contiguous, dead columns are zeroed on ``W`` directly without allocating a clone.
+    """
     if not bool(torch.isfinite(H).all()):
         raise HessianError("prepare_hessian: input Hessian contains NaN or Inf")
     if not bool(torch.isfinite(W).all()):
@@ -120,14 +124,17 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float):
     H = (H + H.T).mul_(0.5)
     dead = torch.diagonal(H) <= 0
     live = ~dead
-    if bool(dead.any()):
+    has_dead = bool(dead.any())
+    if has_dead:
         H[dead, :] = 0.0
         H[:, dead] = 0.0
-    W = W.clone()
-    W[:, dead] = 0
+    if not (inplace and W.is_contiguous()):
+        W = W.clone()
+    if has_dead:
+        W[:, dead] = 0
     mean_live = torch.diagonal(H)[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=H.dtype, device=H.device)
     H.diagonal().add_(damp * mean_live)
-    if bool(dead.any()):
+    if has_dead:
         H[dead, dead] = 1.0
     if not bool(torch.isfinite(H).all()):
         raise HessianError("prepare_hessian: damped Hessian is non-finite")
@@ -266,12 +273,17 @@ def ldlq(
     what: str = "?",
     *,
     precomputed: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+    inplace: bool = False,
 ) -> torch.Tensor:
-    """Block LDLQ (block_cols d). Returns the dequantised weight [out, in] (fp32)."""
+    """Block LDLQ (block_cols d). Returns the dequantised weight [out, in] (fp32).
+
+    When ``inplace=True``, callers certify that ``W`` will not be read again after rounding so LDLQ can
+    apply error feedback directly on ``W`` without allocating an extra ``[out, in]`` FP32 clone.
+    """
     from fitq.convert.enc import pmvit
 
     with pmvit.deferred_status(every=32, allow_split_microbatch=True):
-        steps = _ldlq_steps(W, H, q, damp, lazy, what, precomputed=precomputed)
+        steps = _ldlq_steps(W, H, q, damp, lazy, what, precomputed=precomputed, inplace=inplace)
         try:
             wb, col = next(steps)
             while True:
@@ -280,15 +292,31 @@ def ldlq(
             return done.value
 
 
-def ldlq_multi(jobs, quantize_many, damp: float = 0.01, lazy: int = 128) -> list[torch.Tensor]:
+def ldlq_multi(
+    jobs,
+    quantize_many,
+    damp: float = 0.01,
+    lazy: int = 128,
+    *,
+    inplace: bool | Sequence[bool] = False,
+) -> list[torch.Tensor]:
     """Block LDLQ of several matrices in lockstep: column block s of every matrix that has one is quantised
     in one `quantize_many(qs, blocks, cols)` call (one encoder call over all their tiles; each tile is its own
     sequence, so every matrix gets the blocks `ldlq` alone gives it). Each matrix's arithmetic is `ldlq`'s, in the same
     order. jobs: list of (W, H, q, what). Returns the dequantised weights in job order."""
     from fitq.convert.enc import pmvit
 
+    if isinstance(inplace, bool):
+        inplace_flags = [inplace] * len(jobs)
+    else:
+        inplace_flags = [bool(v) for v in inplace]
+        if len(inplace_flags) != len(jobs):
+            raise ValueError(f"ldlq_multi: inplace length {len(inplace_flags)} != jobs length {len(jobs)}")
     with pmvit.deferred_status(every=32, allow_split_microbatch=True):
-        steps = [_ldlq_steps(W, H, q, damp, lazy, what) for (W, H, q, what) in jobs]
+        steps = [
+            _ldlq_steps(W, H, q, damp, lazy, what, inplace=flag)
+            for (W, H, q, what), flag in zip(jobs, inplace_flags)
+        ]
         qs = [j[2] for j in jobs]
         out: list[torch.Tensor | None] = [None] * len(jobs)
         live = {i: next(g) for i, g in enumerate(steps)}   # i -> (wb, col) awaiting its quantised block
@@ -313,45 +341,69 @@ def _ldlq_steps(
     what: str,
     *,
     precomputed: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+    inplace: bool = False,
 ):
     """`ldlq`'s body as a generator: yields (block, first column) for every quantisation and receives the dequantised
     block; returns Q (fp32 [out, in])."""
-    W = W.float()
-    n_out, n_in = W.shape
-    q.fit(W, H)
+    W_in = W.float()
+    # Non-fp32 inputs already produced a private copy via .float(); contiguous buffers can be mutated in place
+    # when the caller opted in via inplace=True (never aliasing overlapping/broadcast views).
+    owns_w = (inplace or (W_in is not W)) and W_in.is_contiguous()
+    n_out, n_in = W_in.shape
+    q.fit(W_in, H)
     d = q.block_cols
+    refit_fn = getattr(q, "refit_row_scales", None)
+    need_ref = callable(refit_fn)
     if precomputed is not None:
-        if not torch.isfinite(W).all():
+        if not torch.isfinite(W_in).all():
             raise ValueError(f"{what}: weight matrix contains non-finite values")
         dead, U, Ubinv = precomputed
         if not torch.isfinite(U).all() or (Ubinv is not None and not torch.isfinite(Ubinv).all()):
             raise ValueError(f"{what}: non-finite precomputed Hessian factor")
-        W = W.clone()
-        W[:, dead] = 0
-        refit_fn = getattr(q, "refit_row_scales", None)
-        W_ref = W.clone() if callable(refit_fn) else None
+        has_dead = bool(dead.any())
+        if need_ref:
+            if has_dead:
+                W_ref = W_in if owns_w else W_in.clone()
+                W_ref[:, dead] = 0
+                W_work = W_ref.clone()
+            else:
+                # W_in is untouched during LDLQ; keep it read-only as W_ref and mutate a single working clone.
+                W_ref = W_in
+                W_work = W_in.clone()
+        else:
+            W_ref = None
+            W_work = W_in if owns_w else W_in.clone()
+            if has_dead:
+                W_work[:, dead] = 0
     else:
-        Hd, W = prepare_hessian(H, W, damp)
-        refit_fn = getattr(q, "refit_row_scales", None)
-        W_ref = W.clone() if callable(refit_fn) else None
+        if need_ref:
+            if owns_w and bool(torch.isfinite(H).all()) and bool((torch.diagonal(H) <= 0).any()):
+                Hd, W_ref = prepare_hessian(H, W_in, damp, inplace=True)
+                W_work = W_ref.clone()
+            else:
+                Hd, W_work = prepare_hessian(H, W_in, damp, inplace=False)
+                W_ref = W_work.clone() if bool((torch.diagonal(H) <= 0).any()) else W_in
+        else:
+            Hd, W_work = prepare_hessian(H, W_in, damp, inplace=owns_w)
+            W_ref = None
         U = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32)
         del Hd
         Ubinv = None
         if d > 1:
             nb = n_in // d
             Ub = U.view(nb, d, nb, d).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
-            Ubinv = torch.linalg.solve_triangular(Ub, torch.eye(d, device=W.device, dtype=U.dtype).expand_as(Ub).contiguous(), upper=True)
+            Ubinv = torch.linalg.solve_triangular(Ub, torch.eye(d, device=W_work.device, dtype=U.dtype).expand_as(Ub).contiguous(), upper=True)
         if not torch.isfinite(U).all() or (Ubinv is not None and not torch.isfinite(Ubinv).all()):
             raise ValueError(f"{what}: non-finite Hessian inverse factor")
     G = q.group_cols(n_in)
     assert G % d == 0 and n_in % d == 0, (G, d, n_in)
     B = _lazy_size(n_in, d, G, lazy)
-    Q = torch.empty_like(W)
+    Q = torch.empty_like(W_work)
     for i1 in range(0, n_in, B):
         i2 = min(i1 + B, n_in)
         if i1 % G == 0 and G > B:
-            q.fit_group(W[:, i1:i1 + G], i1)  # all earlier feedback already applied to W[:, i1:]
-        W1 = W[:, i1:i2].clone()
+            q.fit_group(W_work[:, i1:i1 + G], i1)  # all earlier feedback already applied to W_work[:, i1:]
+        W1 = W_work[:, i1:i2].clone()
         E1 = torch.empty_like(W1) if i2 < n_in else None
         U1 = U[i1:i2, i1:i2]
         for j in range(0, i2 - i1, d):
@@ -371,7 +423,8 @@ def _ldlq_steps(
                 if E1 is not None:
                     E1[:, j:j + d] = e
         if i2 < n_in:
-            W[:, i2:] -= E1 @ U[i1:i2, i2:]
+            W_work[:, i2:] -= E1 @ U[i1:i2, i2:]
+    del W_work, U, Ubinv
     if W_ref is not None:
         Q = refit_fn(W_ref, H, Q)
     return Q

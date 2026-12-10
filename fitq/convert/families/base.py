@@ -19,6 +19,7 @@ from fitq.convert.ckpt import Checkpoint
 from fitq.convert.families._common import (
     DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
     DEFAULT_OFFLOAD_HEADROOM_BYTES,
+    DEFAULT_OFFLOAD_TAP_CHUNK,
     OFFLOAD_EXPERTS_MODES,
     _attr,
     dispatch_grouped_experts,
@@ -41,6 +42,7 @@ class FamilyAdapter(ABC):
     read_pool = None
     offload_experts: str = "auto"
     offload_expert_chunk: int | None = None
+    offload_tap_chunk: int | None = None
     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
     offload_log = None
@@ -225,6 +227,7 @@ class FamilyAdapter(ABC):
         *,
         vram_headroom_bytes: int | None = None,
         chunk_budget_bytes: int | None = None,
+        tap_chunk: int | None = None,
         log=None,
     ) -> None:
         if mode not in OFFLOAD_EXPERTS_MODES:
@@ -233,6 +236,10 @@ class FamilyAdapter(ABC):
             if isinstance(chunk_size, bool) or int(chunk_size) < 1:
                 raise ValueError(f"offload_expert_chunk must be a positive integer >= 1, got {chunk_size!r}")
             chunk_size = int(chunk_size)
+        if tap_chunk is not None:
+            if isinstance(tap_chunk, bool) or int(tap_chunk) < 0:
+                raise ValueError(f"tap_chunk must be a non-negative integer >= 0, got {tap_chunk!r}")
+            self.offload_tap_chunk = int(tap_chunk)
         self.offload_experts = mode
         self.offload_expert_chunk = chunk_size
         if vram_headroom_bytes is not None:
@@ -272,6 +279,8 @@ class FamilyAdapter(ABC):
         if len(gu.shape) != 3 or len(dn.shape) != 3 or gu.shape[0] != dn.shape[0] or gu.shape[0] <= 0:
             return set(), None
         E = int(gu.shape[0])
+        D = int(gu.shape[2])
+        I = int(dn.shape[2])
         elem_b = torch.empty((), dtype=self.dtype).element_size()
 
         def _bytes(t) -> int:
@@ -283,6 +292,14 @@ class FamilyAdapter(ABC):
         exp_bytes = _bytes(gu) + _bytes(dn)
         per_exp_bytes = max(1, exp_bytes // E)
         dense_bytes = sum(_bytes(t) for k, t in raw.items() if k not in exp_names)
+        tap_cfg = getattr(self, "offload_tap_chunk", None)
+        tap_c = min(E, DEFAULT_OFFLOAD_TAP_CHUNK if tap_cfg is None else int(tap_cfg))
+        # Peak ExpertTap + expert_hessians GPU working set for C = tap_c experts:
+        # ExpertTap accumulates R [C, D, D] + Rd [C, I, I] + Ad [C, I, I] in fp64 (8 B) and
+        # materializes fp32 copies (4 B) simultaneously in tap.result() (+ Hall [D, D] 12 B):
+        # 12 * C * (D^2 + 2 * I^2) + 12 * D^2 bytes.
+        tap_bytes = (12 * tap_c * (D * D + 2 * I * I) + 12 * D * D) if tap_c > 0 else 0
+        need_bytes = exp_bytes + dense_bytes + tap_bytes
         avail_vram = self._free_vram_bytes()
         trigger = False
         usable = 0
@@ -291,7 +308,7 @@ class FamilyAdapter(ABC):
         elif avail_vram is not None:
             headroom = int(getattr(self, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
             usable = max(0, avail_vram - headroom)
-            trigger = (exp_bytes + dense_bytes) > usable
+            trigger = need_bytes > usable
         if not trigger:
             return set(), None
         explicit = getattr(self, "offload_expert_chunk", None)
@@ -306,7 +323,9 @@ class FamilyAdapter(ABC):
         log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, flush=True))
         reason = (
             "forced (--offload-experts always)" if mode == "always" else
-            f"auto: experts+dense {(exp_bytes + dense_bytes) / (1 << 30):.2f} GiB > "
+            f"auto: experts+dense+tap {need_bytes / (1 << 30):.2f} GiB "
+            f"(experts {exp_bytes / (1 << 30):.2f} + dense {dense_bytes / (1 << 30):.2f} + "
+            f"tap[{tap_c}] {tap_bytes / (1 << 30):.2f}) > "
             f"usable VRAM {usable / (1 << 30):.2f} GiB (free {avail_vram / (1 << 30):.2f} GiB)"
         )
         log_fn(

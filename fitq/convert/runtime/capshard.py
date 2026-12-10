@@ -354,30 +354,39 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
         have_slices = set(meta["slices"])
         if need_slices != have_slices:
             raise AccumCorruptError(f"{adir}: expected slices {sorted(need_slices)}, reduced {sorted(have_slices)}")
-        H_out = {}
-        for idx, k in enumerate(meta["keys"]):
+        for idx in range(len(meta["keys"])):
             sl_p = adir / f"H_{idx:04d}.slices.json"
             if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
                 raise AccumCorruptError(f"{adir}/H_{idx:04d}: incomplete slice set")
-            buf = _mmap_f64(adir / f"H_{idx:04d}.bin", tuple(meta["shapes"][k]), create_zero=False)
-            H_out[k] = (buf.to(dev) / meta["n"][k]).float().cpu()
-            del buf
-        res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
         if meta.get("has_up"):
-            up_out = {}
-            for idx, k in enumerate(meta["up_keys"]):
+            for idx in range(len(meta["up_keys"])):
                 for pfx in ("C", "N"):
                     sl_p = adir / f"{pfx}_{idx:04d}.slices.json"
                     if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
                         raise AccumCorruptError(f"{adir}/{pfx}_{idx:04d}: incomplete slice set")
-                cbuf = _mmap_f64(adir / f"C_{idx:04d}.bin", tuple(meta["up_shapes"][k]), create_zero=False)
-                nbuf = _mmap_f64(adir / f"N_{idx:04d}.bin", tuple(meta["up_shapes"][k]), create_zero=False)
+        H_out = {}
+        for idx, k in enumerate(meta["keys"]):
+            bin_p = adir / f"H_{idx:04d}.bin"
+            buf = _mmap_f64(bin_p, tuple(meta["shapes"][k]), create_zero=False)
+            H_out[k] = (buf.to(dev) / meta["n"][k]).float().cpu()
+            del buf
+            bin_p.unlink(missing_ok=True)
+        res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
+        if meta.get("has_up"):
+            up_out = {}
+            for idx, k in enumerate(meta["up_keys"]):
+                c_p = adir / f"C_{idx:04d}.bin"
+                n_p = adir / f"N_{idx:04d}.bin"
+                cbuf = _mmap_f64(c_p, tuple(meta["up_shapes"][k]), create_zero=False)
+                nbuf = _mmap_f64(n_p, tuple(meta["up_shapes"][k]), create_zero=False)
                 n_k = meta["up_n"][k]
                 up_out[k] = {
                     "C": (cbuf.to(dev) / n_k).float().cpu(),
                     "N": (nbuf.to(dev) / n_k).float().cpu(),
                 }
                 del cbuf, nbuf
+                c_p.unlink(missing_ok=True)
+                n_p.unlink(missing_ok=True)
             res["up"] = up_out
         write_accum_state(d, AccumState.FINALIZED)
         return res

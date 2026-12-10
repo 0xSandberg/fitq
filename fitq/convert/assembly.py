@@ -207,7 +207,7 @@ def _reclaim_pre_assembly_scratch(
         reclaimed += stream_reclaimed
         removed_labels.append("streams")
 
-    # 2. Remove transient capture directory (NEVER when --round-from / --record-to).
+    # 2. Remove transient capture & capshard directories (NEVER delete a --round-from / --record-to recording).
     if not round_from and not record_to:
         tcap = tdir / "capture"
         try:
@@ -220,6 +220,17 @@ def _reclaim_pre_assembly_scratch(
             reclaimed += cap_b
             if cap_b > 0:
                 removed_labels.append("capture")
+    tcs = tdir / "capshard"
+    if tcs.is_dir() and not _path_overlaps(tcs, protected):
+        from fitq.convert.runtime import capshard as _capshard
+        cs_b = _dir_bytes(tcs)
+        for sub_d in list(tcs.iterdir()):
+            if sub_d.is_dir():
+                _capshard.cleanup_accum(sub_d)
+        shutil.rmtree(tcs, ignore_errors=True)
+        reclaimed += cs_b
+        if cs_b > 0:
+            removed_labels.append("capshard")
 
     # 3. Close HoutSource and remove internal hout directory ONLY when built internally for this run.
     if hsrc is not None and hasattr(hsrc, "close") and callable(hsrc.close):
@@ -746,7 +757,13 @@ def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path |
         return False
     shutil.rmtree(work)
     if tdir is not None and tdir.resolve() != wres and tdir.resolve() != fres and not fres.is_relative_to(tdir.resolve()):
-        for sub in ("streams", "capture"):
+        tcs = tdir / "capshard"
+        if tcs.is_dir():
+            from fitq.convert.runtime import capshard as _capshard
+            for sub_d in list(tcs.iterdir()):
+                if sub_d.is_dir():
+                    _capshard.cleanup_accum(sub_d)
+        for sub in ("streams", "capture", "capshard", "hout_work"):
             if (tdir / sub).is_dir():
                 shutil.rmtree(tdir / sub, ignore_errors=True)
         if tdir.is_dir() and not any(tdir.iterdir()):

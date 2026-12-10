@@ -7,6 +7,7 @@ from __future__ import annotations
 from fitq.convert.families._common import (
     DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
     DEFAULT_OFFLOAD_HEADROOM_BYTES,
+    DEFAULT_OFFLOAD_TAP_CHUNK,
     OFFLOAD_EXPERTS_MODES,
     _OffloadedLoopExpertsFn,
     _ROUTER_OK,
@@ -52,6 +53,7 @@ __all__ = [
     "CODE_PATHS",
     "DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES",
     "DEFAULT_OFFLOAD_HEADROOM_BYTES",
+    "DEFAULT_OFFLOAD_TAP_CHUNK",
     "DecoderArch",
     "FamilyAdapter",
     "ModelSettings",

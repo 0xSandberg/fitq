@@ -394,7 +394,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                     del Hoq
             full = f"{unit}.weight"
             q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain else c.quantizer(full))
-            items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None))
+            items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None, consume_w=(Hop is None)))
             meta_b[name] = (role, leader, key, None if slim_vram else W, U, V, plain, c, tuple(W.shape))
             if slim_vram:
                 del W
@@ -1053,7 +1053,13 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         hop_item = None
                     q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain
                          else c.quantizer(full))
-                    items.append(Item(name=full, W=Wr, H=Hr, q=q, Hop=hop_item))
+                    need_it_w = bool(
+                        hop_item is not None
+                        or Hob is not None
+                        or ho_norm is not None
+                        or (down and use_shared_down and Ho_shared_dev is not None)
+                    )
+                    items.append(Item(name=full, W=Wr, H=Hr, q=q, Hop=hop_item, consume_w=(not need_it_w)))
                     aux[full] = (i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e, ho_norm)
                 prof.stop(_ps)
                 return down, Hq, R, items, aux, srec
