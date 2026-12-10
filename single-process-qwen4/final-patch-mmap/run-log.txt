@@ -1,0 +1,1335 @@
+====================================================================================================
+fitq.convert.driver: code t3 (3 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  calib_bs = 1
+  format = 1.0
+  layers = 1
+  moe_dense = twosided
+  vision = omit
+====================================================================================================
+[     6.2s] protect auto: file estimate 55.22 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.0818 (auto)
+[    67.1s] weight files: sha256 of 33 files (61s)
+[    67.2s] building output statistics in t1/fp-2/hout (seed 0, 1 label draw(s), 128 rows; child process)
+hout: row chunks of 28 of 128 rows (5 chunks), 37.6 GiB of work files per chunk in /dev/shm/hout-4bf3c764dabc
+hout: --segment auto -> 1 (row-chunking is active)
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+hout: forward layer 0/40 [rows 0-27, chunk 1/5] 14s (layer read 0.6s, rows 12.8s, files closed 0.0s)
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 1/40 [rows 0-27, chunk 1/5] 13s (layer read 0.1s, rows 12.8s, files closed 0.0s)
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 2/40 [rows 0-27, chunk 1/5] 12s (layer read 0.1s, rows 11.8s, files closed 0.0s)
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 3/40 [rows 0-27, chunk 1/5] 13s (layer read 0.0s, rows 12.6s, files closed 0.0s)
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 4/40 [rows 0-27, chunk 1/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 5/40 [rows 0-27, chunk 1/5] 13s (layer read 0.0s, rows 12.6s, files closed 0.1s)
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 6/40 [rows 0-27, chunk 1/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 7/40 [rows 0-27, chunk 1/5] 10s (layer read 0.0s, rows 10.1s, files closed 0.0s)
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 8/40 [rows 0-27, chunk 1/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.0s)
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 9/40 [rows 0-27, chunk 1/5] 11s (layer read 0.1s, rows 11.0s, files closed 0.0s)
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 10/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.3s, files closed 0.1s)
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 11/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 11.1s, files closed 0.0s)
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 12/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.8s, files closed 0.0s)
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 13/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.0s)
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 14/40 [rows 0-27, chunk 1/5] 12s (layer read 0.0s, rows 12.0s, files closed 0.0s)
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 15/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.4s, files closed 0.0s)
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 16/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.8s, files closed 0.0s)
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 17/40 [rows 0-27, chunk 1/5] 11s (layer read 0.1s, rows 10.5s, files closed 0.0s)
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 18/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.5s, files closed 0.0s)
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 19/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 11.1s, files closed 0.0s)
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 20/40 [rows 0-27, chunk 1/5] 10s (layer read 0.0s, rows 10.2s, files closed 0.1s)
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 21/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.8s, files closed 0.1s)
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 22/40 [rows 0-27, chunk 1/5] 12s (layer read 0.0s, rows 11.9s, files closed 0.0s)
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 23/40 [rows 0-27, chunk 1/5] 11s (layer read 0.1s, rows 10.3s, files closed 0.1s)
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 24/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.6s, files closed 0.1s)
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 25/40 [rows 0-27, chunk 1/5] 12s (layer read 0.0s, rows 11.9s, files closed 0.0s)
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 26/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.2s, files closed 0.1s)
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 27/40 [rows 0-27, chunk 1/5] 10s (layer read 0.0s, rows 10.2s, files closed 0.1s)
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 28/40 [rows 0-27, chunk 1/5] 12s (layer read 0.1s, rows 11.6s, files closed 0.1s)
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 29/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.4s, files closed 0.1s)
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 30/40 [rows 0-27, chunk 1/5] 12s (layer read 0.0s, rows 10.8s, files closed 1.1s)
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 31/40 [rows 0-27, chunk 1/5] 11s (layer read 0.1s, rows 10.2s, files closed 0.1s)
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 32/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.3s, files closed 0.1s)
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 33/40 [rows 0-27, chunk 1/5] 11s (layer read 0.2s, rows 10.3s, files closed 0.1s)
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 34/40 [rows 0-27, chunk 1/5] 12s (layer read 0.0s, rows 11.6s, files closed 0.1s)
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 35/40 [rows 0-27, chunk 1/5] 10s (layer read 0.0s, rows 9.7s, files closed 0.1s)
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 36/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.7s, files closed 0.0s)
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 37/40 [rows 0-27, chunk 1/5] 12s (layer read 0.1s, rows 11.5s, files closed 0.0s)
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: forward layer 38/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.7s, files closed 0.0s)
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 39/40 [rows 0-27, chunk 1/5] 11s (layer read 0.0s, rows 10.4s, files closed 0.0s)
+hout: head [rows 0-27, chunk 1/5] 8s
+[offload-experts] mtp.: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+<work>/py312/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen4ExpTextDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+hout: MTP [rows 0-27, chunk 1/5] 40s -> t1/fp-2/hout_work/carry/c0_k0_mtp.pt
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 39 [rows 0-27, chunk 1/5] 28s (layer read 0.1s, rows 23.9s, statistics 0.4s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c0_k0_layer039.pt
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 38 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.9s, statistics 0.5s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer038.pt
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 37 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 24.1s, statistics 0.4s, files closed 0.0s, saved 4.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer037.pt
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 36 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.6s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer036.pt
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 35 [rows 0-27, chunk 1/5] 27s (layer read 0.1s, rows 23.1s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer035.pt
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 34 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 26.0s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer034.pt
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 33 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.6s, statistics 0.3s, files closed 0.0s, saved 4.0s) -> t1/fp-2/hout_work/carry/c0_k0_layer033.pt
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 32 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.1s, statistics 0.3s, files closed 0.0s, saved 3.9s) -> t1/fp-2/hout_work/carry/c0_k0_layer032.pt
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 31 [rows 0-27, chunk 1/5] 28s (layer read 0.1s, rows 24.0s, statistics 0.2s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer031.pt
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 30 [rows 0-27, chunk 1/5] 32s (layer read 0.1s, rows 27.4s, statistics 0.3s, files closed 0.0s, saved 4.0s) -> t1/fp-2/hout_work/carry/c0_k0_layer030.pt
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 29 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.7s, statistics 0.3s, files closed 0.0s, saved 3.9s) -> t1/fp-2/hout_work/carry/c0_k0_layer029.pt
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 28 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 23.8s, statistics 0.3s, files closed 0.0s, saved 5.0s) -> t1/fp-2/hout_work/carry/c0_k0_layer028.pt
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 27 [rows 0-27, chunk 1/5] 27s (layer read 0.1s, rows 22.6s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer027.pt
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 26 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.1s, statistics 0.3s, files closed 0.0s, saved 4.0s) -> t1/fp-2/hout_work/carry/c0_k0_layer026.pt
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 25 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.8s, statistics 0.3s, files closed 0.0s, saved 3.8s) -> t1/fp-2/hout_work/carry/c0_k0_layer025.pt
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 24 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.5s, statistics 0.3s, files closed 0.0s, saved 4.0s) -> t1/fp-2/hout_work/carry/c0_k0_layer024.pt
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 23 [rows 0-27, chunk 1/5] 28s (layer read 0.1s, rows 23.6s, statistics 0.3s, files closed 0.0s, saved 3.8s) -> t1/fp-2/hout_work/carry/c0_k0_layer023.pt
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 22 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.0s, statistics 0.3s, files closed 0.0s, saved 4.1s) -> t1/fp-2/hout_work/carry/c0_k0_layer022.pt
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 21 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 4.1s) -> t1/fp-2/hout_work/carry/c0_k0_layer021.pt
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 20 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 26.0s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer020.pt
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 19 [rows 0-27, chunk 1/5] 27s (layer read 0.1s, rows 22.7s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer019.pt
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 18 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.8s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer018.pt
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 17 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 26.1s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer017.pt
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 16 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.4s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer016.pt
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 15 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.9s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c0_k0_layer015.pt
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 14 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 27.2s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer014.pt
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 13 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 26.8s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c0_k0_layer013.pt
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 12 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 26.3s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer012.pt
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 11 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.7s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c0_k0_layer011.pt
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 10 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 25.3s, statistics 0.3s, files closed 0.0s, saved 4.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer010.pt
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 9 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.6s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer009.pt
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 8 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c0_k0_layer008.pt
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 7 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.8s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c0_k0_layer007.pt
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 6 [rows 0-27, chunk 1/5] 30s (layer read 0.1s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer006.pt
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 5 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 26.9s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer005.pt
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 4 [rows 0-27, chunk 1/5] 31s (layer read 0.1s, rows 26.9s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer004.pt
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 3 [rows 0-27, chunk 1/5] 29s (layer read 0.1s, rows 24.7s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c0_k0_layer003.pt
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 2 [rows 0-27, chunk 1/5] 32s (layer read 0.1s, rows 27.5s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer002.pt
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 1 [rows 0-27, chunk 1/5] 34s (layer read 0.1s, rows 28.5s, statistics 0.4s, files closed 0.0s, saved 4.5s) -> t1/fp-2/hout_work/carry/c0_k0_layer001.pt
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 0 [rows 0-27, chunk 1/5] 32s (layer read 0.1s, rows 27.5s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c0_k0_layer000.pt
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 0/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.5s, files closed 0.0s)
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 1/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.5s, files closed 0.0s)
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 2/40 [rows 28-55, chunk 2/5] 11s (layer read 0.0s, rows 11.0s, files closed 0.0s)
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 3/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.8s, files closed 0.0s)
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 4/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 5/40 [rows 28-55, chunk 2/5] 12s (layer read 0.0s, rows 11.8s, files closed 0.0s)
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 6/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 12.0s, files closed 0.0s)
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 7/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 10.3s, files closed 0.0s)
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 8/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.4s, files closed 0.0s)
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 9/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.8s, files closed 0.0s)
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 10/40 [rows 28-55, chunk 2/5] 12s (layer read 0.0s, rows 11.3s, files closed 0.0s)
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 11/40 [rows 28-55, chunk 2/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.0s)
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 12/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 12.1s, files closed 0.0s)
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 13/40 [rows 28-55, chunk 2/5] 12s (layer read 0.0s, rows 12.1s, files closed 0.1s)
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 14/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.9s, files closed 0.0s)
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 15/40 [rows 28-55, chunk 2/5] 11s (layer read 0.0s, rows 11.0s, files closed 0.1s)
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 16/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 17/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.0s)
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 18/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 19/40 [rows 28-55, chunk 2/5] 11s (layer read 0.0s, rows 10.5s, files closed 0.0s)
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 20/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.3s, files closed 0.1s)
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 21/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.5s, files closed 0.0s)
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 22/40 [rows 28-55, chunk 2/5] 10s (layer read 0.0s, rows 10.2s, files closed 0.0s)
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 23/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.5s, files closed 0.0s)
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 24/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 11.2s, files closed 0.0s)
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 25/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.2s, files closed 0.0s)
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 26/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 10.7s, files closed 0.0s)
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 27/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 10.8s, files closed 0.0s)
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 28/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.5s, files closed 0.0s)
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 29/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 12.0s, files closed 0.0s)
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 30/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 11.0s, files closed 0.0s)
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 31/40 [rows 28-55, chunk 2/5] 13s (layer read 0.0s, rows 12.6s, files closed 0.0s)
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 32/40 [rows 28-55, chunk 2/5] 12s (layer read 0.1s, rows 11.2s, files closed 0.0s)
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 33/40 [rows 28-55, chunk 2/5] 11s (layer read 0.1s, rows 11.2s, files closed 0.0s)
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 34/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 13.2s, files closed 0.0s)
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 35/40 [rows 28-55, chunk 2/5] 10s (layer read 0.0s, rows 9.8s, files closed 0.0s)
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 36/40 [rows 28-55, chunk 2/5] 12s (layer read 0.0s, rows 11.7s, files closed 0.0s)
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 37/40 [rows 28-55, chunk 2/5] 13s (layer read 0.1s, rows 12.6s, files closed 0.0s)
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 38/40 [rows 28-55, chunk 2/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.1s)
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 39/40 [rows 28-55, chunk 2/5] 13s (layer read 0.0s, rows 12.5s, files closed 0.0s)
+hout: head [rows 28-55, chunk 2/5] 6s
+[offload-experts] mtp.: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: MTP [rows 28-55, chunk 2/5] 39s -> t1/fp-2/hout_work/carry/c1_k0_mtp.pt
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 39 [rows 28-55, chunk 2/5] 31s (layer read 3.5s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer039.pt
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 38 [rows 28-55, chunk 2/5] 34s (layer read 3.9s, rows 26.5s, statistics 0.4s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer038.pt
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 37 [rows 28-55, chunk 2/5] 32s (layer read 3.9s, rows 24.8s, statistics 0.4s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer037.pt
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 36 [rows 28-55, chunk 2/5] 33s (layer read 3.8s, rows 25.6s, statistics 0.4s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c1_k0_layer036.pt
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 35 [rows 28-55, chunk 2/5] 31s (layer read 3.6s, rows 23.4s, statistics 0.4s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer035.pt
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 34 [rows 28-55, chunk 2/5] 34s (layer read 4.0s, rows 26.3s, statistics 0.4s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer034.pt
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 33 [rows 28-55, chunk 2/5] 33s (layer read 4.0s, rows 24.8s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c1_k0_layer033.pt
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 32 [rows 28-55, chunk 2/5] 33s (layer read 3.8s, rows 25.4s, statistics 0.4s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c1_k0_layer032.pt
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 31 [rows 28-55, chunk 2/5] 32s (layer read 3.5s, rows 24.6s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c1_k0_layer031.pt
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 30 [rows 28-55, chunk 2/5] 33s (layer read 3.7s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer030.pt
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 29 [rows 28-55, chunk 2/5] 34s (layer read 3.5s, rows 26.8s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c1_k0_layer029.pt
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 28 [rows 28-55, chunk 2/5] 33s (layer read 3.7s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer028.pt
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 27 [rows 28-55, chunk 2/5] 30s (layer read 3.7s, rows 22.5s, statistics 0.3s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout_work/carry/c1_k0_layer027.pt
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 26 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 25.2s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c1_k0_layer026.pt
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 25 [rows 28-55, chunk 2/5] 34s (layer read 3.9s, rows 25.9s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer025.pt
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 24 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 24.8s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c1_k0_layer024.pt
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 23 [rows 28-55, chunk 2/5] 32s (layer read 3.8s, rows 23.5s, statistics 0.3s, files closed 0.0s, saved 4.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer023.pt
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 22 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 24.0s, statistics 0.3s, files closed 0.0s, saved 4.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer022.pt
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 21 [rows 28-55, chunk 2/5] 34s (layer read 3.9s, rows 24.9s, statistics 0.3s, files closed 0.0s, saved 4.2s) -> t1/fp-2/hout_work/carry/c1_k0_layer021.pt
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 20 [rows 28-55, chunk 2/5] 33s (layer read 4.0s, rows 23.6s, statistics 0.3s, files closed 0.0s, saved 4.3s) -> t1/fp-2/hout_work/carry/c1_k0_layer020.pt
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 19 [rows 28-55, chunk 2/5] 30s (layer read 3.7s, rows 22.8s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer019.pt
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 18 [rows 28-55, chunk 2/5] 33s (layer read 5.1s, rows 24.1s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c1_k0_layer018.pt
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 17 [rows 28-55, chunk 2/5] 34s (layer read 4.0s, rows 25.4s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c1_k0_layer017.pt
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 16 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 25.3s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer016.pt
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 15 [rows 28-55, chunk 2/5] 32s (layer read 3.5s, rows 24.7s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer015.pt
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 14 [rows 28-55, chunk 2/5] 34s (layer read 3.8s, rows 26.7s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c1_k0_layer014.pt
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 13 [rows 28-55, chunk 2/5] 34s (layer read 4.0s, rows 26.4s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer013.pt
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 12 [rows 28-55, chunk 2/5] 34s (layer read 3.8s, rows 26.2s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer012.pt
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 11 [rows 28-55, chunk 2/5] 31s (layer read 3.7s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer011.pt
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 10 [rows 28-55, chunk 2/5] 33s (layer read 3.8s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer010.pt
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 9 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 25.3s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c1_k0_layer009.pt
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 8 [rows 28-55, chunk 2/5] 33s (layer read 3.9s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c1_k0_layer008.pt
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 7 [rows 28-55, chunk 2/5] 30s (layer read 3.9s, rows 23.1s, statistics 0.2s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout_work/carry/c1_k0_layer007.pt
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 6 [rows 28-55, chunk 2/5] 34s (layer read 3.7s, rows 26.6s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c1_k0_layer006.pt
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 5 [rows 28-55, chunk 2/5] 32s (layer read 3.9s, rows 24.6s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer005.pt
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 4 [rows 28-55, chunk 2/5] 36s (layer read 5.3s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer004.pt
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 3 [rows 28-55, chunk 2/5] 31s (layer read 3.5s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout_work/carry/c1_k0_layer003.pt
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 2 [rows 28-55, chunk 2/5] 34s (layer read 4.8s, rows 25.0s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer002.pt
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 1 [rows 28-55, chunk 2/5] 42s (layer read 6.0s, rows 31.2s, statistics 0.4s, files closed 0.0s, saved 3.9s) -> t1/fp-2/hout_work/carry/c1_k0_layer001.pt
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 0 [rows 28-55, chunk 2/5] 34s (layer read 3.9s, rows 26.2s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c1_k0_layer000.pt
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 0/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.0s)
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 1/40 [rows 56-83, chunk 3/5] 14s (layer read 0.1s, rows 13.8s, files closed 0.0s)
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 2/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 12.0s, files closed 0.0s)
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 3/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 11.9s, files closed 0.0s)
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 4/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.2s, files closed 0.0s)
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 5/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 11.8s, files closed 0.0s)
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 6/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 12.1s, files closed 0.0s)
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 7/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.3s, files closed 0.1s)
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 8/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.6s, files closed 0.0s)
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 9/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.7s, files closed 0.0s)
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 10/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.4s, files closed 0.0s)
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 11/40 [rows 56-83, chunk 3/5] 11s (layer read 0.1s, rows 10.8s, files closed 0.0s)
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 12/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 13.1s, files closed 0.1s)
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 13/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 12.2s, files closed 0.0s)
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 14/40 [rows 56-83, chunk 3/5] 13s (layer read 0.0s, rows 12.8s, files closed 0.0s)
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 15/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.3s, files closed 0.0s)
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 16/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 12.0s, files closed 0.1s)
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 17/40 [rows 56-83, chunk 3/5] 14s (layer read 0.1s, rows 13.7s, files closed 0.0s)
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 18/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.9s, files closed 0.0s)
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 19/40 [rows 56-83, chunk 3/5] 13s (layer read 0.0s, rows 12.5s, files closed 0.1s)
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 20/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.3s, files closed 0.0s)
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 21/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 11.6s, files closed 0.0s)
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 22/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.0s)
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 23/40 [rows 56-83, chunk 3/5] 10s (layer read 0.0s, rows 10.1s, files closed 0.0s)
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 24/40 [rows 56-83, chunk 3/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.0s)
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 25/40 [rows 56-83, chunk 3/5] 13s (layer read 0.0s, rows 12.9s, files closed 0.1s)
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 26/40 [rows 56-83, chunk 3/5] 11s (layer read 0.0s, rows 10.3s, files closed 0.1s)
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 27/40 [rows 56-83, chunk 3/5] 11s (layer read 0.1s, rows 11.0s, files closed 0.1s)
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 28/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 12.0s, files closed 0.1s)
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 29/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.2s, files closed 0.1s)
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 30/40 [rows 56-83, chunk 3/5] 12s (layer read 0.1s, rows 11.5s, files closed 0.1s)
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 31/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 11.6s, files closed 0.1s)
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 32/40 [rows 56-83, chunk 3/5] 11s (layer read 0.1s, rows 10.9s, files closed 0.1s)
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 33/40 [rows 56-83, chunk 3/5] 11s (layer read 0.0s, rows 11.0s, files closed 0.1s)
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 34/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 12.0s, files closed 0.1s)
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 35/40 [rows 56-83, chunk 3/5] 11s (layer read 0.1s, rows 10.7s, files closed 0.1s)
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 36/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.5s, files closed 0.1s)
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 37/40 [rows 56-83, chunk 3/5] 11s (layer read 0.0s, rows 11.1s, files closed 0.0s)
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 38/40 [rows 56-83, chunk 3/5] 13s (layer read 0.1s, rows 12.3s, files closed 0.0s)
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 39/40 [rows 56-83, chunk 3/5] 12s (layer read 0.0s, rows 11.7s, files closed 0.0s)
+hout: head [rows 56-83, chunk 3/5] 5s
+[offload-experts] mtp.: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: MTP [rows 56-83, chunk 3/5] 39s -> t1/fp-2/hout_work/carry/c2_k0_mtp.pt
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 39 [rows 56-83, chunk 3/5] 32s (layer read 3.7s, rows 24.1s, statistics 0.4s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer039.pt
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 38 [rows 56-83, chunk 3/5] 34s (layer read 3.9s, rows 26.3s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer038.pt
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 37 [rows 56-83, chunk 3/5] 33s (layer read 4.0s, rows 25.1s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer037.pt
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 36 [rows 56-83, chunk 3/5] 34s (layer read 3.9s, rows 26.0s, statistics 0.4s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer036.pt
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 35 [rows 56-83, chunk 3/5] 31s (layer read 3.6s, rows 23.7s, statistics 0.4s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c2_k0_layer035.pt
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 34 [rows 56-83, chunk 3/5] 34s (layer read 3.6s, rows 25.8s, statistics 0.5s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c2_k0_layer034.pt
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 33 [rows 56-83, chunk 3/5] 33s (layer read 3.8s, rows 25.0s, statistics 0.4s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer033.pt
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 32 [rows 56-83, chunk 3/5] 33s (layer read 4.0s, rows 25.8s, statistics 0.4s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer032.pt
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 31 [rows 56-83, chunk 3/5] 31s (layer read 3.7s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer031.pt
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 30 [rows 56-83, chunk 3/5] 34s (layer read 3.9s, rows 26.5s, statistics 0.4s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer030.pt
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 29 [rows 56-83, chunk 3/5] 33s (layer read 3.7s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer029.pt
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 28 [rows 56-83, chunk 3/5] 33s (layer read 3.8s, rows 25.3s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c2_k0_layer028.pt
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 27 [rows 56-83, chunk 3/5] 32s (layer read 3.5s, rows 24.7s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c2_k0_layer027.pt
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 26 [rows 56-83, chunk 3/5] 33s (layer read 3.9s, rows 26.0s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer026.pt
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 25 [rows 56-83, chunk 3/5] 35s (layer read 3.8s, rows 27.2s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer025.pt
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 24 [rows 56-83, chunk 3/5] 35s (layer read 3.9s, rows 27.4s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer024.pt
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 23 [rows 56-83, chunk 3/5] 31s (layer read 3.4s, rows 24.4s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer023.pt
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 22 [rows 56-83, chunk 3/5] 33s (layer read 3.8s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer022.pt
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 21 [rows 56-83, chunk 3/5] 33s (layer read 3.7s, rows 26.1s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer021.pt
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 20 [rows 56-83, chunk 3/5] 34s (layer read 3.7s, rows 25.9s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer020.pt
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 19 [rows 56-83, chunk 3/5] 29s (layer read 3.4s, rows 22.2s, statistics 0.2s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer019.pt
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 18 [rows 56-83, chunk 3/5] 34s (layer read 5.2s, rows 24.5s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c2_k0_layer018.pt
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 17 [rows 56-83, chunk 3/5] 33s (layer read 5.1s, rows 24.2s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer017.pt
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 16 [rows 56-83, chunk 3/5] 33s (layer read 5.1s, rows 23.8s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer016.pt
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 15 [rows 56-83, chunk 3/5] 32s (layer read 4.7s, rows 23.7s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer015.pt
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 14 [rows 56-83, chunk 3/5] 35s (layer read 3.7s, rows 27.5s, statistics 0.4s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer014.pt
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 13 [rows 56-83, chunk 3/5] 34s (layer read 4.9s, rows 25.6s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer013.pt
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 12 [rows 56-83, chunk 3/5] 33s (layer read 4.8s, rows 24.9s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer012.pt
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 11 [rows 56-83, chunk 3/5] 30s (layer read 4.4s, rows 22.2s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer011.pt
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 10 [rows 56-83, chunk 3/5] 33s (layer read 3.7s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer010.pt
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 9 [rows 56-83, chunk 3/5] 33s (layer read 3.5s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c2_k0_layer009.pt
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 8 [rows 56-83, chunk 3/5] 34s (layer read 3.8s, rows 25.9s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c2_k0_layer008.pt
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 7 [rows 56-83, chunk 3/5] 31s (layer read 3.4s, rows 23.8s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c2_k0_layer007.pt
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 6 [rows 56-83, chunk 3/5] 34s (layer read 3.8s, rows 26.0s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer006.pt
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 5 [rows 56-83, chunk 3/5] 34s (layer read 3.9s, rows 26.6s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer005.pt
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 4 [rows 56-83, chunk 3/5] 35s (layer read 3.8s, rows 27.6s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer004.pt
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 3 [rows 56-83, chunk 3/5] 33s (layer read 3.7s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout_work/carry/c2_k0_layer003.pt
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 2 [rows 56-83, chunk 3/5] 36s (layer read 3.8s, rows 28.5s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c2_k0_layer002.pt
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 1 [rows 56-83, chunk 3/5] 40s (layer read 6.1s, rows 28.5s, statistics 0.4s, files closed 0.0s, saved 4.3s) -> t1/fp-2/hout_work/carry/c2_k0_layer001.pt
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 0 [rows 56-83, chunk 3/5] 36s (layer read 3.9s, rows 28.2s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c2_k0_layer000.pt
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 0/40 [rows 84-111, chunk 4/5] 14s (layer read 0.1s, rows 13.4s, files closed 0.0s)
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 1/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.9s, files closed 0.0s)
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 2/40 [rows 84-111, chunk 4/5] 14s (layer read 0.0s, rows 13.2s, files closed 0.0s)
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 3/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 11.1s, files closed 0.0s)
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 4/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 10.7s, files closed 0.0s)
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 5/40 [rows 84-111, chunk 4/5] 14s (layer read 0.1s, rows 13.1s, files closed 0.1s)
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 6/40 [rows 84-111, chunk 4/5] 11s (layer read 0.1s, rows 10.7s, files closed 0.0s)
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 7/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 10.4s, files closed 0.0s)
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 8/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.0s)
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 9/40 [rows 84-111, chunk 4/5] 11s (layer read 0.1s, rows 10.2s, files closed 0.0s)
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 10/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.3s, files closed 0.0s)
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 11/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.2s, files closed 0.1s)
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 12/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 12.1s, files closed 0.1s)
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 13/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.2s, files closed 0.0s)
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 14/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.9s, files closed 0.0s)
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 15/40 [rows 84-111, chunk 4/5] 12s (layer read 0.0s, rows 11.2s, files closed 0.0s)
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 16/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.6s, files closed 0.1s)
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 17/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.0s)
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 18/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.6s, files closed 0.0s)
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 19/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.5s, files closed 0.0s)
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 20/40 [rows 84-111, chunk 4/5] 10s (layer read 0.0s, rows 10.1s, files closed 0.1s)
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 21/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.9s, files closed 0.0s)
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 22/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.3s, files closed 0.0s)
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 23/40 [rows 84-111, chunk 4/5] 11s (layer read 0.1s, rows 11.2s, files closed 0.0s)
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 24/40 [rows 84-111, chunk 4/5] 13s (layer read 0.0s, rows 13.0s, files closed 0.0s)
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 25/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.9s, files closed 0.1s)
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 26/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 13.0s, files closed 0.0s)
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 27/40 [rows 84-111, chunk 4/5] 12s (layer read 0.0s, rows 11.3s, files closed 0.1s)
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 28/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.6s, files closed 0.0s)
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 29/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 10.9s, files closed 0.0s)
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 30/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.4s, files closed 0.1s)
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 31/40 [rows 84-111, chunk 4/5] 11s (layer read 0.1s, rows 11.1s, files closed 0.1s)
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 32/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.2s, files closed 0.1s)
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 33/40 [rows 84-111, chunk 4/5] 13s (layer read 0.1s, rows 12.8s, files closed 0.1s)
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 34/40 [rows 84-111, chunk 4/5] 12s (layer read 0.1s, rows 11.7s, files closed 0.1s)
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 35/40 [rows 84-111, chunk 4/5] 10s (layer read 0.0s, rows 10.0s, files closed 0.1s)
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 36/40 [rows 84-111, chunk 4/5] 13s (layer read 0.0s, rows 12.8s, files closed 0.1s)
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 37/40 [rows 84-111, chunk 4/5] 12s (layer read 0.0s, rows 11.3s, files closed 0.1s)
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 38/40 [rows 84-111, chunk 4/5] 11s (layer read 0.0s, rows 10.8s, files closed 0.1s)
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 39/40 [rows 84-111, chunk 4/5] 13s (layer read 0.0s, rows 12.3s, files closed 0.1s)
+hout: head [rows 84-111, chunk 4/5] 5s
+[offload-experts] mtp.: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: MTP [rows 84-111, chunk 4/5] 40s -> t1/fp-2/hout_work/carry/c3_k0_mtp.pt
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 39 [rows 84-111, chunk 4/5] 31s (layer read 3.6s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer039.pt
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 38 [rows 84-111, chunk 4/5] 34s (layer read 3.8s, rows 26.1s, statistics 0.3s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout_work/carry/c3_k0_layer038.pt
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 37 [rows 84-111, chunk 4/5] 34s (layer read 4.0s, rows 25.5s, statistics 0.5s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c3_k0_layer037.pt
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 36 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.4s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c3_k0_layer036.pt
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 35 [rows 84-111, chunk 4/5] 31s (layer read 3.6s, rows 23.5s, statistics 0.4s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c3_k0_layer035.pt
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 34 [rows 84-111, chunk 4/5] 34s (layer read 4.0s, rows 26.2s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c3_k0_layer034.pt
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 33 [rows 84-111, chunk 4/5] 34s (layer read 3.8s, rows 26.0s, statistics 0.4s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer033.pt
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 32 [rows 84-111, chunk 4/5] 33s (layer read 3.9s, rows 25.1s, statistics 0.4s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer032.pt
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 31 [rows 84-111, chunk 4/5] 30s (layer read 3.5s, rows 23.2s, statistics 0.4s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer031.pt
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 30 [rows 84-111, chunk 4/5] 33s (layer read 4.0s, rows 25.7s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer030.pt
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 29 [rows 84-111, chunk 4/5] 33s (layer read 3.6s, rows 25.1s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c3_k0_layer029.pt
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 28 [rows 84-111, chunk 4/5] 34s (layer read 3.8s, rows 26.1s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer028.pt
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 27 [rows 84-111, chunk 4/5] 31s (layer read 3.6s, rows 23.9s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c3_k0_layer027.pt
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 26 [rows 84-111, chunk 4/5] 34s (layer read 3.6s, rows 27.0s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer026.pt
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 25 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 26.7s, statistics 0.3s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout_work/carry/c3_k0_layer025.pt
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 24 [rows 84-111, chunk 4/5] 33s (layer read 3.8s, rows 25.7s, statistics 0.4s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer024.pt
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 23 [rows 84-111, chunk 4/5] 31s (layer read 3.6s, rows 24.2s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer023.pt
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 22 [rows 84-111, chunk 4/5] 33s (layer read 3.9s, rows 25.5s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer022.pt
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 21 [rows 84-111, chunk 4/5] 34s (layer read 4.0s, rows 26.3s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer021.pt
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 20 [rows 84-111, chunk 4/5] 33s (layer read 3.9s, rows 25.0s, statistics 0.3s, files closed 0.0s, saved 3.5s) -> t1/fp-2/hout_work/carry/c3_k0_layer020.pt
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 19 [rows 84-111, chunk 4/5] 32s (layer read 3.5s, rows 24.2s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c3_k0_layer019.pt
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 18 [rows 84-111, chunk 4/5] 33s (layer read 3.9s, rows 25.4s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c3_k0_layer018.pt
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 17 [rows 84-111, chunk 4/5] 33s (layer read 3.6s, rows 25.3s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c3_k0_layer017.pt
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 16 [rows 84-111, chunk 4/5] 33s (layer read 3.8s, rows 25.6s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer016.pt
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 15 [rows 84-111, chunk 4/5] 31s (layer read 3.5s, rows 24.3s, statistics 0.3s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout_work/carry/c3_k0_layer015.pt
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 14 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.3s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer014.pt
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 13 [rows 84-111, chunk 4/5] 34s (layer read 3.7s, rows 26.7s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer013.pt
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 12 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.6s, statistics 0.3s, files closed 0.0s, saved 3.2s) -> t1/fp-2/hout_work/carry/c3_k0_layer012.pt
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 11 [rows 84-111, chunk 4/5] 32s (layer read 3.4s, rows 25.0s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer011.pt
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 10 [rows 84-111, chunk 4/5] 34s (layer read 3.8s, rows 26.6s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer010.pt
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 9 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.9s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer009.pt
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 8 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.1s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer008.pt
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 7 [rows 84-111, chunk 4/5] 31s (layer read 3.4s, rows 24.3s, statistics 0.3s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout_work/carry/c3_k0_layer007.pt
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 6 [rows 84-111, chunk 4/5] 35s (layer read 3.8s, rows 27.3s, statistics 0.3s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout_work/carry/c3_k0_layer006.pt
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 5 [rows 84-111, chunk 4/5] 35s (layer read 3.7s, rows 27.6s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer005.pt
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 4 [rows 84-111, chunk 4/5] 34s (layer read 3.6s, rows 26.7s, statistics 0.3s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout_work/carry/c3_k0_layer004.pt
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 3 [rows 84-111, chunk 4/5] 32s (layer read 3.3s, rows 25.6s, statistics 0.2s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout_work/carry/c3_k0_layer003.pt
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 2 [rows 84-111, chunk 4/5] 35s (layer read 3.6s, rows 27.5s, statistics 0.3s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout_work/carry/c3_k0_layer002.pt
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 1 [rows 84-111, chunk 4/5] 40s (layer read 5.2s, rows 29.9s, statistics 0.4s, files closed 0.0s, saved 3.8s) -> t1/fp-2/hout_work/carry/c3_k0_layer001.pt
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 0 [rows 84-111, chunk 4/5] 35s (layer read 3.9s, rows 27.2s, statistics 0.3s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout_work/carry/c3_k0_layer000.pt
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 0/40 [rows 112-127, chunk 5/5] 9s (layer read 0.1s, rows 8.3s, files closed 0.0s)
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 1/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.6s, files closed 0.0s)
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 2/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.6s, files closed 0.0s)
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 3/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 6.0s, files closed 0.0s)
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 4/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 7.0s, files closed 0.0s)
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 5/40 [rows 112-127, chunk 5/5] 9s (layer read 0.1s, rows 8.2s, files closed 0.0s)
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 6/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 6.1s, files closed 0.0s)
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 7/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 5.7s, files closed 0.0s)
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 8/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.5s, files closed 0.0s)
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 9/40 [rows 112-127, chunk 5/5] 10s (layer read 0.1s, rows 9.3s, files closed 0.0s)
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 10/40 [rows 112-127, chunk 5/5] 8s (layer read 0.0s, rows 7.6s, files closed 0.0s)
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 11/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.8s, files closed 0.0s)
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 12/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.3s, files closed 0.0s)
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 13/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.2s, files closed 0.0s)
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 14/40 [rows 112-127, chunk 5/5] 8s (layer read 0.0s, rows 7.8s, files closed 0.0s)
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 15/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.2s, files closed 0.0s)
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 16/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.7s, files closed 0.1s)
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 17/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 7.0s, files closed 0.0s)
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 18/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.4s, files closed 0.0s)
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 19/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.2s, files closed 0.0s)
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 20/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.5s, files closed 0.1s)
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 21/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.2s, files closed 0.0s)
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 22/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.5s, files closed 0.0s)
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 23/40 [rows 112-127, chunk 5/5] 8s (layer read 0.0s, rows 7.4s, files closed 0.0s)
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 24/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 7.0s, files closed 0.1s)
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 25/40 [rows 112-127, chunk 5/5] 8s (layer read 0.0s, rows 7.5s, files closed 0.1s)
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 26/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.7s, files closed 0.0s)
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 27/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 5.9s, files closed 0.0s)
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 28/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.3s, files closed 0.1s)
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 29/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.5s, files closed 0.0s)
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 30/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 7.7s, files closed 0.0s)
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 31/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 5.9s, files closed 0.0s)
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 32/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 5.9s, files closed 0.0s)
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 33/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.5s, files closed 0.0s)
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 34/40 [rows 112-127, chunk 5/5] 8s (layer read 0.1s, rows 8.1s, files closed 0.0s)
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 35/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 6.2s, files closed 0.0s)
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 36/40 [rows 112-127, chunk 5/5] 7s (layer read 0.0s, rows 6.3s, files closed 0.0s)
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 37/40 [rows 112-127, chunk 5/5] 6s (layer read 0.0s, rows 6.2s, files closed 0.1s)
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+hout: forward layer 38/40 [rows 112-127, chunk 5/5] 7s (layer read 0.1s, rows 7.0s, files closed 0.0s)
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: forward layer 39/40 [rows 112-127, chunk 5/5] 8s (layer read 0.0s, rows 7.6s, files closed 0.0s)
+hout: head [rows 112-127, chunk 5/5] 3s, mean CE of the sampled labels 1.0290
+[offload-experts] mtp.: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: MTP [rows 112-127, chunk 5/5] 31s, mean CE of its sampled labels 1.1613 -> t1/fp-2/hout/mtp.pt
+expert-source mmap: layer 38: mapped 2 expert tensors, 1.50 GiB
+expert-source mmap: layer 39: mapped 2 expert tensors, 1.50 GiB
+[offload-experts] layer 39: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 39 [rows 112-127, chunk 5/5] 21s (layer read 3.8s, rows 13.0s, statistics 0.8s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer039.pt
+[offload-experts] layer 38: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 37: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 38 [rows 112-127, chunk 5/5] 24s (layer read 4.1s, rows 15.4s, statistics 1.0s, files closed 0.0s, saved 3.3s) -> t1/fp-2/hout/layer038.pt
+[offload-experts] layer 37: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 36: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 37 [rows 112-127, chunk 5/5] 24s (layer read 4.4s, rows 15.3s, statistics 0.8s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout/layer037.pt
+[offload-experts] layer 36: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 35: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 36 [rows 112-127, chunk 5/5] 24s (layer read 4.1s, rows 14.9s, statistics 0.9s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout/layer036.pt
+[offload-experts] layer 35: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 34: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 35 [rows 112-127, chunk 5/5] 22s (layer read 5.5s, rows 13.2s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer035.pt
+[offload-experts] layer 34: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 33: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 34 [rows 112-127, chunk 5/5] 24s (layer read 3.9s, rows 15.1s, statistics 1.0s, files closed 0.0s, saved 3.8s) -> t1/fp-2/hout/layer034.pt
+[offload-experts] layer 33: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 32: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 33 [rows 112-127, chunk 5/5] 23s (layer read 4.3s, rows 14.0s, statistics 0.9s, files closed 0.0s, saved 3.4s) -> t1/fp-2/hout/layer033.pt
+[offload-experts] layer 32: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 31: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 32 [rows 112-127, chunk 5/5] 24s (layer read 6.2s, rows 13.2s, statistics 0.7s, files closed 0.0s, saved 3.7s) -> t1/fp-2/hout/layer032.pt
+[offload-experts] layer 31: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 30: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 31 [rows 112-127, chunk 5/5] 22s (layer read 3.5s, rows 14.6s, statistics 0.9s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer031.pt
+[offload-experts] layer 30: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 29: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 30 [rows 112-127, chunk 5/5] 21s (layer read 3.8s, rows 13.5s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer030.pt
+[offload-experts] layer 29: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 28: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 29 [rows 112-127, chunk 5/5] 23s (layer read 5.3s, rows 13.6s, statistics 0.6s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout/layer029.pt
+[offload-experts] layer 28: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 27: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 28 [rows 112-127, chunk 5/5] 23s (layer read 3.7s, rows 15.2s, statistics 0.6s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout/layer028.pt
+[offload-experts] layer 27: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 26: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 27 [rows 112-127, chunk 5/5] 20s (layer read 3.4s, rows 12.9s, statistics 0.7s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer027.pt
+[offload-experts] layer 26: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 25: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 26 [rows 112-127, chunk 5/5] 23s (layer read 5.4s, rows 14.0s, statistics 0.6s, files closed 0.0s, saved 3.0s) -> t1/fp-2/hout/layer026.pt
+[offload-experts] layer 25: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 24: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 25 [rows 112-127, chunk 5/5] 25s (layer read 3.8s, rows 17.1s, statistics 0.6s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer025.pt
+[offload-experts] layer 24: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 23: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 24 [rows 112-127, chunk 5/5] 24s (layer read 3.6s, rows 14.6s, statistics 0.7s, files closed 0.0s, saved 4.3s) -> t1/fp-2/hout/layer024.pt
+[offload-experts] layer 23: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 22: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 23 [rows 112-127, chunk 5/5] 20s (layer read 3.3s, rows 13.2s, statistics 0.6s, files closed 0.0s, saved 2.5s) -> t1/fp-2/hout/layer023.pt
+[offload-experts] layer 22: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 21: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 22 [rows 112-127, chunk 5/5] 23s (layer read 3.8s, rows 16.0s, statistics 0.7s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer022.pt
+[offload-experts] layer 21: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 20: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 21 [rows 112-127, chunk 5/5] 25s (layer read 3.7s, rows 15.9s, statistics 0.7s, files closed 0.0s, saved 4.2s) -> t1/fp-2/hout/layer021.pt
+[offload-experts] layer 20: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 19: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 20 [rows 112-127, chunk 5/5] 22s (layer read 3.8s, rows 14.8s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer020.pt
+[offload-experts] layer 19: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 18: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 19 [rows 112-127, chunk 5/5] 21s (layer read 3.4s, rows 14.2s, statistics 0.6s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer019.pt
+[offload-experts] layer 18: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 17: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 18 [rows 112-127, chunk 5/5] 22s (layer read 3.7s, rows 13.1s, statistics 0.8s, files closed 0.0s, saved 4.1s) -> t1/fp-2/hout/layer018.pt
+[offload-experts] layer 17: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 16: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 17 [rows 112-127, chunk 5/5] 21s (layer read 3.6s, rows 13.8s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer017.pt
+[offload-experts] layer 16: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 15: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 16 [rows 112-127, chunk 5/5] 22s (layer read 3.5s, rows 14.5s, statistics 0.6s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer016.pt
+[offload-experts] layer 15: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 14: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 15 [rows 112-127, chunk 5/5] 20s (layer read 3.5s, rows 12.7s, statistics 0.6s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer015.pt
+[offload-experts] layer 14: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 13: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 14 [rows 112-127, chunk 5/5] 23s (layer read 5.1s, rows 14.4s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer014.pt
+[offload-experts] layer 13: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 12: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 13 [rows 112-127, chunk 5/5] 23s (layer read 3.7s, rows 15.6s, statistics 0.6s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer013.pt
+[offload-experts] layer 12: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 11: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 12 [rows 112-127, chunk 5/5] 22s (layer read 3.8s, rows 14.4s, statistics 0.6s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer012.pt
+[offload-experts] layer 11: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 10: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 11 [rows 112-127, chunk 5/5] 21s (layer read 4.7s, rows 13.2s, statistics 0.6s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer011.pt
+[offload-experts] layer 10: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 9: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 10 [rows 112-127, chunk 5/5] 24s (layer read 3.7s, rows 16.2s, statistics 0.6s, files closed 0.0s, saved 3.1s) -> t1/fp-2/hout/layer010.pt
+[offload-experts] layer 9: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 8: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 9 [rows 112-127, chunk 5/5] 23s (layer read 3.8s, rows 14.6s, statistics 0.7s, files closed 0.0s, saved 2.7s) -> t1/fp-2/hout/layer009.pt
+[offload-experts] layer 8: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 7: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 8 [rows 112-127, chunk 5/5] 22s (layer read 3.9s, rows 14.1s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer008.pt
+[offload-experts] layer 7: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 6: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 7 [rows 112-127, chunk 5/5] 21s (layer read 3.5s, rows 13.9s, statistics 0.6s, files closed 0.0s, saved 2.6s) -> t1/fp-2/hout/layer007.pt
+[offload-experts] layer 6: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 5: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 6 [rows 112-127, chunk 5/5] 22s (layer read 3.7s, rows 14.9s, statistics 0.6s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout/layer006.pt
+[offload-experts] layer 5: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 4: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 5 [rows 112-127, chunk 5/5] 23s (layer read 5.1s, rows 14.4s, statistics 0.7s, files closed 0.0s, saved 2.9s) -> t1/fp-2/hout/layer005.pt
+[offload-experts] layer 4: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 3: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 4 [rows 112-127, chunk 5/5] 23s (layer read 4.1s, rows 15.1s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer004.pt
+[offload-experts] layer 3: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 2: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 3 [rows 112-127, chunk 5/5] 23s (layer read 3.6s, rows 14.4s, statistics 0.7s, files closed 0.0s, saved 3.9s) -> t1/fp-2/hout/layer003.pt
+[offload-experts] layer 2: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 2 [rows 112-127, chunk 5/5] 23s (layer read 3.6s, rows 15.9s, statistics 0.7s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer002.pt
+[offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+expert-source mmap: layer 0: mapped 2 expert tensors, 1.50 GiB
+hout: backward layer 1 [rows 112-127, chunk 5/5] 28s (layer read 4.8s, rows 18.2s, statistics 0.8s, files closed 0.0s, saved 3.6s) -> t1/fp-2/hout/layer001.pt
+[offload-experts] layer 0: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+hout: backward layer 0 [rows 112-127, chunk 5/5] 24s (layer read 3.9s, rows 16.6s, statistics 0.6s, files closed 0.0s, saved 2.8s) -> t1/fp-2/hout/layer000.pt
+hout: done -> t1/fp-2/hout/manifest.json
+[  8600.8s] --round-from t1/rec-L1: layers [1] open (recorded by converter {'commit': 'b2f7e38d469f0c1752982ed5d3cee2c77318778f', 'dirty': True})
+[  8601.9s] expert-source mmap: layer 1: mapped 2 expert tensors, 1.50 GiB
+[  8601.9s] [offload-experts] layer 1: keeping 256 routed experts on CPU RAM (1.50 GiB), streaming chunks of 256 experts (1.50 GiB/chunk) [forced (--offload-experts always)]
+[  8635.0s]   model.language_model.layers.1.: 3 linears rounded (3 two-sided) 26.5s
+<work>/py312/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+[  9004.9s]   model.language_model.layers.1.: 256 experts rounded (down-two-sided (shared H_out))
+[  9008.4s] L001: encoder 3276800 sequences, 0 truncation re-runs (0.0000 %)
+[  9008.7s] layer 1: expert parts assembled
+[  9009.0s] layers 1: partial file (no MTP, output layer and embedding; meta.partial lists the layers; readers refuse it unless asked)
+[  9009.1s] protect: role         why   from                   to                     tensors      +GB
+[  9009.1s] protect: linear_attn  floor t3:1x                  t4:1x                        3    0.004
+[  9009.1s] protect: mixer        tiny  t3:1x                  exact                        4    0.014
+[  9009.1s] protect: ple_proj     tiny  t3:1x                  exact                        2    0.034
+[  9009.1s] protect: shared       tiny  t3:1x                  exact                        3    0.005
+[  9009.1s] protect: total                                                                 12    0.057
+[  9137.0s] writing: 930 tensors planned (128s, 12 processes x 2 threads)
+[  9137.0s] write pool plan: pid 122549 (main): 1 sources 0s cpu/wall 1.04 load 0s torch_threads 2 os_threads 52 OMP_NUM_THREADS None
+[  9303.7s] write pool put: pid 122549 (main): 1 sources 1s cpu/wall 1.07 load 0s torch_threads 2 os_threads 52 OMP_NUM_THREADS None
+[  9308.1s] wrote t1/fp-2-out: model.fitq (41.348 GB) + 13 model files
+[  9308.1s] clock (card-s over 1 jobs): statistics 8534, capture 0, rounding 158, packing 248, writing 299, other 70; total 9308; 0.839e9 weights packed

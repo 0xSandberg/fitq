@@ -1,0 +1,24 @@
+up_proj keys: ['layers.1.feed_forward.up_proj', 'layers.2.feed_forward.up_proj'] ...
+down_proj keys: ['layers.1.feed_forward.down_proj', 'layers.2.feed_forward.down_proj'] ...
+
+== up_proj: layers.1.feed_forward.up_proj ==
+checkpoint tensor t        shape=(4, 4096, 4096)  stride=(16777216, 4096, 1)  is_contiguous=True
+mmap view t.T              shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+staged sub v[ids]          shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+sub.clone()                shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+sub.contiguous()           shape=(4, 4096, 4096)  stride=(16777216, 4096, 1)  is_contiguous=True
+clone bytes == contiguous bytes: True
+mmap view bytes == copy-mode bytes: True
+=> copy mode feeds F.linear a CONTIGUOUS weight; mmap mode (unguarded) feeds it a NON-contiguous weight
+
+== down_proj: layers.1.feed_forward.down_proj ==
+checkpoint tensor t        shape=(4, 4096, 4096)  stride=(16777216, 4096, 1)  is_contiguous=True
+mmap view t.T              shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+staged sub v[ids]          shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+sub.clone()                shape=(4, 4096, 4096)  stride=(16777216, 1, 4096)  is_contiguous=False
+sub.contiguous()           shape=(4, 4096, 4096)  stride=(16777216, 4096, 1)  is_contiguous=True
+clone bytes == contiguous bytes: True
+mmap view bytes == copy-mode bytes: True
+=> copy mode feeds F.linear a CONTIGUOUS weight; mmap mode (unguarded) feeds it a NON-contiguous weight
+
+STRIDE_CHECK_DONE

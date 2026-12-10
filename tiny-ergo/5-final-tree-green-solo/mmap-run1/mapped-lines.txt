@@ -1,0 +1,4 @@
+[     4.2s] expert-source mmap: layer 0: mapped 0 expert tensors, 0.00 GiB
+[     4.3s] expert-source mmap: layer 1: mapped 2 expert tensors, 0.25 GiB
+[    36.3s] expert-source mmap: layer 2: mapped 2 expert tensors, 0.25 GiB
+[   124.3s] expert-source mmap: layer 3: mapped 2 expert tensors, 0.25 GiB

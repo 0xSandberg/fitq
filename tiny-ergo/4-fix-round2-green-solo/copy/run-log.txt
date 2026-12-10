@@ -1,0 +1,53 @@
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  embedding = exact
+  format = 1.0
+  moe_dense = twosided
+  rounding = onesided [REFERENCE]
+  vision = int8row
+  width_map = {'sha256': '74f26eab9ba1f6401fcb9004b80ac5a322493bf0f2f2ba56607c0e7548bf4820', 'allow_split': False}
+====================================================================================================
+[     2.6s] protect auto: model settings ergo define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[     2.6s] protect auto: file estimate 1.16 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 0.7931 (auto)
+[     2.6s] width map: 22 keys -> 40 tensors: plain8 16, t2:1x:constrained 4, t2p5:1x:constrained 8, t3:1x:constrained 8, t4:keep512:constrained 4
+[     2.6s] 2 / 2.5-bit weights in this run: 0.201e9 (--allow-lowbit)
+[     4.8s] weight files: sha256 of 5 files (2s)
+<work>/py312/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+[    39.3s]   layers.0.: 4 linears rounded (0 two-sided) 23.6s
+[    40.1s] L000: encoder 0 sequences, 0 truncation re-runs (0.0000 %)
+[    40.3s] layer 0: 34s
+[    40.3s] [offload-experts] layer 1: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[    42.2s]   layer 1: base rows route 8192 expert-tokens; per expert min 1242 median 1637 max 2929, 0 experts without a token
+[    42.4s]   WARNING: layer 1: 4 of 4 experts saw < 8192 tokens (min=2408, zero=0); shrinkage fallback applied
+[    73.6s]   layers.1.: 4 linears rounded (0 two-sided) 25.0s
+[   126.5s]   layers.1.: 4 experts rounded (one-sided)
+[   127.6s] L001: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   127.9s] layer 1: 88s
+[   127.9s] [offload-experts] layer 2: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[   129.6s]   layer 2: base rows route 8192 expert-tokens; per expert min 756 median 1646 max 3787, 0 experts without a token
+[   129.8s]   WARNING: layer 2: 4 of 4 experts saw < 8192 tokens (min=1722, zero=0); shrinkage fallback applied
+[   159.3s]   layers.2.: 4 linears rounded (0 two-sided) 22.6s
+[   243.4s]   layers.2.: 4 experts rounded (one-sided)
+[   245.0s] L002: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   245.3s] layer 2: 117s
+[   245.3s] [offload-experts] layer 3: keeping 4 routed experts on CPU RAM (0.25 GiB), streaming chunks of 4 experts (0.25 GiB/chunk) [forced (--offload-experts always)]
+[   247.1s]   layer 3: base rows route 8192 expert-tokens; per expert min 880 median 1694 max 2972, 0 experts without a token
+[   247.3s]   WARNING: layer 3: 4 of 4 experts saw < 8192 tokens (min=1796, zero=0); shrinkage fallback applied
+[   277.6s]   layers.3.: 4 linears rounded (0 two-sided) 24.0s
+[   331.8s]   layers.3.: 4 experts rounded (one-sided)
+[   333.0s] L003: encoder 524288 sequences, 0 truncation re-runs (0.0000 %)
+[   333.3s] layer 3: 88s
+[   334.3s]   head Hessian kept: t1/tfx2b-copy.work/head_hessian.pt (4096 tokens)
+[   350.2s]   output layer: plain 8-bit, LDLQ on the head Hessian, proxy 1.46e-05
+[   350.2s]   embedding: exact
+[   350.3s] pre-assembly cleanup: reclaimed 0.134 GB of finished scratch (streams)
+[   350.3s] WARNING: <work>/ergo-tiny/tiny-src has no LICENSE file: the output folder will carry none (check the model license requirements for redistribution)
+[   350.4s] protect: role         why   from                   to                     tensors      +GB
+[   350.4s] protect: total                                                                  0    0.000
+[   352.1s] writing: 116 tensors planned (2s, 12 processes x 2 threads)
+[   352.1s] write pool plan: pid 100375 (main): 4 sources 0s cpu/wall 1.02 load 0s torch_threads 2 os_threads 60 OMP_NUM_THREADS None
+[   354.3s] write pool put: pid 101302: 1 sources 1s cpu/wall 1.00 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 101305: 1 sources 0s cpu/wall 1.00 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 101306: 1 sources 1s cpu/wall 0.96 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2; pid 101307: 1 sources 1s cpu/wall 1.02 load 0s torch_threads 2 os_threads 3 OMP_NUM_THREADS 2
+[   357.0s] wrote t1/tfx2b-copy: model.fitq (1.385 GB) + 4 model files
+[   357.0s] clock (card-s over 1 jobs): statistics 0, capture 11, rounding 172, packing 159, writing 7, other 8; total 357; 0.973e9 weights packed

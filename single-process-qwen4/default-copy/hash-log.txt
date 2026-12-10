@@ -1,0 +1,9 @@
+# gate record / hash log — arm bp-0 (ladder (a), <host> <lease>, runner bp-ladder2.sh)
+# record written 2026-12-10 by <author>, transcribed from the runner task output
+arm: bp-0
+tree: fitq-src-bprime (upstream main 0652918 + qwen4x transformers-5.26 shim + B' patch)
+argv: baseline verbatim (src-qwen4-35b --bits 3 --seed 0 --vision omit --layers 1 --calib-bs 1 --round-from t1/rec-L1) extra-args: (none: default copy)
+rc: 0   wall_seconds: 3667
+Weights SHA-256: e0006b59ec76d64ae4ed48cdffd51654a8b4f5d64d4a621c3125ce8b60d60cb4
+gate: GATE_MATCH (== baseline e0006b59ec76d64ae4ed48cdffd51654a8b4f5d64d4a621c3125ce8b60d60cb4)
+deletion: success-path rm of t1/bp-0 + t1/bp-0-out after this gate; du before=75153MiB (sum)

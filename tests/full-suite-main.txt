@@ -1,0 +1,1372 @@
+......FFF............................................................... [ 27%]
+.............FF.FF......................FFs..........................sss [ 54%]
+s.sss..........................ssssssss...........s..................... [ 81%]
+................................................                         [100%]
+=================================== FAILURES ===================================
+________ test_codechoice_value_equality_grouping_and_planted_fault_red _________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75078ab39970>
+
+    def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
+        """Two distinct CodeChoice instances with identical parameters group into ONE batched kernel launch
+        (both one-sided and two-sided), while distinct keeps stay separated. Planted-fault control proves
+        object-identity fragmentation splits launches and fails the batching gate."""
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(20261207)
+        m, n = 32, 32  # 2x2 tiles -> 2 column blocks
+        W1 = torch.randn(m, n, device=dev)
+        W2 = torch.randn(m, n, device=dev)
+        H1 = torch.eye(n, device=dev)
+        H2 = torch.eye(n, device=dev)
+    
+        # Distinct CodeChoice objects with identical parameters
+        c1 = CodeChoice("t4", effort="keep128", kernel="generic")
+        c2 = CodeChoice("t4", effort="keep128", kernel="generic")
+        assert c1 is not c2
+        assert c1.batch_key() == c2.batch_key()
+    
+        # Equivalent keep via different effort spellings (1x vs keep1024 on t4) also share batch_key
+        c_1x = CodeChoice("t4", effort="1x", kernel="generic")
+        c_k1k = CodeChoice("t4", effort="keep1024", kernel="generic")
+        assert c_1x.batch_key() == c_k1k.batch_key()
+        # Different keep MUST NOT share batch_key
+        c_k512 = CodeChoice("t4", effort="keep512", kernel="generic")
+        assert c_k512.batch_key() != c_k1k.batch_key()
+    
+        # Track encode call count and tile batch sizes on _TileTrellisQuantizer.quantize_many
+        orig_qm = _TileTrellisQuantizer.quantize_many
+        calls: list[int] = []
+    
+        def spy_qm(cls, qs, Wbs, b0s):
+            calls.append(len(qs))
+            return orig_qm.__func__(cls, qs, Wbs, b0s)
+    
+        monkeypatch.setattr(_TileTrellisQuantizer, "quantize_many", classmethod(spy_qm))
+    
+        # 1. One-sided: two distinct CodeChoice instances MUST batch together (len(qs)==2 per column block -> 2 calls)
+        calls.clear()
+>       res_batched = round_items(
+            [
+                Item(name="m1", W=W1, H=H1, q=c1.quantizer("m1")),
+                Item(name="m2", W=W2, H=H2, q=c2.quantizer("m2")),
+            ],
+            damp=0.01,
+            lazy=32,
+        )
+
+fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py:249: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:694: in _round_storage_order
+    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/rounding.py:266: in ldlq_multi
+    qbs = quantize_many([qs[i] for i in idx], [live[i][0] for i in idx], [live[i][1] for i in idx])
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:689: in quantize_many
+    outs = cls.quantize_many(qs, wbs, cols)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py:243: in spy_qm
+    return orig_qm.__func__(cls, qs, Wbs, b0s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+_______ test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact ________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x750796a27230>
+
+    def test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact(monkeypatch):
+        """round_experts groups unsaved sub-chunks across expert_chunk boundaries into one round_items call
+        (even across saved-chunk gaps on resume), producing bit-identical results in exact expert order."""
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(20261208)
+        E, I, D = 12, 32, 32
+        ex = types.SimpleNamespace(
+            gate_up_proj=torch.randn(E, 2 * I, D, dtype=torch.float32, device=dev),
+            down_proj=torch.randn(E, D, I, dtype=torch.float32, device=dev),
+            act_fn=torch.nn.functional.silu,
+        )
+        x = torch.randn(32, D, dtype=torch.float32)
+        idx = torch.randint(0, E, (32, 2), dtype=torch.long)
+        w = torch.full((32, 2), 0.5, dtype=torch.float32)
+        rec_calls = [(x, idx, w)]
+    
+        c_t6 = CodeChoice("t6", effort="keep64", kernel="generic")
+        c_t3 = CodeChoice("t3", effort="keep64", kernel="generic")
+        st = _dummy_moe_settings()
+        pfx = "model.language_model.layers.0."
+        wchoice = {}
+        for e in range(E):
+            cc = c_t3 if e % 3 == 0 else c_t6
+            wchoice[f"{pfx}mlp.experts.{e}.gate_up"] = cc
+            wchoice[f"{pfx}mlp.experts.{e}.down"] = cc
+    
+        # Baseline: forced 1 sub-chunk per round_items call (max_batch_exps = expert_chunk = 4)
+        ctx_ref = LayerCtx(
+            choice=c_t6,
+            rots=Rotations(0, dev),
+            device=dev,
+            twosided=False,
+            experts_twosided=False,
+            expert_chunk=4,
+            width_choice=wchoice,
+            settings=st,
+        )
+        monkeypatch.setattr(fq_layer, "_max_onesided_expert_batch", lambda *a, **kw: 4)
+>       recs_ref, stats_ref, _ = round_experts(ex, 0, pfx, "L0", "", rec_calls, None, ctx_ref, lambda *_: None, tap_chunk=12)
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py:368: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:1131: in round_experts
+    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:694: in _round_storage_order
+    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/rounding.py:266: in ldlq_multi
+    qbs = quantize_many([qs[i] for i in idx], [live[i][0] for i in idx], [live[i][1] for i in idx])
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:689: in quantize_many
+    outs = cls.quantize_many(qs, wbs, cols)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:511: in forward
+    return self._forward_generic(X, cs, ce, K, par0)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:542: in _forward_generic
+    gl, gp, status, _ = load("hx_pmvit").forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
+                        ^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+______________ test_scale_floor_amp_guard_planted_fault_still_red ______________
+
+    def test_scale_floor_amp_guard_planted_fault_still_red():
+        """Fast scale_floor_amp guard skips FP64 math on normal rows while still raising ValueError on a floored tiny row."""
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        cc = CodeChoice("t4", effort="keep64", kernel="generic")
+        q = cc.quantizer("tiny_floor_test")
+        W = torch.randn(16, 16, dtype=torch.float32, device=dev)
+        W[3, :] = 0.0
+        W[3, 0] = 1e-7  # non-zero tiny row whose fp16 RMS rounds to 0 -> hits SCALE_FLOOR
+        H = torch.eye(16, dtype=torch.float32, device=dev)
+        q.fit(W, H)
+        q.fit_group(W, 0)
+        assert bool(q._floored_nz[3, 0])
+        with pytest.raises(ValueError, match="scale-floor"):
+>           q.quantize(W, 0)
+
+fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py:449: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+fitq-src-cimain/fitq/convert/trellis.py:103: in quantize
+    return type(self).quantize_many([self], [Wb], [b0])[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+_____ test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault _____
+
+tmp_path = PosixPath('/tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7507471ef530>
+
+    def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_path: Path, monkeypatch):
+        """End-to-end driver.main() test proving:
+          1. Internal work/hout/layer###.pt files are pruned strictly layer-by-layer right after commit + save_state.
+          2. External --hout DIR and --keep-work retain 100% of layer###.pt files.
+          3. Crashing mid-trunk (after layer 0 pruned work/hout/layer000.pt) resumes cleanly to a byte-identical
+             model.fitq with intact meta.hout.files_read.
+          4. Planted fault (RED): deleting or corrupting work/hout/layer001.pt for an un-assembled layer refuses loudly.
+        """
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        model_dir, _ = _make_tiny_llama_hf_model(tmp_path / "model", n_layers=3, hidden=64, vocab=64)
+        tokens_p = tmp_path / "tokens.pt"
+        ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(9), dtype=torch.int64)
+        torch.save(ids, tokens_p)
+    
+        def _base_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
+            argv = [
+                "--model", str(model_dir),
+                "--text-legacy", str(tokens_p),
+                "--bits", "4",
+                "--code", "t4",
+                "--effort", "1x",
+                "--kernel", "generic",
+                "--head", "int8row",
+                "--calib-bs", "2",
+                "--write-procs", "1",
+                "--quality-rows", "0",
+                "--device", dev,
+                "--out", str(out_dir),
+                "--work", str(work_dir),
+            ]
+            if extra:
+                argv += extra
+            return argv
+    
+        # 1. Baseline uninterrupted run (with --keep-work so work/hout is built once and kept as our reference hout)
+        out_keep = tmp_path / "out_keep"
+        work_keep = tmp_path / "work_keep"
+>       driver.main(_base_argv(out_keep, work_keep, ["--keep-work"]))
+
+fitq-src-cimain/tests/test_disk_wins.py:1143: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+fitq-src-cimain/fitq/convert/driver.py:2564: in main
+    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1339: in quantise_layer
+    got = dense_part(layer, l, hres, hl["dense"], ctx)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1237: in dense_part
+    _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1161: in _dense_stage_sharded
+    return round_dense(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:410: in round_dense
+    res = round_items(items, damp=ctx.damp, lazy=ctx.lazy)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:638: in _round_storage_order
+    res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:464: in ldlq2_multi
+    _lockstep(jobs, tr)
+fitq-src-cimain/fitq/convert/twosided.py:392: in _lockstep
+    Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:103: in quantize
+    return type(self).quantize_many([self], [Wb], [b0])[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+----------------------------- Captured stdout call -----------------------------
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  calib_bs = 2
+  format = 1.0
+  head = int8row
+  kernel = generic
+  text_legacy = tokens.pt [REFERENCE]
+  upstream = {'form': 'measured-eta/layer', 'lam': 0.5, 'rho': 0.25}
+====================================================================================================
+[    51.8s] protect auto: model settings llama define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[    51.8s] protect auto: file estimate 0.00 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 1.0000 (auto)
+[    51.8s] weight files: sha256 of 1 files (0s)
+[    51.8s] building output statistics in /tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0/work_keep/hout (seed 0, 1 label draw(s), 2 rows; child process)
+hout: row chunks of 2 of 2 rows (1 chunks), 0.0 GiB of work files per chunk in /dev/shm/hout-dc7de3cf3179
+hout: --segment auto -> 1 (non-CUDA device)
+hout: forward layer 0/3 0s (layer read 0.0s, rows 0.1s, files closed 0.0s)
+hout: forward layer 1/3 0s (layer read 0.0s, rows 0.0s, files closed 0.0s)
+hout: forward layer 2/3 0s (layer read 0.0s, rows 0.0s, files closed 0.0s)
+hout: head 0s, mean CE of the sampled labels 4.0537
+hout: backward layer 2 0s (layer read 0.0s, rows 0.0s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0/work_keep/hout/layer002.pt
+hout: backward layer 1 0s (layer read 0.0s, rows 0.0s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0/work_keep/hout/layer001.pt
+hout: backward layer 0 0s (layer read 0.0s, rows 0.0s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0/work_keep/hout/layer000.pt
+hout: done -> /tmp/pytest-of-<host>/pytest-0/test_per_layer_hout_pruning_mi0/work_keep/hout/manifest.json
+[    58.9s]   layer 0: upstream error tr(N)/tr(H) over 4 inputs: min 5.16e-05 median 7.883e-05 max 0.0002019
+----------------------------- Captured stderr call -----------------------------
+<work>/fitq-src-cimain/fitq/convert/arch.py:1176: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_causal_mask`. Use `cache` instead.
+  t: _mask_fn(fn)(**mk)
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `LlamaDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+___________ test_pre_table_stream_reclaim_and_mid_table_crash_resume ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-<host>/pytest-0/test_pre_table_stream_reclaim_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75078056dcd0>
+
+    def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, monkeypatch):
+        """End-to-end driver.main() test with host-side lookup tables and rotated plain8 lm_head proving:
+          1. streams/, capture/, and remaining internal hout/ are deleted STRICTLY BEFORE encode_tables runs.
+          2. Simulating a crash halfway through encode_tables (1 of 2 TABLE.parts written) resumes cleanly
+             WITHOUT recreating streams/ (Stream.__init__ is never called!), finishes TABLE.parts, and produces
+             a byte-identical model.fitq passing fitq verify.
+        """
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        model_dir, settings_p = _make_tiny_llama_hf_model(
+            tmp_path / "model_tbl", n_layers=2, hidden=64, vocab=64, with_tables=True,
+        )
+        assert settings_p is not None
+        tokens_p = tmp_path / "tokens.pt"
+        ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(11), dtype=torch.int64)
+        torch.save(ids, tokens_p)
+    
+        def _tbl_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
+            argv = [
+                "--model", str(model_dir),
+                "--model-settings", str(settings_p),
+                "--text-legacy", str(tokens_p),
+                "--bits", "4",
+                "--code", "t4",
+                "--effort", "1x",
+                "--kernel", "generic",
+                "--head", "plain8",
+                "--table", "int8row",
+                "--calib-bs", "2",
+                "--write-procs", "1",
+                "--quality-rows", "0",
+                "--device", dev,
+                "--out", str(out_dir),
+                "--work", str(work_dir),
+            ]
+            if extra:
+                argv += extra
+            return argv
+    
+        # 1. Baseline uninterrupted run (reuses built hout_ref)
+        out_base = tmp_path / "out_base"
+        work_base = tmp_path / "work_base"
+>       driver.main(_tbl_argv(out_base, work_base, ["--keep-work"]))
+
+fitq-src-cimain/tests/test_disk_wins.py:1281: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+fitq-src-cimain/fitq/convert/driver.py:2564: in main
+    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1339: in quantise_layer
+    got = dense_part(layer, l, hres, hl["dense"], ctx)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1237: in dense_part
+    _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1161: in _dense_stage_sharded
+    return round_dense(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:410: in round_dense
+    res = round_items(items, damp=ctx.damp, lazy=ctx.lazy)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:638: in _round_storage_order
+    res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:464: in ldlq2_multi
+    _lockstep(jobs, tr)
+fitq-src-cimain/fitq/convert/twosided.py:392: in _lockstep
+    Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:103: in quantize
+    return type(self).quantize_many([self], [Wb], [b0])[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+----------------------------- Captured stdout call -----------------------------
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  calib_bs = 2
+  format = 1.0
+  kernel = generic
+  table = int8row
+  text_legacy = tokens.pt [REFERENCE]
+  upstream = {'form': 'measured-eta/layer', 'lam': 0.5, 'rho': 0.25}
+====================================================================================================
+[    59.3s] protect auto: model settings llama_with_tables_test define no family protect constants; using universal defaults (share_min=0.99, floor_bits=4)
+[    59.3s] protect auto: file estimate 0.00 GB, tiny < 0.0001 per tensor or < 0.001 per role, floor 4-bit when usage >= 10 x bulk 1.0000 (auto)
+[    59.3s] weight files: sha256 of 1 files (0s)
+[    59.3s] building output statistics in /tmp/pytest-of-<host>/pytest-0/test_pre_table_stream_reclaim_0/work_base/hout (seed 0, 1 label draw(s), 2 rows; child process)
+hout: row chunks of 2 of 2 rows (1 chunks), 0.0 GiB of work files per chunk in /dev/shm/hout-5b7346e23205
+hout: --segment auto -> 1 (non-CUDA device)
+hout: forward layer 0/2 0s (layer read 0.0s, rows 0.1s, files closed 0.0s)
+hout: forward layer 1/2 0s (layer read 0.0s, rows 0.0s, files closed 0.0s)
+hout: head 0s, mean CE of the sampled labels 4.1539
+hout: backward layer 1 0s (layer read 0.0s, rows 0.0s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_pre_table_stream_reclaim_0/work_base/hout/layer001.pt
+hout: backward layer 0 0s (layer read 0.0s, rows 0.0s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_pre_table_stream_reclaim_0/work_base/hout/layer000.pt
+hout: done -> /tmp/pytest-of-<host>/pytest-0/test_pre_table_stream_reclaim_0/work_base/hout/manifest.json
+[    66.2s]   layer 0: upstream error tr(N)/tr(H) over 4 inputs: min 4.235e-05 median 7.672e-05 max 0.0001974
+----------------------------- Captured stderr call -----------------------------
+<work>/fitq-src-cimain/fitq/convert/arch.py:1176: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_causal_mask`. Use `cache` instead.
+  t: _mask_fn(fn)(**mk)
+<work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `LlamaDecoderLayer.forward`. Use `cache` instead.
+  return forward(self, *args, **kwargs)
+__ test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes __
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x750746440860>
+
+    def test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes(monkeypatch):
+        """Shared [D, D] H_out activates on routed down_proj with per-expert out_signs and damp_out=1.0,
+        preserves exact +0 B file size, falls back cleanly when absent or twosided=False, and actually
+        lowers H_out-weighted error (planted-fault control fails RED if H_out is ignored)."""
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(20261208)
+        E, I, D = 4, 32, 64
+        ex = types.SimpleNamespace(
+            gate_up_proj=torch.randn(E, 2 * I, D, dtype=torch.float32, device=dev) * 0.1,
+            down_proj=torch.randn(E, D, I, dtype=torch.float32, device=dev) * 0.1,
+            act_fn=torch.nn.functional.silu,
+        )
+        x = torch.randn(48, D, dtype=torch.float32)
+        idx = torch.randint(0, E, (48, 2), dtype=torch.long)
+        w = torch.full((48, 2), 0.5, dtype=torch.float32)
+        rec_calls = [(x, idx, w)]
+    
+        # Strongly anisotropic [D, D] shared_expert.down_proj H_out (non-diagonal + skewed spectrum)
+        g_ho = torch.Generator(device="cpu").manual_seed(77)
+        A = torch.randn(D, D, generator=g_ho, dtype=torch.float32)
+        scale = torch.cat([torch.full((D // 4,), 25.0), torch.full((3 * D // 4,), 0.25)])
+        A = A * scale[:, None]
+        Ho_shared = (A @ A.T) / D
+        Ho_shared = 0.5 * (Ho_shared + Ho_shared.T)
+    
+        c_t3 = CodeChoice("t3", effort="keep64", kernel="generic")
+        st = _dummy_moe_settings()
+        pfx = "model.language_model.layers.0."
+    
+        # 1. Baseline: one-sided (shared_down_hout=None)
+        ctx_one = LayerCtx(
+            choice=c_t3,
+            rots=Rotations(0, dev),
+            device=dev,
+            damp_out=1.0,
+            twosided=True,
+            experts_twosided=False,
+            expert_chunk=4,
+            keep_orig=True,
+            settings=st,
+        )
+>       recs_one, stats_one, orig_one = round_experts(
+            ex, 0, pfx, "L0", "", rec_calls, None, ctx_one, lambda *_: None, tap_chunk=4, shared_down_hout=None
+        )
+
+fitq-src-cimain/tests/test_down_hout_and_guards.py:151: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:1131: in round_experts
+    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:694: in _round_storage_order
+    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/rounding.py:266: in ldlq_multi
+    qbs = quantize_many([qs[i] for i in idx], [live[i][0] for i in idx], [live[i][1] for i in idx])
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:689: in quantize_many
+    outs = cls.quantize_many(qs, wbs, cols)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:511: in forward
+    return self._forward_generic(X, cs, ce, K, par0)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:542: in _forward_generic
+    gl, gp, status, _ = load("hx_pmvit").forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
+                        ^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+____ test_round_experts_shared_down_hout_composes_with_offload_and_batching ____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x750746462060>
+
+    def test_round_experts_shared_down_hout_composes_with_offload_and_batching(monkeypatch):
+        """Shared down_proj H_out produces bit-identical results across Stream C (--offload-experts CPU tensors)
+        and Stream D cross-chunk / slim chunked batching."""
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(99)
+        E, I, D = 6, 32, 32
+        gu_cpu = torch.randn(E, 2 * I, D, dtype=torch.float32) * 0.1
+        dn_cpu = torch.randn(E, D, I, dtype=torch.float32) * 0.1
+        x = torch.randn(32, D, dtype=torch.float32)
+        idx = torch.randint(0, E, (32, 2), dtype=torch.long)
+        w = torch.full((32, 2), 0.5, dtype=torch.float32)
+        rec_calls = [(x, idx, w)]
+        A = torch.randn(D, D)
+        Ho_shared = 0.5 * ((A @ A.T) / D + ((A @ A.T) / D).T)
+    
+        c_t4 = CodeChoice("t4", effort="keep64", kernel="generic")
+        st = _dummy_moe_settings()
+        pfx = "model.language_model.layers.0."
+    
+        # Reference: resident on dev, all 6 experts batched together (max_batch_exps=32)
+        ex_res = types.SimpleNamespace(
+            gate_up_proj=gu_cpu.to(dev),
+            down_proj=dn_cpu.to(dev),
+            act_fn=torch.nn.functional.silu,
+        )
+        monkeypatch.setattr(fq_layer, "_max_shared_down_expert_batch", lambda *a, **kw: 32)
+        ctx_ref = LayerCtx(choice=c_t4, rots=Rotations(0, dev), device=dev, twosided=True, experts_twosided=False, expert_chunk=2, settings=st)
+>       recs_ref, _, _ = round_experts(
+            ex_res, 0, pfx, "L0", "", rec_calls, None, ctx_ref, lambda *_: None, tap_chunk=6, shared_down_hout=Ho_shared
+        )
+
+fitq-src-cimain/tests/test_down_hout_and_guards.py:282: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:1131: in round_experts
+    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:638: in _round_storage_order
+    res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:464: in ldlq2_multi
+    _lockstep(jobs, tr)
+fitq-src-cimain/fitq/convert/twosided.py:392: in _lockstep
+    Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:103: in quantize
+    return type(self).quantize_many([self], [Wb], [b0])[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+___________ test_recorder_tap_hout_stats_and_round_experts_bit_exact ___________
+
+    def test_recorder_tap_hout_stats_and_round_experts_bit_exact():
+        from fitq.convert.arch import grouped_experts_forward
+        from fitq.convert.capture import ExpertRecorder, ExpertTap
+        from fitq.convert.hout import _ExpertStats
+        from fitq.convert.layer import LayerCtx, round_experts
+        from fitq.format.codes import CodeChoice
+        from fitq.format.hadamard import Rotations
+        from fitq.format.records import PackedTensor, SignVector
+    
+        dev = _test_device()
+        dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+        E, D, I, T, K = 16, 128, 128, 64, 4
+        ex_gpu = _SyntheticExperts(E, D, I, dtype=dtype, device=dev, seed=7)
+        ex_gpu.forward = grouped_experts_forward.__get__(ex_gpu)
+        ex_cpu = _clone_experts_to_cpu(ex_gpu, chunk_size=3)
+        ex_cpu.forward = grouped_experts_forward.__get__(ex_cpu)
+    
+        g = torch.Generator().manual_seed(9)
+        calls_in = []
+        for _ in range(3):
+            x = (torch.randn(T, D, generator=g) * 0.4).to(device=dev, dtype=dtype)
+            idx, wts = _make_routing(T, E, K, device=dev, dtype=dtype, seed=int(torch.randint(0, 10000, (1,), generator=g)))
+            dz = (torch.randn(T, D, generator=g) * 0.2).to(device=dev, dtype=dtype)
+            calls_in.append((x, idx, wts, dz))
+    
+        # 1) ExpertRecorder parity
+        rec_g = ExpertRecorder(ex_gpu)
+        rec_c = ExpertRecorder(ex_cpu)
+        with torch.no_grad():
+            for x, idx, wts, _dz in calls_in:
+                ex_gpu(x, idx, wts)
+                ex_cpu(x, idx, wts)
+        rec_g.remove()
+        rec_c.remove()
+        assert len(rec_g.calls) == len(rec_c.calls) == len(calls_in)
+        assert torch.equal(rec_g.counts, rec_c.counts) and rec_g.ntok == rec_c.ntok
+        for cg, cc in zip(rec_g.calls, rec_c.calls):
+            for tg, tc in zip(cg, cc):
+                assert torch.equal(tg, tc)
+    
+        # 2) _ExpertStats (H_out) parity
+        st_g = _ExpertStats(ex_gpu, dev, limit=None, sums="ieee")
+        st_c = _ExpertStats(ex_cpu, dev, limit=None, sums="ieee")
+        for x, idx, wts, dz in calls_in:
+            st_g.add(ex_gpu, x, idx, wts, dz)
+            st_c.add(ex_cpu, x, idx, wts, dz)
+        hx_g = st_g.result()
+        hx_c = st_c.result()
+        for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
+            assert torch.equal(hx_c[k], hx_g[k]), f"_ExpertStats {k} mismatch"
+        assert hx_c["ntok"] == hx_g["ntok"]
+    
+        # 3) ExpertTap parity (both staged E<=chunk and sub-chunked chunk=3 < tap_chunk=8, unweighted + weighted)
+        for chunk_sz in (16, 3):
+            ex_cpu._offload_expert_chunk = chunk_sz
+            tap_g = ExpertTap(ex_gpu, list(range(8)), device=dev)
+            tap_c = ExpertTap(ex_cpu, list(range(8)), device=dev)
+            for x, idx, wts, _dz in calls_in:
+                tap_g.feed(x, idx, wts)
+                tap_c.feed(x, idx, wts)
+            rg, rc = tap_g.result(), tap_c.result()
+            for k in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
+                assert torch.equal(rc[k], rg[k]), f"ExpertTap chunk={chunk_sz} {k} mismatch"
+    
+            pw = torch.linspace(0.5, 1.5, T, device=dev, dtype=torch.float32)
+            tap_gw = ExpertTap(ex_gpu, list(range(8)), device=dev)
+            tap_cw = ExpertTap(ex_cpu, list(range(8)), device=dev)
+            for x, idx, wts, _dz in calls_in:
+                tap_gw.feed(x, idx, wts, pw)
+                tap_cw.feed(x, idx, wts, pw)
+            rgw, rcw = tap_gw.result(), tap_cw.result()
+            for k in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
+                assert torch.equal(rcw[k], rgw[k]), f"ExpertTap weighted chunk={chunk_sz} {k} mismatch"
+    
+        # 4) round_experts parity (one-sided AND two-sided) -> 0 bit diffs!
+        ex_cpu._offload_expert_chunk = 3
+        choice = CodeChoice("t4", kernel="generic")
+        for two_sided in (False, True):
+            ctx_g = LayerCtx(choice=choice, rots=Rotations(0, str(dev)), device=str(dev), twosided=two_sided,
+                             experts_twosided=two_sided, expert_chunk=4)
+            ctx_c = LayerCtx(choice=choice, rots=Rotations(0, str(dev)), device=str(dev), twosided=two_sided,
+                             experts_twosided=two_sided, expert_chunk=4)
+>           recs_g, _, _ = round_experts(ex_gpu, 0, "model.layers.0.", "L0", "", rec_g.calls, hx_g if two_sided else None,
+                                         ctx_g, lambda _m: None, tap_chunk=8)
+
+fitq-src-cimain/tests/test_expert_offload.py:500: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:1131: in round_experts
+    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:694: in _round_storage_order
+    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/rounding.py:266: in ldlq_multi
+    qbs = quantize_many([qs[i] for i in idx], [live[i][0] for i in idx], [live[i][1] for i in idx])
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:689: in quantize_many
+    outs = cls.quantize_many(qs, wbs, cols)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+_____________ test_end_to_end_hout_and_driver_conversion_bit_exact _____________
+
+tmp_path = PosixPath('/tmp/pytest-of-<host>/pytest-0/test_end_to_end_hout_and_drive0')
+
+    def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
+        from fitq.convert import driver
+        from fitq.format.reader import HxFile
+    
+        dev = _test_device()
+        m_dir = _make_synthetic_dsv41_128(tmp_path / "m_e2e", E=8, K=2, n_layers=2, seed=31)
+        ids = torch.randint(0, 128, (4, 16), dtype=torch.int64)
+        text_pt = tmp_path / "tokens.pt"
+        torch.save(ids, text_pt)
+    
+        # Run full driver.main (which spawns hout_run with CUBLAS_WORKSPACE_CONFIG=:4096:8, builds two-sided
+        # dense + routed-expert H_out, captures activations, rounds all dense & expert tensors, and writes model.fitq)
+        out_never = tmp_path / "out_never"
+        out_always = tmp_path / "out_always"
+        work_never = tmp_path / "work_never"
+        work_always = tmp_path / "work_always"
+        common = [
+            "--model", str(m_dir),
+            "--text-legacy", str(text_pt),
+            "--calib-n", "4",
+            "--coverage", "none",
+            "--bits", "4",
+            "--kernel", "generic",
+            "--calib-bs", "2",
+            "--device", str(dev),
+            "--moe-dense", "twosided",
+            "--moe-experts", "twosided",
+            "--hout-experts", "loop",
+            "--protect", "off",
+            "--quality-rows", "0",
+            "--tap-chunk", "16",
+            "--keep-work",
+        ]
+>       driver.main([*common, "--out", str(out_never), "--work", str(work_never), "--offload-experts", "never"])
+
+fitq-src-cimain/tests/test_expert_offload.py:567: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+fitq-src-cimain/fitq/convert/driver.py:2564: in main
+    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1339: in quantise_layer
+    got = dense_part(layer, l, hres, hl["dense"], ctx)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1237: in dense_part
+    _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/driver.py:1161: in _dense_stage_sharded
+    return round_dense(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/layer.py:410: in round_dense
+    res = round_items(items, damp=ctx.damp, lazy=ctx.lazy)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py312/lib/python3.12/site-packages/torch/utils/_contextlib.py:158: in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:625: in round_items
+    return _round_storage_order(items, damp, lazy, log)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:638: in _round_storage_order
+    res = ldlq2_multi([(it.W, it.H, it.Hop, it.q, it.name, it.precomputed_in) for it in part], damp=damp)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/twosided.py:464: in ldlq2_multi
+    _lockstep(jobs, tr)
+fitq-src-cimain/fitq/convert/twosided.py:392: in _lockstep
+    Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:103: in quantize
+    return type(self).quantize_many([self], [Wb], [b0])[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/trellis.py:119: in quantize_many
+    st = code.encode(X[i:i + bs], True)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:685: in encode
+    st = self._encode(X, keep, info)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:803: in _encode
+    st1, s1 = self.forward(torch.roll(X, h, dims=1), z, keep=keep)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/enc/pmvit.py:502: in forward
+    ext = load("hx_pmsplit")
+          ^^^^^^^^^^^^^^^^^^
+fitq-src-cimain/fitq/convert/runtime/build.py:290: in load
+    cpp_extension.CUDA_HOME = cuda_home()
+                              ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def cuda_home() -> str:
+        """Resolve CUDA toolkit root portably:
+        1. $CUDA_HOME
+        2. torch.utils.cpp_extension.CUDA_HOME
+        3. parent of shutil.which('nvcc')
+        4. /usr/local/cuda
+        5. optional fitq.site.value('cuda_home') fallback
+        Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+        env_home = os.environ.get("CUDA_HOME")
+        if env_home:
+            return env_home
+        try:
+            from torch.utils import cpp_extension
+            torch_home = getattr(cpp_extension, "CUDA_HOME", None)
+            if torch_home and Path(torch_home).is_dir():
+                os.environ["CUDA_HOME"] = str(torch_home)
+                return str(torch_home)
+        except Exception:
+            pass
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            cand = Path(nvcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["CUDA_HOME"] = str(cand)
+                return str(cand)
+        default_cuda = Path("/usr/local/cuda")
+        if default_cuda.is_dir():
+            os.environ["CUDA_HOME"] = str(default_cuda)
+            return str(default_cuda)
+        try:
+            from fitq.site import SiteError, value
+            site_home = value("cuda_home")
+            if site_home:
+                os.environ["CUDA_HOME"] = str(site_home)
+                return str(site_home)
+        except (ImportError, SiteError):
+            pass
+>       raise RuntimeError(
+            "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
+        )
+E       RuntimeError: CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda
+
+fitq-src-cimain/fitq/convert/runtime/build.py:161: RuntimeError
+----------------------------- Captured stdout call -----------------------------
+====================================================================================================
+fitq.convert.driver: code t4 (4 bits) effort 1x end constrained
+DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):
+  calib_bs = 2
+  coverage = none
+  format = 1.0
+  kernel = generic
+  moe_dense = twosided
+  moe_experts = twosided
+  text_legacy = tokens.pt [REFERENCE]
+====================================================================================================
+[    72.9s] protect off: the model settings deepseek_v41 have no protect constants (no would-protect log)
+[    72.9s] weight files: sha256 of 1 files (0s)
+[    72.9s] building output statistics in /tmp/pytest-of-<host>/pytest-0/test_end_to_end_hout_and_drive0/work_never/hout (seed 0, 1 label draw(s), 4 rows; child process)
+hout: row chunks of 4 of 4 rows (1 chunks), 0.0 GiB of work files per chunk in /dev/shm/hout-404a56e689dc
+hout: --segment auto -> 1 (non-CUDA device)
+hout: forward layer 0/2 0s (layer read 0.0s, rows 0.0s, files closed 0.0s)
+hout: forward layer 1/2 0s (layer read 0.0s, rows 0.0s, files closed 0.0s)
+hout: head 0s, mean CE of the sampled labels 4.6612
+hout: backward layer 1 0s (layer read 0.0s, rows 0.1s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_end_to_end_hout_and_drive0/work_never/hout/layer001.pt
+hout: backward layer 0 0s (layer read 0.0s, rows 0.1s, statistics 0.0s, files closed 0.0s, saved 0.0s) -> /tmp/pytest-of-<host>/pytest-0/test_end_to_end_hout_and_drive0/work_never/hout/layer000.pt
+hout: done -> /tmp/pytest-of-<host>/pytest-0/test_end_to_end_hout_and_drive0/work_never/hout/manifest.json
+[    79.2s]   layer 0: base rows route 128 expert-tokens; per expert min 7 median 16 max 26, 0 experts without a token
+[    79.2s]   WARNING: layer 0: 8 of 8 experts saw < 256 tokens (min=7, zero=0); shrinkage fallback applied
+=============================== warnings summary ===============================
+tests/test_disk_wins.py: 2 warnings
+tests/test_eval.py: 7 warnings
+tests/test_unified_allocator.py: 1 warning
+  <work>/fitq-src-cimain/fitq/convert/arch.py:1176: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_causal_mask`. Use `cache` instead.
+    t: _mask_fn(fn)(**mk)
+
+tests/test_disk_wins.py::test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault
+tests/test_disk_wins.py::test_pre_table_stream_reclaim_and_mid_table_crash_resume
+tests/test_unified_allocator.py::test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end
+  <work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `LlamaDecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+tests/test_down_hout_and_guards.py::test_embedding_opt_in_plan_and_quantize_accounting_and_cli
+  <frozen runpy>:128: RuntimeWarning: 'fitq.plan' found in sys.modules after import of package 'fitq', but prior to execution of 'fitq.plan'; this may result in unpredictable behaviour
+
+tests/test_eval.py::test_eval_end_to_end_exact_quantized_fault_and_overlap
+tests/test_eval.py::test_eval_by_domain_row_spread_and_position_buckets
+tests/test_eval.py::test_eval_a8_vs_a16_rotated_weights_and_planted_fault
+tests/test_eval.py::test_eval_assistant_masking_planted_faults_and_e2e
+tests/test_eval.py::test_eval_user_defined_txt_multiturn_strip_and_prepacked_warning
+tests/test_eval.py::test_eval_teacher_noise_floor_default_opt_out_and_stratification
+tests/test_eval.py::test_eval_reverse_kl_hallucination_vs_mode_drop_and_e2e
+  <work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3DecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+tests/test_eval.py::test_cli_eval_help_and_dispatch
+  <frozen runpy>:128: RuntimeWarning: 'fitq.eval' found in sys.modules after import of package 'fitq', but prior to execution of 'fitq.eval'; this may result in unpredictable behaviour
+
+tests/test_eval.py::test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults
+  <frozen runpy>:128: RuntimeWarning: 'fitq.eval_compare' found in sys.modules after import of package 'fitq', but prior to execution of 'fitq.eval_compare'; this may result in unpredictable behaviour
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  <work>/fitq-src-cimain/fitq/convert/arch.py:926: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_causal_mask`. Use `cache` instead.
+    masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  <work>/fitq-src-cimain/fitq/convert/arch.py:926: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_recurrent_attention_mask`. Use `cache` instead.
+    masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  <work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3_5DecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  <work>/py312/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3_5MoeDecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+tests/test_self_calib.py::test_presets_default_and_preset_count_conflict_red
+tests/test_self_calib.py::test_end_to_end_concurrent_generation_anchor_and_ingest
+tests/test_self_calib.py::test_quality_gates_length_empty_loop_and_allow_partial
+tests/test_self_calib.py::test_resume_crash_recovery_and_idempotence
+tests/test_self_calib.py::test_non_think_floor_warning_and_no_thinking_toggle
+tests/test_self_calib.py::test_cli_help_lists_self_calib
+  <frozen runpy>:128: RuntimeWarning: 'fitq.text.self_calib' found in sys.modules after import of package 'fitq.text', but prior to execution of 'fitq.text.self_calib'; this may result in unpredictable behaviour
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py::test_codechoice_value_equality_grouping_and_planted_fault_red
+FAILED fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py::test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact
+FAILED fitq-src-cimain/tests/test_asymmetric_effort_and_batching.py::test_scale_floor_amp_guard_planted_fault_still_red
+FAILED fitq-src-cimain/tests/test_disk_wins.py::test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault
+FAILED fitq-src-cimain/tests/test_disk_wins.py::test_pre_table_stream_reclaim_and_mid_table_crash_resume
+FAILED fitq-src-cimain/tests/test_down_hout_and_guards.py::test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes
+FAILED fitq-src-cimain/tests/test_down_hout_and_guards.py::test_round_experts_shared_down_hout_composes_with_offload_and_batching
+FAILED fitq-src-cimain/tests/test_expert_offload.py::test_recorder_tap_hout_stats_and_round_experts_bit_exact
+FAILED fitq-src-cimain/tests/test_expert_offload.py::test_end_to_end_hout_and_driver_conversion_bit_exact
+9 failed, 238 passed, 17 skipped, 56 warnings in 151.79s (0:02:31)

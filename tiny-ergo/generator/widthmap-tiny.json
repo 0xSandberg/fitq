@@ -1,0 +1,27 @@
+{
+ "format": "qf-widthmap/1",
+ "groups": {
+  "layers.0.attention.wqkv": "8",
+  "layers.0.attention.wo": "8",
+  "layers.1.attention.wqkv": "8",
+  "layers.1.attention.wo": "8",
+  "layers.2.attention.wqkv": "8",
+  "layers.2.attention.wo": "8",
+  "layers.3.attention.wqkv": "8",
+  "layers.3.attention.wo": "8",
+  "layers.0.feed_forward.up": "8",
+  "layers.0.feed_forward.down": "8",
+  "layers.1.feed_forward.shared_up_proj": "8",
+  "layers.1.feed_forward.shared_down_proj": "8",
+  "layers.1.feed_forward.experts.gate_up": "2.5",
+  "layers.1.feed_forward.experts.down": "3",
+  "layers.2.feed_forward.shared_up_proj": "8",
+  "layers.2.feed_forward.shared_down_proj": "8",
+  "layers.2.feed_forward.experts.gate_up": "2",
+  "layers.2.feed_forward.experts.down": "4",
+  "layers.3.feed_forward.shared_up_proj": "8",
+  "layers.3.feed_forward.shared_down_proj": "8",
+  "layers.3.feed_forward.experts.gate_up": "3",
+  "layers.3.feed_forward.experts.down": "2.5"
+ }
+}

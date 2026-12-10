@@ -1,0 +1,12 @@
+FITQ Verification Receipt — PASS
+  File:              t1/fp-2-out/model.fitq
+  Format:            FITQ 1.0
+  On-disk size:      41.349 GB (41,348,470,464 B)
+  Text GPU weights:  0.361 GiB
+  SHA-256:           8a58ff7357f3a2625f1a4ac1133ed55a8a989dc6536e894341b17cf023eb93b3 (absent)
+  Weights SHA-256:   e0006b59ec76d64ae4ed48cdffd51654a8b4f5d64d4a621c3125ce8b60d60cb4
+  Tensors checked:   930 (930 payload hashes, 800,768 FP16 scales finite)
+  Storage kinds:     exact:156, packed:515, signs:259
+  Trellis codes:     t3:512, t4:3
+  Native TP compat:  TP=1
+  Folder files:      config.json=ok, source_files=verified (13 files), tokenizer=ok (tokenizer_config.json, tiktoken.model)

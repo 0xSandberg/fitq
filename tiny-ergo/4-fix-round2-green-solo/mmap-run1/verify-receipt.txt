@@ -1,0 +1,12 @@
+FITQ Verification Receipt — PASS
+  File:              t1/tfx2b-b1/model.fitq
+  Format:            FITQ 1.0
+  On-disk size:      1.385 GB (1,385,448,960 B)
+  Text GPU weights:  1.290 GiB
+  SHA-256:           26e61c47381887d6cb2f29d6ad115d86b2183a3ba04a0d75c09746dbf5fa5142 (written)
+  Weights SHA-256:   e8b304f12fcf2753427d06180df2b909182172bef836a64a86a4574f23b5aa7a
+  Tensors checked:   116 (116 payload hashes, 237,568 FP16 scales finite)
+  Storage kinds:     exact:46, packed:24, plain8:17, signs:29
+  Trellis codes:     t2:4, t2p5:8, t3:8, t4:4
+  Native TP compat:  TP=1, TP=2, TP=4
+  Folder files:      config.json=ok, source_files=verified (4 files), tokenizer=ok (tokenizer.model)

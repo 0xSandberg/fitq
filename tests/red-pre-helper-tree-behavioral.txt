@@ -1,0 +1,17 @@
+RED check: the behavioral test run against a PRE-HELPER tree (the folded patch without
+the expert_to_device refactor). The test file lives in the final patch; the tree under
+test (PYTHONPATH) is the pre-helper fold tree. Expected: collection error because
+`from fitq.convert import expert_upload` cannot resolve (the helper module does not
+exist there) — i.e. the test cannot pass on any tree that lacks the helper.
+
+Command (placeholders per this export's scrub rules):
+  PYTHONPATH=<work>/<fold-tree> python -m pytest <final-tree>/tests/test_expert_upload_behavior.py \
+      -q --no-header --import-mode=importlib
+
+Output (verbatim, 2026-12-10):
+ERROR <final-tree>/tests/test_expert_upload_behavior.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 2.02s
+
+For contrast, the same test on the final-patch tree (PYTHONPATH=<work>/<final-tree>):
+3 passed in 1.88s  (see final-tree-behavioral.txt)
