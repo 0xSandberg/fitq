@@ -149,11 +149,15 @@ __device__ __forceinline__ uint32_t fkey(float f) {  // order-preserving for non
   return __float_as_uint(f);
 }
 
-__global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, const int* __restrict__ cstart,
-                                               const int* __restrict__ cend, int B, int n, int L, int kS, int K,
-                                               int bufn, int par0, VArgs a, float tau0, uint32_t* __restrict__ gl,
-                                               uint16_t* __restrict__ gp, int* __restrict__ status,
-                                               float* __restrict__ gc) {
+template <bool PASS1_ANC = false>
+__device__ __forceinline__ void pm_fwd_impl(const float* __restrict__ X, const int* __restrict__ cstart,
+                                            const int* __restrict__ cend, int B, int n, int L, int kS, int K,
+                                            int bufn, int par0, VArgs a, float tau0, uint32_t* __restrict__ gl,
+                                            uint16_t* __restrict__ gp, int* __restrict__ status,
+                                            float* __restrict__ gc,
+                                            int h_pass1 = 0, int anc_in_smem = 0,
+                                            uint32_t* __restrict__ anc_global = nullptr,
+                                            uint32_t* __restrict__ overlap_out = nullptr) {
   const int b = blockIdx.x;
   if (b >= B) return;
   const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, wid = tid >> 5, nw = nt >> 5;
@@ -170,9 +174,12 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
   int* hist = slot_start + K + 1;                                                    // [NBIN]
   int* sc = hist + NBIN;                                                             // scalars
   float* sf = reinterpret_cast<float*>(sc + 16);
+  uint32_t* anc = PASS1_ANC
+      ? (anc_in_smem ? reinterpret_cast<uint32_t*>(sf + 4) : (anc_global + (size_t)b * (size_t)K))
+      : nullptr;
   // sc: 0 cnt (below T), 1 nvalid, 2 nnb, 3 Kcur; sf: 0 Mmin, 1 T
   for (int i = tid; i < n * 4; i += nt) xs[i] = X[(size_t)b * n * 4 + i];
-  const int st = cstart ? cstart[b] : -1, en = cend ? cend[b] : -1;
+  const int st = cstart ? cstart[b] : -1, en = PASS1_ANC ? -1 : (cend ? cend[b] : -1);
   if (tid == 0) {
     sc[3] = 0;
     sc[5] = -1;   // ConvBuild: first step whose candidate buffer was truncated (kernel-review 7), -1 = none
@@ -355,6 +362,50 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
     // ConvBuild (kernel-review 7): more candidates below the threshold than the buffer holds after 24 passes = the beam
     // would continue with an arbitrary subset; recorded and returned as status -100000 - t (a hard error upstream)
     if (tid == 0 && sc[0] > bufn && sc[5] < 0) sc[5] = t;
+    if constexpr (PASS1_ANC) {
+      if (t == n - 1) {
+        if (cnt == 0) {
+          if (tid == 0) status[b] = -1 - t;
+          return;
+        }
+        unsigned long long best = ~0ull;
+        for (int i = tid; i < cnt; i += nt) best = min(best, buf[i]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+        if (lane == 0) {
+          hist[wid] = (int)(uint32_t)(best & 0xFFFFFFFFull);
+          hist[32 + wid] = (int)(uint32_t)(best >> 32);
+        }
+        __syncthreads();
+        if (wid == 0) {
+          unsigned long long wb = (lane < nw)
+              ? (((unsigned long long)(uint32_t)hist[32 + lane] << 32) | (unsigned long long)(uint32_t)hist[lane])
+              : ~0ull;
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) wb = min(wb, __shfl_xor_sync(0xFFFFFFFFu, wb, off));
+          if (lane == 0) {
+            const uint32_t u = (uint32_t)(wb & 0xFFFFFFFFull);
+            int par = 0;
+            if (!f0) {
+              const uint32_t bk = u >> kS;
+              const uint32_t c = u & (uint32_t)(R - 1);
+              int lo = 0, hi = nnb - 1;
+              while (lo < hi) { const int mid = (lo + hi) >> 1; if (slot_bk[mid] < bk) lo = mid + 1; else hi = mid; }
+              const int s0 = slot_start[lo], s1 = slot_start[lo + 1];
+              float best_c = QINF;
+              for (int q = s0; q < s1; q++) {
+                const int jj = blist[q];
+                const float cst = Mk[jj] + pm_err(((kept[jj] << kS) | c) & maskL, odd, a, x);
+                if (cst < best_c) { best_c = cst; par = jj; }
+              }
+            }
+            overlap_out[b] = anc[par];
+            status[b] = sc[5] >= 0 ? -100000 - sc[5] : 0;
+          }
+        }
+        return;
+      }
+    }
     int P2 = 1;
     while (P2 < cnt) P2 <<= 1;
     for (int i = cnt + tid; i < P2; i += nt) buf[i] = ~0ull;
@@ -373,39 +424,86 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
       }
     }
     const int Kn = cnt < K ? cnt : K;
-    // parents: recomputed for the K winners from the previous beam (the same arithmetic and tie order as the pass, so
-    // the same minimum), which keeps the sort key at (cost, u) and lifts any limit from packing the parent index
-    for (int j = tid; j < K; j += nt) {
-      const size_t o = ((size_t)b * n + t) * K + j;
-      if (j < Kn) {
-        const uint32_t u = (uint32_t)(buf[j] & 0xFFFFFFFFull);
-        int par = 0;
-        if (!f0) {
-          const uint32_t bk = u >> kS;
-          const uint32_t c = u & (uint32_t)(R - 1);
-          int lo = 0, hi = nnb - 1;   // the bucket's slot (slot_bk ascending)
-          while (lo < hi) { const int mid = (lo + hi) >> 1; if (slot_bk[mid] < bk) lo = mid + 1; else hi = mid; }
-          const int s0 = slot_start[lo], s1 = slot_start[lo + 1];
-          float best = QINF;
-          for (int q = s0; q < s1; q++) {
-            const int jj = blist[q];
-            const float cst = Mk[jj] + pm_err(((kept[jj] << kS) | c) & maskL, odd, a, x);
-            if (cst < best) { best = cst; par = jj; }
+    if constexpr (PASS1_ANC) {
+      if (t < h_pass1) {
+        for (int j = tid; j < Kn; j += nt) {
+          const uint32_t u = (uint32_t)(buf[j] & 0xFFFFFFFFull) & maskG;
+          kept[j] = u;
+          Mk[j] = __uint_as_float((uint32_t)(buf[j] >> 32));
+          if (t == h_pass1 - 1) anc[j] = u;
+        }
+        __syncthreads();
+      } else {
+        uint32_t my_anc[4];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+          const int j = r * 1024 + tid;
+          if (j < Kn) {
+            const uint32_t u = (uint32_t)(buf[j] & 0xFFFFFFFFull);
+            int par = 0;
+            if (!f0) {
+              const uint32_t bk = u >> kS;
+              const uint32_t c = u & (uint32_t)(R - 1);
+              int lo = 0, hi = nnb - 1;
+              while (lo < hi) { const int mid = (lo + hi) >> 1; if (slot_bk[mid] < bk) lo = mid + 1; else hi = mid; }
+              const int s0 = slot_start[lo], s1 = slot_start[lo + 1];
+              float best_c = QINF;
+              for (int q = s0; q < s1; q++) {
+                const int jj = blist[q];
+                const float cst = Mk[jj] + pm_err(((kept[jj] << kS) | c) & maskL, odd, a, x);
+                if (cst < best_c) { best_c = cst; par = jj; }
+              }
+            }
+            my_anc[r] = anc[par];
           }
         }
-        gl[o] = u;
-        gp[o] = (uint16_t)par;
-      } else {
-        gl[o] = 0xFFFFFFFFu;
-        gp[o] = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+          const int j = r * 1024 + tid;
+          if (j < Kn) {
+            kept[j] = (uint32_t)(buf[j] & 0xFFFFFFFFull) & maskG;
+            Mk[j] = __uint_as_float((uint32_t)(buf[j] >> 32));
+            anc[j] = my_anc[r];
+          }
+        }
+        __syncthreads();
       }
+    } else {
+      // parents: recomputed for the K winners from the previous beam (the same arithmetic and tie order as the pass, so
+      // the same minimum), which keeps the sort key at (cost, u) and lifts any limit from packing the parent index
+      for (int j = tid; j < K; j += nt) {
+        const size_t o = ((size_t)b * n + t) * K + j;
+        if (j < Kn) {
+          const uint32_t u = (uint32_t)(buf[j] & 0xFFFFFFFFull);
+          int par = 0;
+          if (!f0) {
+            const uint32_t bk = u >> kS;
+            const uint32_t c = u & (uint32_t)(R - 1);
+            int lo = 0, hi = nnb - 1;   // the bucket's slot (slot_bk ascending)
+            while (lo < hi) { const int mid = (lo + hi) >> 1; if (slot_bk[mid] < bk) lo = mid + 1; else hi = mid; }
+            const int s0 = slot_start[lo], s1 = slot_start[lo + 1];
+            float best = QINF;
+            for (int q = s0; q < s1; q++) {
+              const int jj = blist[q];
+              const float cst = Mk[jj] + pm_err(((kept[jj] << kS) | c) & maskL, odd, a, x);
+              if (cst < best) { best = cst; par = jj; }
+            }
+          }
+          gl[o] = u;
+          gp[o] = (uint16_t)par;
+        } else {
+          gl[o] = 0xFFFFFFFFu;
+          gp[o] = 0;
+        }
+      }
+      __syncthreads();
+      for (int j = tid; j < Kn; j += nt) {
+        kept[j] = (uint32_t)(buf[j] & 0xFFFFFFFFull) & maskG;
+        Mk[j] = __uint_as_float((uint32_t)(buf[j] >> 32));
+      }
+      __syncthreads();
     }
-    __syncthreads();
-    for (int j = tid; j < Kn; j += nt) {
-      kept[j] = (uint32_t)(buf[j] & 0xFFFFFFFFull) & maskG;
-      Mk[j] = __uint_as_float((uint32_t)(buf[j] >> 32));
-    }
-    __syncthreads();
     if (tid == 0) {
       sc[3] = Kn;
       // next step's threshold guess: this step's spread (K-th minus best) with 25 % slack
@@ -416,9 +514,28 @@ __global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, cons
     __syncthreads();
     if (sc[3] == 0) return;
   }
-  // final kept path costs (cost-ascending, = gl[b, n - 1, :] order; +inf past the kept count): the widened closure
-  for (int j = tid; j < K; j += nt) gc[(long long)b * K + j] = j < sc[3] ? Mk[j] : __int_as_float(0x7f800000);
-  if (tid == 0) status[b] = sc[5] >= 0 ? -100000 - sc[5] : 0;
+  if constexpr (!PASS1_ANC) {
+    // final kept path costs (cost-ascending, = gl[b, n - 1, :] order; +inf past the kept count): the widened closure
+    for (int j = tid; j < K; j += nt) gc[(long long)b * K + j] = j < sc[3] ? Mk[j] : __int_as_float(0x7f800000);
+    if (tid == 0) status[b] = sc[5] >= 0 ? -100000 - sc[5] : 0;
+  }
+}
+
+__global__ void __launch_bounds__(1024) pm_fwd(const float* __restrict__ X, const int* __restrict__ cstart,
+                                               const int* __restrict__ cend, int B, int n, int L, int kS, int K,
+                                               int bufn, int par0, VArgs a, float tau0, uint32_t* __restrict__ gl,
+                                               uint16_t* __restrict__ gp, int* __restrict__ status,
+                                               float* __restrict__ gc) {
+  pm_fwd_impl<false>(X, cstart, cend, B, n, L, kS, K, bufn, par0, a, tau0, gl, gp, status, gc);
+}
+
+__global__ void __launch_bounds__(1024) pm_fwd_p1(const float* __restrict__ X, const int* __restrict__ cstart,
+                                                  int B, int n, int h_pass1, int L, int kS, int K,
+                                                  int bufn, int anc_in_smem, int par0, VArgs a, float tau0,
+                                                  uint32_t* __restrict__ anc_global,
+                                                  uint32_t* __restrict__ overlap_out, int* __restrict__ status) {
+  pm_fwd_impl<true>(X, cstart, nullptr, B, n, L, kS, K, bufn, par0, a, tau0,
+                    nullptr, nullptr, status, nullptr, h_pass1, anc_in_smem, anc_global, overlap_out);
 }
 
 // raw bytes q [B, n, 4] (uint8 values as int16) of states [B, n] (int64, low 32 bits) with phase (t + par0) & 3
@@ -848,6 +965,68 @@ std::vector<torch::Tensor> forward(torch::Tensor X, torch::Tensor cstart, torch:
   return {gl, gp, status, gc};
 }
 
+std::vector<torch::Tensor> forward_pass1_overlap(torch::Tensor X, torch::Tensor cstart, int64_t h, int64_t L,
+                                                 int64_t kS, int64_t K, int64_t par0, int64_t C0, int64_t C1,
+                                                 int64_t em, int64_t esh, int64_t oadd, int64_t XR, int64_t xre,
+                                                 int64_t x17, torch::Tensor fv, double centre, double unit,
+                                                 double tau0) {
+  TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.is_contiguous() && X.dim() == 3 && X.size(2) == 4);
+  TORCH_CHECK(L <= 32 && kS >= 1 && L - 2 * kS >= 0, "need 2 kS <= L <= 32");
+  TORCH_CHECK(L - kS <= 24, "group bits L - kS must be <= 24");
+  TORCH_CHECK(K >= 1 && K <= 4096, "keep K in [1, 4096]");
+  const int B = X.size(0), n = X.size(1);
+  TORCH_CHECK(h >= 1 && h < n, "pm_viterbi: h must be in [1, n - 1]");
+  int dev = 0, optin = 0;
+  {
+    cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
+    TORCH_CHECK(e1 == cudaSuccess, "pm_viterbi: cudaGetDevice failed: ", cudaGetErrorString(e1));
+    cudaError_t e2 = check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    TORCH_CHECK(e2 == cudaSuccess, "pm_viterbi: cudaDeviceGetAttribute(optin) failed: ", cudaGetErrorString(e2));
+  }
+  if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
+  int p2k = 1;
+  while (p2k < (int)K) p2k <<= 1;
+  const size_t base_sm = sizeof(float) * ((size_t)n * 4 + 2 * (size_t)K) +
+                         sizeof(int) * (3 * (size_t)K + 1 + NBIN + 16) + sizeof(float) * 4;
+  int bufn = BUFN;
+  while (bufn > p2k && sizeof(unsigned long long) * (size_t)bufn + base_sm > (size_t)optin) {
+    bufn >>= 1;
+  }
+  size_t sm = sizeof(unsigned long long) * (size_t)bufn + base_sm;
+  TORCH_CHECK(sm <= (size_t)optin, "pm_viterbi: shared memory request too large: ", sm, " > optin ", optin,
+              " (K=", K, ", n=", n, ", bufn=", bufn, ")");
+  const bool anc_in_smem = (sm + sizeof(uint32_t) * (size_t)K <= (size_t)optin);
+  if (anc_in_smem) sm += sizeof(uint32_t) * (size_t)K;
+
+  auto overlap = torch::empty({B}, X.options().dtype(torch::kInt32));
+  auto status = torch::zeros({B}, X.options().dtype(torch::kInt32));
+  torch::Tensor anc_tmp;
+  uint32_t* anc_p = nullptr;
+  if (!anc_in_smem) {
+    anc_tmp = torch::empty({(int64_t)B * (int64_t)K}, X.options().dtype(torch::kInt32));
+    anc_p = reinterpret_cast<uint32_t*>(anc_tmp.data_ptr<int>());
+  }
+  auto k = pm_fwd_p1;
+  {
+    cudaError_t attr_err = check_cuda_clear(
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+    TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
+                " (", cudaGetErrorString(attr_err), ")");
+  }
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (B > 0) {
+    k<<<B, 1024, sm, stream>>>(X.data_ptr<float>(), cstart.numel() ? cstart.data_ptr<int>() : nullptr,
+                               B, n, (int)h, (int)L, (int)kS, (int)K, bufn, anc_in_smem ? 1 : 0,
+                               (int)par0, vargs(C0, C1, em, esh, oadd, XR, xre, x17, centre, unit, fv), (float)tau0,
+                               anc_p, reinterpret_cast<uint32_t*>(overlap.data_ptr<int>()), status.data_ptr<int>());
+  }
+  {
+    cudaError_t launch_err = cudaGetLastError();
+    TORCH_CHECK(launch_err == cudaSuccess, "pm_fwd_p1 launch failed: ", cudaGetErrorString(launch_err));
+  }
+  return {overlap, status};
+}
+
 int64_t tiesel_count(bool reset) {
   unsigned long long h = 0;
   {
@@ -947,6 +1126,7 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward", &forward, "period-2 long-state group-pruned Viterbi (beam forward)");
+  m.def("forward_pass1_overlap", &forward_pass1_overlap, "Pass-1 overlap-only anc[K] beam Viterbi forward");
   m.def("decode", &decode, "period-2 hash values (raw bytes)");
   m.def("close_widen", &close_widen, "the widened closure (last three steps) on the card, torch's rule");
   m.def("set_tiesel", &set_tiesel, "exact selection under threshold ties on / off (default on; tests)");

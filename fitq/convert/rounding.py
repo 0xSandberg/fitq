@@ -352,7 +352,7 @@ def _ldlq_steps(
         if i1 % G == 0 and G > B:
             q.fit_group(W[:, i1:i1 + G], i1)  # all earlier feedback already applied to W[:, i1:]
         W1 = W[:, i1:i2].clone()
-        E1 = torch.empty_like(W1)
+        E1 = torch.empty_like(W1) if i2 < n_in else None
         U1 = U[i1:i2, i1:i2]
         for j in range(0, i2 - i1, d):
             col = i1 + j
@@ -361,13 +361,17 @@ def _ldlq_steps(
             wb = W1[:, j:j + d]
             qb = yield wb, col
             Q[:, col:col + d] = qb
-            if d == 1:
-                e = (wb - qb) / U1[j, j]
-            else:
-                e = (wb - qb) @ Ubinv[col // d]
-            W1[:, j + d:] -= e @ U1[j:j + d, j + d:]
-            E1[:, j:j + d] = e
-        W[:, i2:] -= E1 @ U[i1:i2, i2:]
+            if j + d < i2 - i1 or i2 < n_in:
+                if d == 1:
+                    e = (wb - qb) / U1[j, j]
+                else:
+                    e = (wb - qb) @ Ubinv[col // d]
+                if j + d < i2 - i1:
+                    W1[:, j + d:] -= e @ U1[j:j + d, j + d:]
+                if E1 is not None:
+                    E1[:, j:j + d] = e
+        if i2 < n_in:
+            W[:, i2:] -= E1 @ U[i1:i2, i2:]
     if W_ref is not None:
         Q = refit_fn(W_ref, H, Q)
     return Q

@@ -197,4 +197,57 @@ def test_cuda_pmsplit_planted_fault_controls_red():
     st_b = st_a.clone()
     st_b[0, 0] ^= 1
     assert not torch.equal(st_a, st_b)
+
+    # Pass-1 anc[K] overlap-only bit-exactness + planted non-finite controls RED
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        Xf = torch.randn(8, 64, 4, dtype=torch.float32).cuda()
+        Xf[5, 19, 1] = bad_val
+        _, status_ov = ext.encode_pass1_overlap(
+            Xf, z, 32, pm.L, pm.kS_c, pm.f_bits, pm.is_q2, pm.sc, pm.delta, 512, 0, pm.fv, pm.centre, pm.unit
+        )
+        assert int(status_ov[5].item()) == -999999
+        with pytest.raises(KernelStatusError, match="non-finite"):
+            _check_status(status_ov, f"pass1_overlap planted {bad_val}")
+
+    ext.clear_workspace()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_pmsplit_pass1_anc_bit_exact():
+    """Pass-1 anc[K] overlap-only matches full Pass-1 states and ref bit-for-bit across all 4 split codes."""
+    from fitq.convert.runtime.build import load
+
+    ext = load("hx_pmsplit")
+    X_all = _make_stress_batch().cuda()
+    B, n, _ = X_all.shape
+    h = n // 2
+    X_roll = torch.roll(X_all, h, dims=1).contiguous()
+    z = torch.zeros(B, dtype=torch.int32, device="cuda")
+    e = torch.empty(0, dtype=torch.int32, device="cuda")
+
+    n_compared = 0
+    for name in ("t3p5", "t4", "t5", "t6"):
+        for K in (64, 512, 1024):
+            pm = CodeChoice(name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
+            ov_f, s_f = ext.encode_pass1_overlap(
+                X_roll, z, h, pm.L, pm.kS_c, pm.f_bits, pm.is_q2, pm.sc, pm.delta, K, 0, pm.fv, pm.centre, pm.unit
+            )
+            ov_r, s_r = ext.encode_pass1_overlap_ref(
+                X_roll, z, h, pm.L, pm.kS_c, pm.f_bits, pm.is_q2, pm.sc, pm.delta, K, 0, pm.fv, pm.centre, pm.unit
+            )
+            st1, s1 = ext.encode_pass(
+                X_roll, z, e, pm.L, pm.kS_c, pm.f_bits, pm.is_q2, pm.sc, pm.delta, K, 0, pm.fv, pm.centre, pm.unit
+            )
+            ov_full = (((st1[:, h] & 0xFFFFFFFF) >> pm.kS_c) & pm.maskG).to(torch.int32)
+            assert int(s_f.abs().sum().item()) == 0 and torch.equal(s_f, s_r) and torch.equal(s_f, s1)
+            assert torch.equal(ov_f, ov_full), f"{name} K={K}: pass1_overlap != full pass1"
+            assert torch.equal(ov_f, ov_r), f"{name} K={K}: pass1_overlap != pass1_overlap_ref"
+
+            info: dict = {}
+            st_anc = pm.encode(X_all, True, keep=K, info=None)
+            st_ref = pm.encode(X_all, True, keep=K, info=info)
+            assert torch.equal(st_anc, st_ref), f"{name} K={K}: encode(info=None) != encode(info={{}})"
+            assert torch.equal(ov_f, info["o"].to(torch.int32))
+            n_compared += B
+    assert n_compared > 0
     ext.clear_workspace()

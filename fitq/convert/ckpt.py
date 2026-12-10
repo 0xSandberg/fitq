@@ -210,7 +210,7 @@ class Checkpoint:
         cfg = self.path / "config.json"
         return {"config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(), "headers_sha256": h.hexdigest()}
 
-    def files_sha256(self, cache: Path, threads: int) -> dict:
+    def files_sha256(self, cache: Path, threads: int | None = None) -> dict:
         """sha256 of every weight file (review F13.1: the checkpoint itself is identified, not only its headers), once
         per conversion: kept in `cache` (the work directory) with each file's size and mtime and re-read only when
         those change. FITQ_CONV_HASH_SEED = another run's cache of the SAME model directory (e.g. an earlier work
@@ -222,20 +222,62 @@ class Checkpoint:
         if seed and Path(seed).exists():
             old = {**json.loads(Path(seed).read_text()), **old}
         files = self.files()
+        _file_digest = getattr(hashlib, "file_digest", None)
+        _fadvise = getattr(os, "posix_fadvise", None)
+        _fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
 
-        def one(fn):
+        meta: dict[str, os.stat_result] = {}
+        todo: list[str] = []
+        got_map: dict[str, dict] = {}
+        for fn in files:
             st = (self.path / fn).stat()
+            meta[fn] = st
             o = old.get(fn)
             if o and o["size"] == st.st_size and o["mtime_ns"] == st.st_mtime_ns:
-                return fn, o
-            h = hashlib.sha256()
-            with open(self.path / fn, "rb") as fh:
-                for b in iter(lambda: fh.read(1 << 24), b""):
-                    h.update(b)
-            return fn, {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h.hexdigest()}
+                got_map[fn] = o
+            else:
+                todo.append(fn)
 
-        with ThreadPoolExecutor(max(1, threads)) as ex:
-            got = dict(ex.map(one, files))
+        def one(fn: str):
+            st = meta[fn]
+            with open(self.path / fn, "rb") as fh:
+                if _fadvise is not None and _fadv_seq is not None and st.st_size > 0:
+                    try:
+                        _fadvise(fh.fileno(), 0, 0, _fadv_seq)
+                    except OSError:
+                        pass
+                if _file_digest is not None:
+                    digest = _file_digest(fh, "sha256").hexdigest()
+                else:
+                    h = hashlib.sha256()
+                    buf = bytearray(1 << 20)
+                    mv = memoryview(buf)
+                    while True:
+                        nread = fh.readinto(buf)
+                        if not nread:
+                            break
+                        h.update(mv[:nread])
+                    digest = h.hexdigest()
+            return fn, {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+
+        if todo:
+            # Schedule largest shards first (LPT) to avoid tail stragglers; rebuild dict in deterministic `files` order.
+            todo.sort(key=lambda fn: (-meta[fn].st_size, fn))
+            if threads is None:
+                workers = min(8, os.cpu_count() or 1)
+            else:
+                workers = max(1, int(threads))
+            workers = min(workers, len(todo))
+            if workers <= 1:
+                for fn in todo:
+                    k, v = one(fn)
+                    got_map[k] = v
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for k, v in ex.map(one, todo):
+                        got_map[k] = v
+
+        got = {fn: got_map[fn] for fn in files}
         if got != old or not cache.exists():   # several processes may start in one work dir at once (lead + --worker lines): a temp name
             # of this process's own and an atomic rename; an unchanged cache is not rewritten
             tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")

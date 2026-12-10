@@ -586,9 +586,11 @@ class ExpertTap:
     terms times pw_t (x, a scaled by sqrt(pw_t), g_te pw_t in R_e / Rd_e / gsum_e) and the means over sum_t pw_t; n_e
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
-    def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None):
+    def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
+                 route_cache: dict | None = None):
         self.ex = ex
         self.ids = [int(e) for e in subset]
+        self._route_cache = route_cache
         E, D = len(self.ids), ex.gate_up_proj.shape[2]
         gated = getattr(ex, "_experts_gated", True)
         I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // (2 if gated else 1))
@@ -637,16 +639,37 @@ class ExpertTap:
             offs[e + 1] = acc
         return tok_all, w_all, counts, offs
 
+    def _route_groups_cached(self, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, call_idx: int | None):
+        if self._route_cache is None or call_idx is None:
+            return self._route_groups(top_k_index, top_k_weights)
+        cached = self._route_cache.get(call_idx)
+        if cached is not None:
+            tok_all, w_all, counts, offs = cached
+            if tok_all.device != self.dev:
+                tok_all = tok_all.to(self.dev, non_blocking=True)
+                w_all = w_all.to(self.dev, non_blocking=True)
+            return tok_all, w_all, counts, offs
+        tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
+        # Keep routing indices on device while cache stays small (<= 128 MiB), else stage on CPU (still 0 GPU->CPU syncs on reuse).
+        cur_bytes = sum(t[0].numel() * t[0].element_size() + t[1].numel() * t[1].element_size()
+                        for t in self._route_cache.values() if t[0].device == self.dev)
+        item_bytes = tok_all.numel() * tok_all.element_size() + w_all.numel() * w_all.element_size()
+        if cur_bytes + item_bytes <= (128 << 20):
+            self._route_cache[call_idx] = (tok_all, w_all, counts, offs)
+        else:
+            self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
+        return tok_all, w_all, counts, offs
+
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None):
         if (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
         if pw is not None:
-            return self._feed_w(x, top_k_index, top_k_weights, pw)
+            return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx)
         self.N += x.shape[0]
         if self.Hall is not None:
-            self.Hall += _gram(x).double()
-        tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
+            self.Hall.add_(_gram(x))
+        tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
             gu_sub = self._gu_sub
             for j, e in enumerate(self.ids):
@@ -656,13 +679,13 @@ class ExpertTap:
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c]
                     sw = w.sqrt()[:, None]
-                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
                 a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j] += _gram(a).double()
+                self.Ad[j].add_(_gram(a))
                 if c:
-                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+                    self.Rd[j].add_(_gram(a[tk].float() * sw))
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
@@ -675,16 +698,16 @@ class ExpertTap:
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c]
                     sw = w.sqrt()[:, None]
-                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
                 a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j] += _gram(a).double()
+                self.Ad[j].add_(_gram(a))
                 if c:
-                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+                    self.Rd[j].add_(_gram(a[tk].float() * sw))
             del gu_c
 
-    def _feed_w(self, x, top_k_index, top_k_weights, pw):
+    def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None):
         if pw.numel() != x.shape[0]:
             raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {pw.numel()} position weights")
         pw = pw.float()
@@ -692,8 +715,8 @@ class ExpertTap:
         self.Wsum = (self.Wsum or 0.0) + float(pw.double().sum())
         sp = pw.sqrt()[:, None]
         if self.Hall is not None:
-            self.Hall += _gram(x.float() * sp).double()
-        tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
+            self.Hall.add_(_gram(x.float() * sp))
+        tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
             gu_sub = self._gu_sub
             for j, e in enumerate(self.ids):
@@ -703,13 +726,13 @@ class ExpertTap:
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c] * pw[tk]
                     sw = w.sqrt()[:, None]
-                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
                 a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j] += _gram(a.float() * sp).double()
+                self.Ad[j].add_(_gram(a.float() * sp))
                 if c:
-                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+                    self.Rd[j].add_(_gram(a[tk].float() * sw))
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
@@ -722,13 +745,13 @@ class ExpertTap:
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c] * pw[tk]
                     sw = w.sqrt()[:, None]
-                    self.R[j] += _gram(x[tk].float() * sw).double()
+                    self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
                 a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j] += _gram(a.float() * sp).double()
+                self.Ad[j].add_(_gram(a.float() * sp))
                 if c:
-                    self.Rd[j] += _gram(a[tk].float() * sw).double()
+                    self.Rd[j].add_(_gram(a[tk].float() * sw))
             del gu_c
 
     def result(self) -> dict:

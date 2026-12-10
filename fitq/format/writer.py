@@ -326,6 +326,16 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
     return name, e, parts
 
 
+_OWNED_ENCODED_PARTS = frozenset(("streams", "out_signs", "bits", "u6"))
+
+
+def _part_to_tensor(v, *, owned: bool = False):
+    """Wrap a freshly-allocated contiguous writable uint8 array with zero copy; copy aliased buffers for isolation."""
+    if owned and isinstance(v, np.ndarray) and v.dtype == np.uint8 and v.flags.c_contiguous and v.flags.writeable:
+        return torch.from_numpy(v)
+    return torch.from_numpy(np.array(v, dtype=np.uint8, copy=True))
+
+
 def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
     """Validate, bit-pack, and SHA-256 hash a record ONCE into a ``PrepackedRecord`` (T1.3a).
 
@@ -336,7 +346,7 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
         return rec
     name, e, parts = encode_record(rec, names)
     sha = _parts_sha256(parts)
-    t_parts = {p: torch.from_numpy(np.array(v, dtype=np.uint8, copy=True)) for p, v in parts.items()}
+    t_parts = {p: _part_to_tensor(v, owned=(p in _OWNED_ENCODED_PARTS)) for p, v in parts.items()}
     return PrepackedRecord(
         name=name,
         entry=e,
@@ -386,8 +396,13 @@ def pack_packed_matrix_u32(
     e = dict(kind="packed", shape=[N, K], **ce)
     e.update(layer=layer, role=role, rot_in=int(rot_in), rot_out=int(rot_out), sign_in=sign_in)
     want_stream_bytes = (N // TILE) * (K // TILE) * 4 * words_per_stream(cc.V, cc.kS)
+    streams_owned = False
     if isinstance(streams_u32, np.ndarray):
-        s_bytes = _u32_bytes(streams_u32) if streams_u32.dtype == np.uint32 else _part_u8(streams_u32)
+        if streams_u32.dtype == np.uint32:
+            s_bytes = _u32_bytes(streams_u32)
+            streams_owned = True
+        else:
+            s_bytes = _part_u8(streams_u32)
     else:
         s_bytes = _part_u8(streams_u32)
     if s_bytes.nbytes != want_stream_bytes:
@@ -401,7 +416,10 @@ def pack_packed_matrix_u32(
         sha = tensor_sha256
     else:
         sha = _parts_sha256(parts)
-    t_parts = {p: torch.from_numpy(np.array(v, dtype=np.uint8, copy=True)) for p, v in parts.items()}
+    t_parts = {
+        p: _part_to_tensor(v, owned=(p == "out_signs" or (p == "streams" and streams_owned)))
+        for p, v in parts.items()
+    }
     rec = PrepackedRecord(
         name=name,
         entry=e,
@@ -466,7 +484,18 @@ def save_prepacked_source(
     src.parent.mkdir(parents=True, exist_ok=True)
     is_single = not isinstance(records, (list, tuple))
     rec_list = [records] if is_single else list(records)
-    packed = [pack_record(r, names) for r in rec_list]
+    n_unpack = sum(1 for r in rec_list if not isinstance(r, PrepackedRecord))
+    if n_unpack > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = min(8, os.cpu_count() or 1, len(rec_list))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                packed = list(ex.map(lambda r: pack_record(r, names), rec_list))
+        else:
+            packed = [pack_record(r, names) for r in rec_list]
+    else:
+        packed = [pack_record(r, names) for r in rec_list]
     save_as_dict = (not is_single or stats is not None) if as_dict is None else bool(as_dict)
     obj = {"records": packed, "stats": dict(stats or {})} if save_as_dict else packed[0]
     tmp = src.with_name(f".{src.name}.tmp.{os.getpid()}")

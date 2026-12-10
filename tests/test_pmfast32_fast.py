@@ -405,3 +405,66 @@ def test_cuda_pmvit_99kib_smem_cap_and_non_poisoning_cuda_error():
     finally:
         ext_ref.set_smem_cap(0)
         ext_fast.clear_workspace()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_pmfast32_and_pmvit_pass1_anc_bit_exact():
+    """Pass-1 anc[K] overlap-only matches full Pass-1 states and pm_viterbi bit-for-bit across t2/t2p5/t3."""
+    from fitq.convert.runtime.build import load
+
+    ext_fast = load("hx_pmfast32")
+    ext_ref = load("hx_pmvit")
+    X_all = _make_stress_batch().cuda()
+    B, n, _ = X_all.shape
+    h = n // 2
+    X_roll = torch.roll(X_all, h, dims=1).contiguous()
+    e = torch.empty(0, dtype=torch.int32, device="cuda")
+
+    n_compared = 0
+    for name, keeps in (("t2", (64, 512, 1024, 2048)), ("t2p5", (64, 512, 1024)), ("t3", (64, 256, 512))):
+        for K in keeps:
+            pm = CodeChoice(name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
+            oadd_pack = pm.oadd | ((pm.oam & M32) << 8)
+            idx = torch.tensor([0, 1, 8, 9, 16, 17, 20, 22], device="cuda") if K >= 1024 else torch.arange(B, device="cuda")
+            Xr = X_roll[idx].contiguous()
+            Xs = X_all[idx].contiguous()
+
+            ov_f, s_f = ext_fast.encode_pass1_overlap(
+                Xr, e, h, pm.L, pm.kS, K, 0, pm.C0, pm.C1, pm.em, pm.esh,
+                oadd_pack, pm.XR, pm.xre, pm.x17, pm.centre, pm.unit, pm.fv,
+            )
+            ov_v, s_v = ext_ref.forward_pass1_overlap(
+                Xr, e, h, pm.L, pm.kS, K, 0, *pm._args(), pm.centre, pm.unit, 4.0
+            )
+            st1_f, s1_f = ext_fast.encode_pass(
+                Xr, e, e, pm.L, pm.kS, K, 0, pm.C0, pm.C1, pm.em, pm.esh,
+                oadd_pack, pm.XR, pm.xre, pm.x17, pm.centre, pm.unit, pm.fv,
+            )
+            ov_full = (((st1_f[:, h] & M32) >> pm.kS) & pm.maskG).to(torch.int32)
+            assert int(s_f.abs().sum().item()) == 0 and torch.equal(s_f, s_v) and torch.equal(s_f, s1_f)
+            assert torch.equal(ov_f, ov_full), f"{name} K={K}: pass1_overlap != full pass1"
+            assert torch.equal(ov_f, ov_v), f"{name} K={K}: pmfast32 pass1_overlap != pm_viterbi pass1_overlap"
+
+            info: dict = {}
+            st_anc = pm.encode(Xs, True, keep=K, info=None)
+            st_full = pm.encode(Xs, True, keep=K, info=info)
+            assert torch.equal(st_anc, st_full), f"{name} K={K}: encode(info=None) != encode(info={{}})"
+            assert torch.equal(ov_f, info["o"].to(torch.int32))
+            n_compared += int(idx.numel())
+
+    # Planted non-finite controls RED on pass1_overlap
+    pm_t2 = CodeChoice("t2", effort="keep128", kernel="auto", snapshot="1.0").pm
+    oadd2 = pm_t2.oadd | ((pm_t2.oam & M32) << 8)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        Xf = torch.randn(4, 64, 4, dtype=torch.float32).cuda()
+        Xf[2, 11, 0] = bad_val
+        _, st_bad = ext_fast.encode_pass1_overlap(
+            Xf, e, 32, pm_t2.L, pm_t2.kS, 128, 0, pm_t2.C0, pm_t2.C1, pm_t2.em, pm_t2.esh,
+            oadd2, pm_t2.XR, pm_t2.xre, pm_t2.x17, pm_t2.centre, pm_t2.unit, pm_t2.fv,
+        )
+        assert int(st_bad[2].item()) == -999999
+        with pytest.raises(KernelStatusError, match="non-finite"):
+            _check_status(st_bad, f"pass1_overlap planted {bad_val}")
+
+    assert n_compared > 0
+    ext_fast.clear_workspace()
