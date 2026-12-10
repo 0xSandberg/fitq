@@ -1598,6 +1598,14 @@ def chunk_plan(a, arch, n_rows: int, seq_len: int, log=print) -> tuple[int | Non
 
 
 def main(argv=None) -> int:
+    old_threads = torch.get_num_threads()
+    try:
+        return _main_impl(argv)
+    finally:
+        torch.set_num_threads(old_threads)
+
+
+def _main_impl(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True)
     p.add_argument("--model-settings", default=None, help="model settings file (default: matched by model_type)")
