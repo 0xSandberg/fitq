@@ -739,14 +739,15 @@ class _AttnMemo:
 def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int) -> int:
     """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM.
 
-    Reserves OS headroom (8 GiB) plus per-shard non-stream working set (7 GiB/shard) and caps
-    aggregate stream RAM at 65% of available RAM divided across ``num_shards``. Stays OOM-safe
-    on tight or cgroup-capped hosts while avoiding unnecessary SSD spill on high-RAM machines.
+    Reserves OS headroom (8 GiB) plus per-shard non-stream working set (10 GiB/shard, covering
+    looped models with raw-weight caches) and caps aggregate stream RAM at 60% of available RAM
+    divided across ``num_shards``. Stays OOM-safe on tight or cgroup-capped hosts while avoiding
+    unnecessary SSD spill on high-RAM machines.
     """
     n = max(1, int(num_shards))
     avail = max(0, int(avail_bytes))
-    headroom = (8 << 30) + (7 << 30) * n
-    agg_cap = min(int(avail * 0.65), max(0, avail - headroom))
+    headroom = (8 << 30) + (10 << 30) * n
+    agg_cap = min(int(avail * 0.60), max(0, avail - headroom))
     if agg_cap == 0 and avail > 0:
         agg_cap = int(avail * 0.25)
     return max(256 << 20, agg_cap // n)
