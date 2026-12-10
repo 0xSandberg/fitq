@@ -2,18 +2,19 @@
 # Copyright 2026 Morrowmake
 """Bit-exact parity, planted-fault controls, fallback guards, and source invariants for syav_fused.cu.
 
-CPU-only tests verify kernel source invariants (warp-uniform loop bounds, dynamic opt-in SMEM sizing,
-single unified tile loop, multi-arch SMEM budgets, build registration, and dispatch gating).
+CPU-only tests verify kernel source invariants (warp-uniform loop bounds, zero host cudaStreamSynchronize,
+dynamic opt-in SMEM sizing, single unified tile loop, multi-arch SMEM budgets, build registration, and
+dispatch gating).
 CUDA tests (run when an sm_80+ GPU is visible) prove:
   - 100% bit-exact equality (`torch.equal` on states, tail-biting rings, decoded fp32 `max_abs == 0.0`,
     exact N > 0 asserted) vs stock `pmfast32.cu` across FITQ 1.0 low-bit SyAv codes (`t2`, `t2p5`, `t3`),
-    production keeps (`K in (512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), and stress
-    distributions (Gaussian, Walsh-Hadamard rotated, Laplace, uniform, sparse, spiky, zero, discrete ties,
-    tiny/huge scales).
+    production keeps (`K in (512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), mid-batch
+    (`B in (128, 256)`) and persistent (`B=512`) paths, and stress distributions.
+  - Optional fused `out_dec` buffer matches `pm.decode(st)` with `max_abs == 0.0` on both fast and retry paths.
   - Bit-exact agreement with float64 `beam_ref` on small `K` (`t3 K=64`).
-  - Clean retry fallback to `pmfast32.cu` on non-standard `fv` constants and `|x| > 1e15` inputs.
-  - All planted fault controls go RED: `NaN`, `+Inf`, `-Inf` across `t2`/`t2p5`/`t3` raise
-    `KernelStatusError`, and a 1-bit state flip fails `torch.equal`.
+  - Clean on-stream retry handling on `|x| > 1e15` inputs and non-standard `fv` status reporting.
+  - All planted fault controls go RED: `NaN`, `+Inf`, `-Inf`, and `1e25` (all-Inf cost overflow) across
+    `t2`/`t2p5`/`t3` raise `KernelStatusError`, and a 1-bit state flip fails `torch.equal`.
 """
 from __future__ import annotations
 
@@ -30,11 +31,11 @@ from fitq.format.codes import CodeChoice
 
 
 def _syav_fused_smem_bytes(kS: int, KM: int, BUF: int, NT: int, CAP: int, HS: int) -> int:
-    """Mirror of Lay<KS, KM, BUF, NT, CAP, HS>::total in syav_fused.cu."""
+    """Mirror of Lay<KS, KM, BUF_V, NT, CAP, HS>::total in syav_fused.cu."""
     def up(o: int) -> int:
         return (o + 15) & ~15
 
-    fixed = 4272  # sizeof(Fixed): 16-byte aligned (with cl_off[20])
+    fixed = 3424
     nw = NT // 32
     sym_sz = 1 if kS == 8 else 2
     head_bytes = max(KM * 4, BUF * 2)
@@ -53,7 +54,7 @@ def _syav_fused_smem_bytes(kS: int, KM: int, BUF: int, NT: int, CAP: int, HS: in
 
 
 def test_syav_fused_source_and_registration_invariants():
-    """Verify source invariants, multi-arch SMEM budgets, and build.py / pmvit.py wiring."""
+    """Verify source invariants, multi-arch SMEM budgets, async launch, and build.py / pmvit.py wiring."""
     assert "hx_syav_fused" in build.KERNELS
     assert build.KERNELS["hx_syav_fused"][0] == "enc/syav_fused.cu"
     assert hasattr(pmvit, "SYAV_FUSED_KERNEL")
@@ -67,6 +68,9 @@ def test_syav_fused_source_and_registration_invariants():
     assert "cudaDevAttrMaxSharedMemoryPerMultiprocessor" in src
     assert "cudaSharedmemCarveoutMaxShared" in src
     assert "clear_workspace" in src
+    # Zero host stream synchronize in hot path (fully async with on-stream conditional retry kernel)
+    assert "cudaStreamSynchronize(" not in src
+    assert "if (io.hdr[0] == 0) return;" in src
     # sm_80 warp-uniform loop guards & convergence barriers
     assert "const int cnt_u = (cnt + NT - 1) & ~(NT - 1);" in src
     assert "const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);" in src
@@ -75,18 +79,18 @@ def test_syav_fused_source_and_registration_invariants():
     kern_body = src.split("syav_fused_kern(", 1)[1].split("// ---", 1)[0]
     assert kern_body.count("encode_one_tile<") == 1
 
-    # Multi-arch SMEM budgets: fit 99 KiB (sm_86/89/120) and multi-block in 163 KiB (sm_80)
+    # Multi-arch SMEM budgets: fit 99 KiB (sm_86/89/120) and target multi-block occupancy in 164 KiB (sm_80)
     smem_99k = 99 * 1024
-    smem_163k = 163 * 1024
+    smem_164k = 164 * 1024
     for kS in (8, 10, 12):
-        s_2k_512 = _syav_fused_smem_bytes(kS, 2048, 4096, 512, 96, 2048)
-        s_2k_1024 = _syav_fused_smem_bytes(kS, 2048, 4096, 1024, 64, 2048)
-        s_1k_512 = _syav_fused_smem_bytes(kS, 1024, 2048, 512, 96, 2048)
-        assert s_2k_512 <= smem_99k and s_2k_512 * 2 <= smem_163k
-        assert s_2k_1024 <= smem_99k
-        assert s_1k_512 * 2 <= smem_99k and s_1k_512 * 3 <= smem_163k
-    s_t3_512_256 = _syav_fused_smem_bytes(12, 512, 2048, 256, 96, 1024)
-    assert s_t3_512_256 * 2 <= smem_99k and s_t3_512_256 * 4 <= smem_163k
+        s_2k = _syav_fused_smem_bytes(kS, 2048, 4096, 512, 96, 2048)
+        s_1k = _syav_fused_smem_bytes(kS, 1024, 2048, 512, 96, 2048)
+        assert s_2k <= smem_99k and (s_2k + 1024) * 2 <= smem_164k
+        assert (s_1k + 1024) * 2 <= smem_99k and (s_1k + 1024) * 3 <= smem_164k
+    s_t3_512 = _syav_fused_smem_bytes(12, 512, 2048, 256, 96, 1024)
+    assert (s_t3_512 + 1024) * 2 <= smem_99k and (s_t3_512 + 1024) * 4 <= smem_164k
+    s_t3_1024 = _syav_fused_smem_bytes(12, 512, 2048, 1024, 96, 2048)
+    assert s_t3_1024 <= smem_99k
 
 
 def _fwht_tiles(B: int, n: int, seed: int) -> torch.Tensor:
@@ -167,15 +171,30 @@ def test_cuda_syav_fused_bit_exact_parity_all_codes_and_lengths():
             dec_r = pm.decode(st_r)
             assert float((dec_f - dec_r).abs().max().item()) == 0.0
             n_compared += int(X.shape[0])
-    # Also exercise the large-B persistent paths (B=512: NT=512 for t2/t2p5, NT=256 4 blk/SM for t3)
+    # Exercise mid-batch (B=128, 256, closing t3 mid-batch hole) and large-B persistent paths (B=512)
     for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512)):
         pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
-        X512 = torch.randn(512, 64, 4, generator=torch.Generator().manual_seed(9000 + K), dtype=torch.float32).cuda()
-        st_f, st_r = _encode_pair(pm, X512)
-        assert torch.equal(st_f, st_r), f"large-B mismatch for {code_name} K={K}"
-        assert pm.check_tailbiting(st_f)
-        n_compared += 512
+        for B in (128, 256, 512):
+            Xb = torch.randn(B, 64, 4, generator=torch.Generator().manual_seed(9000 + K + B), dtype=torch.float32).cuda()
+            st_f, st_r = _encode_pair(pm, Xb)
+            assert torch.equal(st_f, st_r), f"B={B} mismatch for {code_name} K={K}"
+            assert pm.check_tailbiting(st_f)
+            n_compared += B
     assert n_compared > 0
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+def test_cuda_syav_fused_out_dec_exact():
+    """Optional fused out_dec matches pm.decode(st) with 0.0 max_abs across t2/t2p5/t3."""
+    ext = build.load("hx_syav_fused")
+    for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512)):
+        pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
+        X = _stress_batch(n=64, seed=4242 + K).cuda()
+        out_dec = torch.empty_like(X)
+        st, status = ext.encode_tiles(X, pm.kS, K, pm.C0, pm.C1, pm.fv, pm.centre, pm.unit, out_dec)
+        assert bool((status == 0).all())
+        dec_ref = pm.decode(st)
+        assert float((out_dec - dec_ref).abs().max().item()) == 0.0
 
 
 @pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
@@ -195,27 +214,33 @@ def test_cuda_syav_fused_matches_float64_beam_ref():
 
 @pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
 def test_cuda_syav_fused_fallback_and_planted_controls_red():
-    """Verify clean retry fallback (|x| > 1e15, non-standard fv) and planted fault controls go RED."""
+    """Verify clean on-stream retry (|x| > 1e15), non-standard fv guard, and planted fault controls go RED."""
     ext = build.load("hx_syav_fused")
 
-    # 1. Non-standard fv -> all tiles returned in retry with zero silent corruption
+    # 1. Non-standard fv -> status == 1 for all tiles with zero silent corruption
     pm_t2 = CodeChoice("t2", effort="keep512", kernel="auto", snapshot="1.0").pm
     X16 = torch.randn(16, 16, 4, generator=torch.Generator().manual_seed(55), dtype=torch.float32).cuda()
     bad_fv = pm_t2.fv.clone()
     bad_fv[0] = (int(bad_fv[0]) ^ 2)
-    _, retry = ext.encode_tiles(X16, pm_t2.kS, 512, pm_t2.C0, pm_t2.C1, bad_fv, pm_t2.centre, pm_t2.unit)
-    assert int(retry.numel()) == 16
+    _, status = ext.encode_tiles(X16, pm_t2.kS, 512, pm_t2.C0, pm_t2.C1, bad_fv, pm_t2.centre, pm_t2.unit)
+    assert int(status.numel()) == 16 and bool((status == 1).all())
 
-    # 2. |x| > 1e15 -> cleanly retried via pmfast32.cu and bit-exact
-    X_big = torch.randn(8, 32, 4, generator=torch.Generator().manual_seed(99), dtype=torch.float32).cuda()
-    X_big[3, 5, 2] = 1e18
-    st_f, st_r = _encode_pair(pm_t2, X_big)
-    assert torch.equal(st_f, st_r)
+    # 2. |x| > 1e15 -> handled on-stream by syav_retry_kern, bit-exact states & out_dec
+    for code_name, K in (("t2", 512), ("t2p5", 512), ("t3", 512)):
+        pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
+        X_big = torch.randn(8, 32, 4, generator=torch.Generator().manual_seed(99 + K), dtype=torch.float32).cuda()
+        X_big[3, 5, 2] = 1e18
+        st_f, st_r = _encode_pair(pm, X_big)
+        assert torch.equal(st_f, st_r), f"retry |x|=1e18 mismatch for {code_name}"
+        out_dec = torch.empty_like(X_big)
+        st_d, st_stat = ext.encode_tiles(X_big, pm.kS, K, pm.C0, pm.C1, pm.fv, pm.centre, pm.unit, out_dec)
+        assert bool((st_stat == 0).all()) and torch.equal(st_d, st_r)
+        assert float((out_dec - pm.decode(st_d)).abs().max().item()) == 0.0
 
-    # 3. Planted NaN / +Inf / -Inf MUST raise KernelStatusError across all 3 codes
+    # 3. Planted NaN / +Inf / -Inf / 1e25 overflow MUST raise KernelStatusError across all 3 codes
     for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512)):
         pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
-        for bad_val in (float("nan"), float("inf"), float("-inf")):
+        for bad_val in (float("nan"), float("inf"), float("-inf"), 1e25):
             Xb = torch.randn(4, 16, 4, generator=torch.Generator().manual_seed(123), dtype=torch.float32).cuda()
             Xb[2, 7, 1] = bad_val
             with pytest.raises(KernelStatusError):

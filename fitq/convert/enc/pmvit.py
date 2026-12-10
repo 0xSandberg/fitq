@@ -542,8 +542,9 @@ class PMCode:
         return {"pass1": p1, "pass2": p1 if self.end == "constrained" else self.widen_kernel()}
 
     def syav_fused_ok(self, X, K=None) -> bool:
-        """syav_fused.cu runs both tail-biting passes in one launch: sm_80+ CUDA GPU, FITQ 1.0 low-bit SyAv
-        (t2/t2p5/t3: L=32, kS in {8, 10, 12}) with constrained end, keep in 1..2048, n in 8..64 multiple of 8."""
+        """syav_fused.cu runs both tail-biting passes asynchronously in one stream: sm_80+ CUDA GPU, FITQ 1.0
+        standard low-bit SyAv (t2/t2p5/t3: L=32, kS in {8, 10, 12}) with constrained end, keep in 1..2048,
+        n in 8..64 multiple of 8."""
         K = K or self.keep
         if (
             not SYAV_FUSED_KERNEL
@@ -558,39 +559,28 @@ class PMCode:
             or X.shape[0] <= 0
         ):
             return False
+        es5 = self.es5
+        if (
+            int(es5.get("M1", -1)) != 0x87878787
+            or [int(k) & M32 for k in es5.get("K", ())] != [0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED]
+        ):
+            return False
         n = X.shape[1]
         if not (8 <= n <= 64 and (n & 7) == 0):
             return False
         if torch.cuda.get_device_capability(X.device)[0] < 8:
             return False
-        if self.kS == 12:
-            # t3 (4096 symbols): NT=1024 wins for B <= sm_count and 4 blk/SM wins for B >= 512;
-            # keep the narrow mid-batch tail band (sm_count < B < 512) on pmfast32 so zero cells regress.
-            sm_count = torch.cuda.get_device_properties(X.device).multi_processor_count
-            B = X.shape[0]
-            if sm_count < B < 512:
-                return False
         return True
 
-    def _encode_syav_fused(self, X, K):
-        """Both tail-biting passes on syav_fused.cu -> (states, pass-1 status or None, pass-2 status or None).
-        Tiles returned in `retry` (non-finite/huge targets, non-standard fv, or non-convergent search) run on
-        pmfast32, which encodes them and reports any fault status."""
+    def _encode_syav_fused(self, X, K, out_dec=None):
+        """Both tail-biting passes asynchronously on syav_fused.cu -> (states, status, status).
+        Zero host cudaStreamSynchronize: |x| > 1e15 or rare non-convergent tiles are handled on-stream by
+        syav_retry_kern; non-finite targets report status = -999999 for deferred/immediate _check_status."""
         X = self._x4(X)
-        B, h = X.shape[0], X.shape[1] // 2
-        st, retry = load("hx_syav_fused").encode_tiles(
-            X, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit
+        st, status = load("hx_syav_fused").encode_tiles(
+            X, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit, out_dec
         )
-        if not retry.numel():
-            return st, None, None
-        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
-        i = retry.long()
-        Xr = X[i].contiguous()
-        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), None, h, keep=K)
-        st2, e2 = self.forward(Xr, o, o, keep=K)
-        st[i], s1[i], s2[i] = st2, e1, e2
-        return st, s1, s2
+        return st, status, status
 
     def q2_fused_ok(self, X, K=None) -> bool:
         """pmsplit_q2_fused.cu runs this encode: any sm >= 80 CUDA GPU, Q2 split-trellis code (t3p5: L=24, kS_c=6)
