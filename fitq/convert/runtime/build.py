@@ -61,6 +61,15 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_syav_fused": ("enc/syav_fused.cu", []),
     "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
 }
+# Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
+# pre-Ampere architectures never build, load or sign them.
+ARCH_KERNELS = {
+    "hx_pmsplit_sm12x": (
+        "enc/pmsplit_sm12x.cu",
+        [],
+        ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
+    ),
+}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
 STAMP = "BUILT.json"
@@ -74,9 +83,24 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def kernel_entry(name: str) -> tuple:
+    """(source, extra flags) of kernel `name` (KERNELS or ARCH_KERNELS)."""
+    return KERNELS[name] if name in KERNELS else ARCH_KERNELS[name][:2]
+
+
+def arch_kernels(arch: tuple) -> list:
+    """Names of the ARCH_KERNELS built for compute capability `arch`."""
+    t = tuple(arch)
+    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
+
+
 def sources() -> dict:
-    """{kernel name: sha256 of its source} (recorded in every output)."""
-    return {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
+    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS, plus the visible
+    card's ARCH_KERNELS (they encode there)."""
+    out = {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
+    if torch.cuda.is_available():
+        out.update({n: sha(HERE / ARCH_KERNELS[n][0]) for n in arch_kernels(device_arch())})
+    return out
 
 
 def is_supported_arch(arch: tuple[int, int]) -> bool:
@@ -183,7 +207,7 @@ def flags(name: str, arch: tuple, pmap: list) -> tuple:
     """(host C++ flags, nvcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
     return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *(x for h in host for x in ("-Xcompiler", h)),
-                  *KERNELS[name][1]]
+                  *kernel_entry(name)[1]]
 
 
 def recipe(name: str, arch: tuple) -> str:
@@ -227,7 +251,7 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
     """
     arch = tuple(arch)
     suffix = arch_suffix(arch)
-    leaf = f"{name}-{sha(HERE / KERNELS[name][0])[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
+    leaf = f"{name}-{sha(HERE / kernel_entry(name)[0])[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
     prebuilt = HERE / "torch_ext" / leaf
     mod = f"{name}_{suffix}" if suffix else name
     if (prebuilt / f"{mod}.so").is_file() and _stamp_matches(prebuilt / STAMP):
@@ -253,12 +277,14 @@ def load(name: str, arch: tuple | None = None):
         )
     if torch.cuda.is_available() and arch != dev:
         raise RuntimeError(f"{name}: build for sm_{arch[0]}{arch[1]} requested on a device of capability {dev}")
+    if name in ARCH_KERNELS and name not in arch_kernels(arch):
+        raise RuntimeError(f"{name}: a kernel of {ARCH_KERNELS[name][2]} only, requested for sm_{arch[0]}{arch[1]}")
     if (name, arch) in _LOADED:
         return _LOADED[name, arch]
     with _LOAD_LOCK:
         if (name, arch) in _LOADED:
             return _LOADED[name, arch]
-        src = KERNELS[name][0]
+        src = kernel_entry(name)[0]
         suffix = arch_suffix(arch)
         mod = f"{name}_{suffix}" if suffix else name
         build = build_dir(name, arch)
@@ -334,9 +360,10 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
     for arch in archs:
-        for n in KERNELS:
+        for n in [*KERNELS, *arch_kernels(arch)]:
             load(n, arch)
-            print(f"built {n} sm_{arch[0]}{arch[1]}: {KERNELS[n][0]} sha256 {sources()[n][:16]}", flush=True)
+            print(f"built {n} sm_{arch[0]}{arch[1]}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
+                  flush=True)
 
 
 if __name__ == "__main__":

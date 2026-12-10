@@ -37,8 +37,8 @@ _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 def clear_workspaces() -> int:
     """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
-    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_q2_fused``). Guarded with ``hasattr``; never builds or imports
-    new extensions."""
+    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_sm12x``, ``hx_pmsplit_q2_fused``, ``hx_syav_fused``).
+    Guarded with ``hasattr``; never builds or imports new extensions."""
     from fitq.convert.runtime import build as _build
 
     cleared = 0
@@ -239,6 +239,12 @@ SYAV_FUSED_KERNEL = True
 # Multi-arch (sm >= 80) fused 2-pass + histogram top-K encoder for Q2 split-trellis code t3p5 (L=24, kS_c=6,
 # K in 512..2048, bit-identical states; retry tiles fall back cleanly to pmsplit.cu). False = pmsplit everywhere.
 Q2_FUSED_KERNEL = True
+# Ampere+ (sm_80 and newer): constrained tail-biting encodes of the Q3 split codes (t4 / t5 / t6) at
+# K in SM12X_MIN_K..2048 run on pmsplit_sm12x.cu (bit-identical states; tiles it hands back go through pmsplit;
+# K < SM12X_MIN_K stays on pmsplit.cu where it is faster). False = pmsplit everywhere.
+SM12X_KERNEL = True
+SM12X_ARCHS = ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1))
+SM12X_MIN_K = 512
 # Standing spot-check of the fast kernels: every SPOT_CALLS-th call of a code (from a seeded offset)
 # re-encodes a seeded sample of up to SPOT_SEQS sequences on the reference kernel; 0 = off (tests only).
 SPOT_CALLS = 512
@@ -628,6 +634,39 @@ class PMCode:
         st[i], s1[i], s2[i] = st2, e1, e2
         return st, s1, s2
 
+    def sm12x_ok(self, X, K=None) -> bool:
+        """pmsplit_sm12x.cu runs this encode: an sm_80+ card, a Q3 split code (L 32, kS_c 8) on the fast plan with
+        the constrained end, keep in 512..2048 (K < 512 stays on pmsplit.cu), 8..64 steps in a multiple of 8. The plan
+        (`kernel_plan`) stays 'pmsplit': same states, and the tiles the kernel hands back are encoded by pmsplit."""
+        K = K or self.keep
+        n = X.shape[1]
+        if not (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
+                and not self.is_q2 and self.L == 32 and self.kS_c == 8 and SM12X_MIN_K <= K <= 2048
+                and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
+            return False
+        cap = tuple(torch.cuda.get_device_capability(X.device))
+        return cap in SM12X_ARCHS or cap[0] >= 8
+
+    def _encode_sm12x(self, X, K):
+        """Both tail-biting passes on pmsplit_sm12x.cu -> (states, pass-1 status or None, pass-2 status or None).
+        The tiles the kernel hands back (non-finite or huge targets, no converged threshold) run the two pmsplit
+        passes of `_encode`, which also sets their status."""
+        X = self._x4(X)
+        B, h = X.shape[0], X.shape[1] // 2
+        st, retry = load("hx_pmsplit_sm12x").encode_tiles(X, self.f_bits, self.sc, self.delta, K, self.fv,
+                                                          self.centre, self.unit)
+        if not retry.numel():
+            return st, None, None
+        s1 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        s2 = torch.zeros(B, dtype=torch.int32, device=X.device)
+        i = retry.long()
+        Xr = X[i].contiguous()
+        z = torch.zeros(i.numel(), dtype=torch.int32, device=X.device)
+        o, e1 = self.forward_pass1_overlap(torch.roll(Xr, h, dims=1), z, h, keep=K)
+        st2, e2 = self.forward(Xr, o, o, keep=K)
+        st[i], s1[i], s2[i] = st2, e1, e2
+        return st, s1, s2
+
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
         X = self._x4(X)
@@ -962,6 +1001,8 @@ class PMCode:
         ks_step = self.kS_c if self.is_split else self.kS
         if info is None and self.is_split and self.q2_fused_ok(X, keep):
             st, s1, s2 = self._encode_q2_fused(X, keep or self.keep)
+        elif info is None and self.is_split and self.sm12x_ok(X, keep):
+            st, s1, s2 = self._encode_sm12x(X, keep or self.keep)
         # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
         # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!
         elif (
