@@ -205,7 +205,7 @@ fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --
 ```
 
 Key flags:
-- `--preset max|standard|moe`: **`max` *(default when neither `--preset` nor `--count` is given)*** = **`600`** prompts (covers dense default `--quality max` `256` rows + MoE `128` base rows), `standard` = **`300`** prompts (covers dense `--quality standard` `128` rows + MoE `128` base rows), `moe` = **`1200`** prompts (covers full MoE `128` base + `384` coverage = `1.05M+` tokens on its own); or pass an explicit `--count N` (cannot be combined with `--preset`).
+- `--preset fast|standard|large`: **`standard` *(default when neither `--preset` nor `--count` is given)*** = **`600`** prompts (dense models & `<= 256`-expert MoEs), `fast` = **`300`** prompts (quick / dense models), `large` = **`1200`** prompts (`512+`-expert MoEs); legacy aliases `max` (`600`) and `moe` (`1200`) are also accepted, or pass an explicit `--count N` (cannot be combined with `--preset`).
 - `--concurrency`, `--max-tokens`, `--max-think-chars` (default `4800` ≈ `1,200` tokens; `0` disables), `--thinking-mix` (default `0,0,50,50` = `low:50,off:50`; also supports e.g. `10,15,25,50` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.20`), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
 
 ### 4. Verify integrity, measure held-out quality & convert a drafter

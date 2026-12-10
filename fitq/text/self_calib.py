@@ -67,11 +67,15 @@ from fitq.text.schema import (
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
 PRESET_COUNTS: dict[str, int] = {
-    "standard": 300,
-    "max": 600,
-    "moe": 1200,
+    "fast": 300,
+    "standard": 600,
+    "large": 1200,
 }
-DEFAULT_PRESET = "max"
+_PRESET_ALIASES: dict[str, str] = {
+    "max": "standard",
+    "moe": "large",
+}
+DEFAULT_PRESET = "standard"
 DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
 DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
@@ -125,18 +129,20 @@ def resolve_prompt_count(
     """Resolve ``(--preset, --count)`` into ``(prompt_count, resolved_preset_or_None)``.
 
     Refuses combining both ``--preset`` and ``--count`` explicitly. When neither is supplied,
-    defaults to ``--preset max`` (600 prompts, matching ``fitq quantize`` default ``--quality max``).
+    defaults to ``--preset standard`` (600 prompts). Accepts legacy aliases ``max`` (-> ``standard``)
+    and ``moe`` (-> ``large``).
     """
     if preset is not None and count is not None:
         raise SelfCalibError(
             f"cannot combine --preset {preset!r} and --count {count}; "
-            "pass either --preset standard|max|moe or an explicit --count N"
+            "pass either --preset fast|standard|large or an explicit --count N"
         )
     if count is not None:
         if int(count) < 1:
             raise SelfCalibError(f"--count must be >= 1, got {count}")
         return int(count), None
-    eff_preset = DEFAULT_PRESET if preset is None else str(preset).strip().lower()
+    raw_preset = DEFAULT_PRESET if preset is None else str(preset).strip().lower()
+    eff_preset = _PRESET_ALIASES.get(raw_preset, raw_preset)
     if eff_preset not in PRESET_COUNTS:
         valid = ", ".join(PRESET_COUNTS)
         raise SelfCalibError(f"unknown --preset {preset!r} (expected one of: {valid})")
@@ -1410,13 +1416,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--preset",
-        choices=tuple(PRESET_COUNTS.keys()),
+        choices=tuple(PRESET_COUNTS.keys()) + tuple(_PRESET_ALIASES.keys()),
+        metavar="{fast,standard,large}",
         default=None,
         help=(
-            "Prompt volume preset (cannot be combined with --count; default when neither is given: max): "
-            "max=600 (default — dense --quality max 256 rows + MoE base 128 rows), "
-            "standard=300 (dense --quality standard 128 rows + MoE base 128 rows), "
-            "moe=1200 (full MoE 128 base + 384 coverage = 1.05M+ tokens on its own)"
+            "Prompt volume preset (cannot be combined with --count; default: standard): "
+            "fast=300 (quick / dense models), "
+            "standard=600 (default — dense models & <=256-expert MoEs), "
+            "large=1200 (sparse 512+-expert MoEs)"
         ),
     )
     p.add_argument(
