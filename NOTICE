@@ -15,13 +15,5 @@ Third-Party Attributions
   LDLQ linear-algebra vectorizations, and packed MXFP4 GPU-LUT dequantization
   patterns incorporate Apache-2.0 contributions adapted from mattbelli
   (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
-- Fused 2-pass histogram-pruned Q3 split-trellis beam encoder
-  (`fitq/convert/enc/pmsplit_sm12x.cu`) incorporates Apache-2.0 contributions
-  from T.J. Purtell (https://github.com/Morrowmake/fitq/pull/6), extended for
-  Ampere+ (`sm_80+`) warp convergence and `K=512` occupancy.
-- Bit-exact `pmfast32.cu` (`t3` 16-bucket stage-1 pruning and 128-thread
-  8-block/SM dispatch) and `pmsplit.cu` (compact `FixedSmem` and `bG`/`symK`
-  shared-memory aliasing) speedups incorporate Apache-2.0 contributions adapted
-  from bot.dev Labs (https://github.com/Morrowmake/fitq/pull/18).
 - Calibration and evaluation text provenance and third-party dataset notices
   are recorded in fitq/text/NOTICE.md.

@@ -298,3 +298,5 @@ If you redistribute, adapt, or port FITQ codebooks, quantization methods, or enc
 ## Special Thanks
 
 Developing and validating **FITQ** required a huge amount of GPU time across real hardware. A sincere thank you to [@iotapi322](https://x.com/iotapi322), [@CarlSandburg19](https://x.com/CarlSandburg19), [@blockshieldcom](https://x.com/blockshieldcom), [@ashxhart](https://x.com/ashxhart) and [@MiguelCamba](https://x.com/MiguelCamba) for generously letting us use their machines throughout development — this format genuinely would not have been possible without them.
+
+Thank you as well to our open-source contributors — including [@mattbelli](https://github.com/mattbelli), [@tpurtell](https://github.com/tpurtell), [@0xSandberg](https://github.com/0xSandberg), [@jeberly](https://github.com/jeberly) (bot.dev Labs), and [@shanedertrain](https://github.com/shanedertrain) — for their CUDA kernel, memory-efficiency, and model-family contributions (full details in [`NOTICE`](NOTICE) and [`CHANGELOG.md`](CHANGELOG.md)).
