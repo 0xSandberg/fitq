@@ -281,6 +281,7 @@ def compute_plan_signature(
     activation: str,
     dtype: str,
     score_tokens_mode: str,
+    kl_mask_mode: str = "auto",
     dual_pass: bool,
     pass1_meta: dict[str, Any],
     pass2_meta: dict[str, Any] | None,
@@ -293,6 +294,7 @@ def compute_plan_signature(
         "activation": str(activation),
         "dtype": str(dtype),
         "score_tokens_mode": str(score_tokens_mode),
+        "kl_mask_mode": str(kl_mask_mode),
         "dual_pass": bool(dual_pass),
         "pass1": {
             "trimmed_ids_sha256": str(pass1_meta["trimmed_ids_sha256"]),
@@ -710,10 +712,18 @@ def merge_shard_payloads(
                 )
 
     if isinstance(plan_meta, dict):
-        for key in ("plan_signature", "orig_model", "quant_model", "activation", "dtype", "score_tokens_mode"):
+        for key in ("plan_signature", "orig_model", "quant_model", "activation", "dtype", "score_tokens_mode", "kl_mask_mode"):
             if key in plan_meta and ref_meta.get(key) != plan_meta.get(key):
                 raise EvalError(
                     f"Eval shard {key!r} mismatch vs plan: got {ref_meta.get(key)!r} != expected {plan_meta.get(key)!r}"
+                )
+    if "kl_mask_mode" in ref_meta or any("kl_mask_mode" in m for m, _ in ordered[1:]):
+        ref_km = ref_meta.get("kl_mask_mode")
+        for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
+            if meta.get("kl_mask_mode") != ref_km:
+                raise EvalError(
+                    f"Eval shard metadata mismatch on 'kl_mask_mode': shard 0 has {ref_km!r} "
+                    f"!= shard {s_idx} {meta.get('kl_mask_mode')!r}"
                 )
 
     # Verify tensors_applied / a8_matrices match across all shards that actually executed a pass
@@ -913,12 +923,16 @@ def run_sharded_eval(
             "unpacked_single_doc": bool(text_info_2.get("unpacked_single_doc", False)),
         }
 
+    kl_mask_mode_val = str(
+        text_info_1.get("kl_mask_mode", "off" if str(text_info_1["score_tokens_mode"]) == "all" else "auto")
+    )
     plan_sig = compute_plan_signature(
         orig_model=orig_dir,
         quant_model=quant_path,
         activation=activation,
         dtype=dtype,
         score_tokens_mode=str(text_info_1["score_tokens_mode"]),
+        kl_mask_mode=kl_mask_mode_val,
         dual_pass=bool(dual_pass and pass2_plan is not None),
         pass1_meta=pass1_plan,
         pass2_meta=pass2_plan,
@@ -931,6 +945,7 @@ def run_sharded_eval(
         "activation": activation,
         "dtype": dtype,
         "score_tokens_mode": str(text_info_1["score_tokens_mode"]),
+        "kl_mask_mode": kl_mask_mode_val,
         "dual_pass": bool(dual_pass and pass2_plan is not None),
         "num_shards": m_spawn,
         "pass1": pass1_plan,
@@ -1276,6 +1291,9 @@ def run_eval_shard_worker(
         "activation": activation,
         "dtype": dtype,
         "score_tokens_mode": str(plan_meta["score_tokens_mode"]),
+        "kl_mask_mode": str(
+            plan_meta.get("kl_mask_mode", "off" if str(plan_meta["score_tokens_mode"]) == "all" else "auto")
+        ),
         "layers_evaluated": len(schedule),
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,

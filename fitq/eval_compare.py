@@ -94,6 +94,23 @@ def _extract_score_mode(report: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_kl_mask_mode(report: dict[str, Any]) -> str | None:
+    km = report.get("kl_mask_mode")
+    if isinstance(km, str) and km.strip():
+        return km.strip().lower()
+    txt = report.get("text")
+    if isinstance(txt, dict):
+        tkm = txt.get("kl_mask_mode")
+        if isinstance(tkm, str) and tkm.strip():
+            return tkm.strip().lower()
+    sm = _extract_score_mode(report)
+    if sm == "all":
+        return "off"
+    if sm in ("auto", "assistant"):
+        return "auto"
+    return None
+
+
 def _validate_and_align(
     base: dict[str, Any],
     cand: dict[str, Any],
@@ -137,6 +154,12 @@ def _validate_and_align(
     if b_mode is not None and c_mode is not None and b_mode != c_mode:
         raise EvalCompareError(
             f"score_tokens_mode mismatch: base={b_mode!r} != cand={c_mode!r}"
+        )
+    b_km = _extract_kl_mask_mode(base)
+    c_km = _extract_kl_mask_mode(cand)
+    if b_km is not None and c_km is not None and b_km != c_km:
+        raise EvalCompareError(
+            f"kl_mask_mode mismatch: base={b_km!r} != cand={c_km!r}"
         )
 
     if len(b_rows) != len(c_rows):

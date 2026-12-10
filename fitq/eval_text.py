@@ -31,14 +31,64 @@ from fitq.text.ingest import (
     parse_text_specs,
     resolve_pad_token_id as _resolve_pad_token_id,
 )
+from fitq.text.kl_mask import (
+    build_token_kl_mask_from_spans as _build_token_kl_mask_from_spans,
+    find_last_think_close_token_pos as _find_last_think_close_token_pos,
+    load_or_infer_kl_mask as _load_or_infer_kl_mask,
+    select_chat_window_start as _select_chat_window_start,
+)
 from fitq.text.schema import DEFAULT_HC_THRESHOLD
 
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
+KL_MASK_MODES = ("auto", "off")
 LOW_DOMAIN_TOKENS = 8192
 
 
 class EvalError(ValueError):
     """Raised on invalid eval inputs, mismatched checkpoints, or non-finite logits."""
+
+
+def resolve_eval_mask_modes(score_tokens: str = "auto", kl_mask: str = "auto") -> tuple[str, str]:
+    """Validate and reconcile ``--score-tokens`` and ``--kl-mask`` into ``(score_mode, kl_mask_mode)``."""
+    score_mode = str(score_tokens).strip().lower()
+    if score_mode not in SCORE_TOKEN_MODES:
+        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
+    km_mode = str(kl_mask).strip().lower()
+    if km_mode not in KL_MASK_MODES:
+        raise EvalError(f"Unsupported --kl-mask mode {kl_mask!r}: expected one of {KL_MASK_MODES}")
+    if km_mode == "off":
+        if score_mode == "assistant":
+            raise EvalError("Cannot combine --kl-mask off with --score-tokens assistant")
+        return "all", "off"
+    if score_mode == "all":
+        return "all", "off"
+    return score_mode, "auto"
+
+
+def build_kl_mask_summary(scored_tokens: int, total_tokens: int, fallback_unmasked_rows: int) -> dict[str, Any]:
+    """Build concise ``kl_mask_summary`` dict for ``fitq-eval/1`` JSON reports."""
+    sc = max(0, int(scored_tokens))
+    tot = max(0, int(total_tokens))
+    return {
+        "scored_tokens": sc,
+        "total_tokens": tot,
+        "scored_fraction": round(float(sc) / float(max(1, tot)), 6) if tot > 0 else 0.0,
+        "fallback_unmasked_rows": max(0, int(fallback_unmasked_rows)),
+    }
+
+
+def _bool_mask_to_spans(mask: list[bool]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start = -1
+    for i, flag in enumerate(mask):
+        if flag and start < 0:
+            start = i
+        elif not flag and start >= 0:
+            spans.append((start, i))
+            start = -1
+    if start >= 0:
+        spans.append((start, len(mask)))
+    return spans
 
 
 def _attach_tag_summaries(
@@ -86,6 +136,7 @@ def _load_eval_tokens(
     seq_len: int,
     domain_weights: str | dict[str, float] | None = None,
     score_tokens: str = "auto",
+    kl_mask: str = "auto",
     trust_remote_code: bool = False,
     tokenizer: Any = None,
     include_sub_domains: set[str] | tuple[str, ...] | None = None,
@@ -98,8 +149,10 @@ def _load_eval_tokens(
 
     For JSONL / chat / text / HF dataset inputs, each row contains at most ONE single document
     (never concatenating unrelated documents across boundaries) with right-padding excluded via
-    ``valid_mask`` and optional assistant-turn selection via ``score_mask``.
-    Bare ``.pt`` tensors and pre-packed directories remain backward-compatible (all tokens scored).
+    ``valid_mask`` and optional assistant-turn selection via ``score_mask`` (using ``</think>``-aware
+    windowing when ``kl_mask="auto"``).
+    Bare ``.pt`` tensors and pre-packed directories apply ``kl_mask.pt`` / inferred chat masks under
+    ``kl_mask="auto"`` when available, or score all tokens under ``kl_mask="off"``.
     """
     if not text_specs:
         raise EvalError(
@@ -110,9 +163,7 @@ def _load_eval_tokens(
         raise EvalError(f"--rows must be >= 1, got {max_rows}")
     if int(seq_len) < 2:
         raise EvalError(f"--seq-len must be >= 2 for next-token evaluation, got {seq_len}")
-    score_mode = str(score_tokens).strip().lower()
-    if score_mode not in SCORE_TOKEN_MODES:
-        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
+    score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
 
     if len(text_specs) == 1:
         p = Path(text_specs[0])
@@ -132,6 +183,7 @@ def _load_eval_tokens(
             row_cats: list[str] | None = None
             row_sub_doms: list[str | None] | None = None
             row_sub_langs: list[str | None] | None = None
+            picked_idx: list[int] | None = None
             if is_pt:
                 if domain_weights is not None:
                     raise EvalError(f"--domain-weights cannot be used with a bare token tensor ({p}) that has no domain tags")
@@ -163,20 +215,48 @@ def _load_eval_tokens(
                         take = _allocate_counts({c: len(ix) for c, ix in by_cat_idx.items()}, min(int(max_rows), int(ids.shape[0])), w_parsed)
                     except IngestError as e:
                         raise EvalError(str(e)) from None
-                    picked = sorted(i for c_r in sorted(take) for i in by_cat_idx[c_r][: take[c_r]])
-                    ids = ids[picked].contiguous()
-                    row_cats = [row_cats[i] for i in picked]
+                    picked_idx = sorted(i for c_r in sorted(take) for i in by_cat_idx[c_r][: take[c_r]])
+                    ids = ids[picked_idx].contiguous()
+                    row_cats = [row_cats[i] for i in picked_idx]
                     if row_sub_doms is not None:
-                        row_sub_doms = [row_sub_doms[i] for i in picked]
+                        row_sub_doms = [row_sub_doms[i] for i in picked_idx]
                     if row_sub_langs is not None:
-                        row_sub_langs = [row_sub_langs[i] for i in picked]
+                        row_sub_langs = [row_sub_langs[i] for i in picked_idx]
             trimmed, info = _trim_tokens(
                 ids, max_rows=max_rows, seq_len=seq_len, source=str(p), sha256=sha, ids_sha256=ids_sha,
                 row_categories=row_cats, row_sub_domains=row_sub_doms, row_sub_langs=row_sub_langs,
-                score_tokens_mode=score_mode,
+                score_tokens_mode=score_mode, kl_mask_mode=kl_mask_mode,
             )
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
-            return trimmed, full_mask, full_mask.clone(), info
+            score_mask = full_mask.clone()
+            fb_rows = 0
+            if kl_mask_mode == "auto":
+                raw_km: torch.Tensor | None = None
+                if is_dir and (p / "kl_mask.pt").is_file():
+                    loaded_km = torch.load(p / "kl_mask.pt", map_location="cpu", weights_only=True)
+                    if isinstance(loaded_km, torch.Tensor) and loaded_km.ndim == 2:
+                        if picked_idx is not None:
+                            loaded_km = loaded_km[picked_idx]
+                        if int(loaded_km.shape[0]) >= int(trimmed.shape[0]) and int(loaded_km.shape[1]) >= int(trimmed.shape[1]):
+                            raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                if raw_km is None:
+                    raw_km, _ = _load_or_infer_kl_mask(None, trimmed, model_dir=model_dir, tokenizer=tokenizer)
+                if raw_km is not None:
+                    pred_m = raw_km[:, 1:].to(torch.bool).clone()
+                    for r_i in range(int(pred_m.shape[0])):
+                        if not bool(pred_m[r_i].any()):
+                            pred_m[r_i] = True
+                            fb_rows += 1
+                    score_mask = pred_m
+            scored_n = int(score_mask.sum().item())
+            valid_n = int(full_mask.sum().item())
+            info["tokens_evaluated"] = scored_n
+            info["scored_tokens"] = scored_n
+            info["total_valid_tokens"] = valid_n
+            info["kl_mask_mode"] = kl_mask_mode
+            info["fallback_unmasked_rows"] = fb_rows
+            info["kl_mask_summary"] = build_kl_mask_summary(scored_n, valid_n, fb_rows)
+            return trimmed, full_mask, score_mask, info
 
     # Auto-balance rows evenly across categories when >= 2 explicitly named domains are passed (never dropping unnamed sources!)
     try:
@@ -216,8 +296,8 @@ def _load_eval_tokens(
     pad_id = _resolve_pad_token_id(tok)
     rng = random.Random(0)
 
-    # Per picked row: (doc_ids, scored_spans, is_chat, asst_masked, sub_domain, sub_lang, was_truncated)
-    PickedItem = tuple[list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool]
+    # Per picked row: (doc_ids, scored_spans, is_chat, asst_masked, sub_domain, sub_lang, was_truncated, was_fallback)
+    PickedItem = tuple[list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool]
     ExtraWin = tuple[list[list[int]], str | None, str | None]
     skipped_no_asst = 0
 
@@ -233,7 +313,7 @@ def _load_eval_tokens(
                 _find_assistant_token_spans(
                     msgs, tok, full_str, full_ids, enable_thinking=want_thinking, tools=tools
                 )
-                if (has_asst_role and score_mode != "all")
+                if (has_asst_role and kl_mask_mode == "auto")
                 else []
             )
             is_chat = True
@@ -244,19 +324,27 @@ def _load_eval_tokens(
             is_chat = False
 
         was_trunc = len(full_ids) > int(seq_len)
-        doc_ids = full_ids[: int(seq_len)]
-        doc_len = len(doc_ids)
-        if doc_len < 2:
-            return None, None
-
+        w0 = 0
         asst_pred_spans: list[tuple[int, int]] = []
-        for ts, te in asst_tok_spans:
-            ps = max(0, ts - 1)
-            pe = min(doc_len - 1, te - 1)
-            if pe > ps:
-                asst_pred_spans.append((ps, pe))
+        if is_chat and has_asst_role and kl_mask_mode == "auto":
+            doc_mask = _build_token_kl_mask_from_spans(len(full_ids), asst_tok_spans)
+            if was_trunc:
+                tc_pos = _find_last_think_close_token_pos(full_ids, doc_mask, tok)
+                w0 = _select_chat_window_start(doc_mask, int(seq_len), think_close_pos=tc_pos)
+            doc_ids = full_ids[w0 : w0 + int(seq_len)]
+            doc_len = len(doc_ids)
+            if doc_len < 2:
+                return None, None
+            win_mask = doc_mask[w0 : w0 + doc_len]
+            asst_pred_spans = _bool_mask_to_spans(win_mask[1:])
+        else:
+            doc_ids = full_ids[: int(seq_len)]
+            doc_len = len(doc_ids)
+            if doc_len < 2:
+                return None, None
 
-        if score_mode == "all":
+        was_fallback = False
+        if kl_mask_mode == "off" or score_mode == "all":
             scored_spans = [(0, doc_len - 1)]
             asst_masked = False
         elif score_mode == "assistant":
@@ -268,15 +356,20 @@ def _load_eval_tokens(
         else:  # auto
             if is_chat and has_asst_role:
                 if not asst_pred_spans:
-                    skipped_no_asst += 1
-                    return None, None
-                scored_spans = asst_pred_spans
-                asst_masked = True
+                    # Safe fallback to all tokens on this row so no NaN / div-by-zero can occur.
+                    scored_spans = [(0, doc_len - 1)]
+                    asst_masked = False
+                    was_fallback = True
+                else:
+                    scored_spans = asst_pred_spans
+                    asst_masked = True
             else:
                 scored_spans = [(0, doc_len - 1)]
                 asst_masked = False
 
-        item: PickedItem = (doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc)
+        item: PickedItem = (
+            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_fallback
+        )
         # For long continuous raw text documents (e.g., a single user .txt book/article), collect
         # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
         # the file has fewer distinct docs than requested rows.
@@ -290,7 +383,7 @@ def _load_eval_tokens(
             )
         return item, extra
 
-    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool]] = []
+    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool]] = []
 
     if per_sub_domain is not None:
         if int(per_sub_domain) < 1:
@@ -322,15 +415,15 @@ def _load_eval_tokens(
                     for w_cat, (wins, w_sd, w_sl) in extra_raw_windows:
                         if round_idx < len(wins):
                             w_ids = wins[round_idx]
-                            picked_sd.append((w_cat, (w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False)))
+                            picked_sd.append((w_cat, (w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False)))
                             progressed = True
                             if len(picked_sd) >= quota_sd:
                                 break
                     if not progressed:
                         break
                     round_idx += 1
-            for w_cat, (doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc) in picked_sd:
-                selected.append((w_cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc))
+            for w_cat, (doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb) in picked_sd:
+                selected.append((w_cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb))
         if not selected:
             if score_mode == "assistant" or skipped_no_asst > 0:
                 raise EvalError(
@@ -435,7 +528,7 @@ def _load_eval_tokens(
                     st["extra_idx"] += 1
                     if st["extra_round"] < len(wins):
                         w_ids = wins[st["extra_round"]]
-                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False))
+                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False))
                         progressed = True
                         if len(picked_cat) >= target_n:
                             break
@@ -504,8 +597,8 @@ def _load_eval_tokens(
             raise EvalError(str(e)) from None
 
         for cat in sorted(take):
-            for doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc in rows_by_cat[cat][: take[cat]]:
-                selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc))
+            for doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb in rows_by_cat[cat][: take[cat]]:
+                selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb))
         rng.shuffle(selected)
 
     r = len(selected)
@@ -519,9 +612,10 @@ def _load_eval_tokens(
     row_lengths: list[int] = []
     n_chat_rows = 0
     n_asst_masked_rows = 0
+    n_fallback_unmasked = 0
     n_trunc_long_ctx = 0
 
-    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc) in enumerate(selected):
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb) in enumerate(selected):
         dlen = len(doc_ids)
         ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
         valid_mask[row_i, : dlen - 1] = True
@@ -536,6 +630,8 @@ def _load_eval_tokens(
             n_chat_rows += 1
         if asst_masked:
             n_asst_masked_rows += 1
+        if was_fb:
+            n_fallback_unmasked += 1
         if eff_cat == "long_context" and was_trunc:
             n_trunc_long_ctx += 1
 
@@ -550,7 +646,10 @@ def _load_eval_tokens(
     info: dict = {
         "source": ", ".join(text_specs), "rows": r, "seq_len": s,
         "tokens_evaluated": scored_n, "scored_tokens": scored_n, "total_valid_tokens": valid_n,
-        "score_tokens_mode": score_mode, "unpacked_single_doc": True,
+        "score_tokens_mode": score_mode, "kl_mask_mode": kl_mask_mode,
+        "kl_mask_summary": build_kl_mask_summary(scored_n, valid_n, n_fallback_unmasked),
+        "fallback_unmasked_rows": int(n_fallback_unmasked),
+        "unpacked_single_doc": True,
         "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
         "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
         "sha256": sha, "ids_sha256": ids_sha, "trimmed_ids_sha256": ids_sha, "row_lengths": row_lengths,
@@ -571,6 +670,7 @@ def _trim_tokens(
     row_sub_domains: list[str | None] | None = None,
     row_sub_langs: list[str | None] | None = None,
     score_tokens_mode: str = "auto",
+    kl_mask_mode: str = "auto",
 ) -> tuple[torch.Tensor, dict]:
     if ids.dim() != 2 or ids.shape[0] < 1 or ids.shape[1] < 2:
         raise EvalError(f"Evaluation tokens from {source!r} must have shape [rows>=1, seq_len>=2], got {tuple(ids.shape)}")
@@ -582,7 +682,10 @@ def _trim_tokens(
     n_tok = r * (s - 1)
     info: dict = {
         "source": source, "rows": r, "seq_len": s, "tokens_evaluated": n_tok, "scored_tokens": n_tok,
-        "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "unpacked_single_doc": False,
+        "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "kl_mask_mode": kl_mask_mode,
+        "kl_mask_summary": build_kl_mask_summary(n_tok, n_tok, 0),
+        "fallback_unmasked_rows": 0,
+        "unpacked_single_doc": False,
         "sha256": sha256, "ids_sha256": ids_sha256 or trimmed_ids_sha, "trimmed_ids_sha256": trimmed_ids_sha,
         "row_lengths": [s] * r,
     }
@@ -633,6 +736,7 @@ def format_eval_report(r: dict) -> str:
     a8_n = int(r.get("a8_matrices", 0))
     act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
     score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
+    kl_mask_mode = str(r.get("kl_mask_mode", "off" if score_mode == "all" else "auto"))
     unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))
     scored_n = int(r.get("scored_tokens", r.get("tokens_evaluated", 0)))
     valid_n = int(r.get("total_valid_tokens", scored_n))
@@ -649,7 +753,7 @@ def format_eval_report(r: dict) -> str:
         f"  Original model:     {r['orig_model']}",
         f"  Quantized model:    {r['quant_model']}",
         f"  Evaluation text:    {r['text']['source']} ({text_summary})",
-        f"  Token scoring:      mode={score_mode}, scored={scored_n:,} / {valid_n:,} valid predictions",
+        f"  Token scoring:      mode={score_mode}, kl_mask={kl_mask_mode}, scored={scored_n:,} / {valid_n:,} valid predictions",
         f"  Activation route:   {act_str}",
         f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
         "-" * 72,

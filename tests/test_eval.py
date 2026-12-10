@@ -2382,3 +2382,204 @@ def test_eval_multi_gpu_sharding_planted_faults_oom_and_zero_leak(tmp_path: Path
         )
     assert list(fail_tmp.glob("fitq_eval_shards_*")) == []
 
+
+def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: Path, monkeypatch):
+    """Fix #3 contract: --kl-mask {auto,off} (default auto), </think>-aware windowing, zero-mask safe fallback,
+    kl_mask_mode/kl_mask_summary reporting, planted prompt/assistant logit perturbation controls, and exact shard parity."""
+    import numpy as np
+    import fitq.eval_shards as fq_shards
+    from fitq.eval import (
+        EvalError,
+        _compute_logit_tensors,
+        _load_eval_tokens,
+        _summarize_token_slice,
+        build_parser,
+        evaluate_checkpoint,
+        format_eval_report,
+    )
+    from fitq.eval_compare import EvalCompareError, compare_eval_reports
+    from fitq.eval_shards import merge_shard_payloads, save_shard_payload
+
+    # 1. CLI parser exposes --kl-mask {auto,off} defaulting to auto, refuses invalid / conflicting combos
+    p = build_parser()
+    assert p.parse_args(["--orig", "m", "--quant", "q"]).kl_mask == "auto"
+    assert p.parse_args(["--orig", "m", "--quant", "q", "--kl-mask", "off"]).kl_mask == "off"
+    with pytest.raises(SystemExit):
+        p.parse_args(["--orig", "m", "--quant", "q", "--kl-mask", "bogus"])
+
+    orig_dir = tmp_path / "tiny_qwen3_km"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=107)
+    q_p8 = tmp_path / "fitq_km_p8"
+    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
+
+    tok = _ByteChatTok()
+    jsonl_p = tmp_path / "chat_raw.jsonl"
+    recs = [
+        {
+            "category": "chat",
+            "messages": [
+                {"role": "system", "content": "SYS_PROMPT_" * 4},
+                {"role": "user", "content": "USER_QUESTION_" * 4},
+                {"role": "assistant", "content": "ASST_ANSWER_XYZ"},
+            ],
+        },
+        {
+            "category": "code",
+            "text": "def compute(x): return x * 2 + 1\n" * 4,
+        },
+    ]
+    jsonl_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    with pytest.raises(EvalError, match="Cannot combine --kl-mask off with --score-tokens assistant"):
+        evaluate_checkpoint(
+            orig_dir, q_p8, [str(jsonl_p)], rows=2, seq_len=128,
+            score_tokens="assistant", kl_mask="off", device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+        )
+
+    # 2. Planted perturbation control on synthetic chat doc:
+    #    prompt-only perturbation -> 0.0 delta KL under --kl-mask auto, > 0.0 under --kl-mask off;
+    #    assistant perturbation   -> > 0.0 under BOTH auto and off!
+    ids_a, vm_a, sm_a, info_a = _load_eval_tokens(
+        [str(jsonl_p)], orig_dir, max_rows=2, seq_len=256, kl_mask="auto", tokenizer=tok
+    )
+    ids_o, vm_o, sm_o, info_o = _load_eval_tokens(
+        [str(jsonl_p)], orig_dir, max_rows=2, seq_len=256, kl_mask="off", tokenizer=tok
+    )
+    assert info_a["kl_mask_mode"] == "auto"
+    assert info_o["kl_mask_mode"] == "off"
+    assert torch.equal(ids_a, ids_o)
+    assert torch.equal(sm_o, vm_o)
+    assert int(sm_a.sum().item()) < int(sm_o.sum().item())
+    assert info_a["kl_mask_summary"]["fallback_unmasked_rows"] == 0
+    assert info_o["kl_mask_summary"]["scored_fraction"] == pytest.approx(1.0)
+
+    n_r, s_l = ids_a.shape
+    V = 256
+    base_logits = torch.full((n_r, s_l - 1, V), -8.0, dtype=torch.float32)
+    base_logits[:, :, 5] = 8.0
+    tgts = ids_a[:, 1:]
+
+    def _kl(q_logits: torch.Tensor, mask_2d: torch.Tensor) -> float:
+        m_f = mask_2d.reshape(-1)
+        kt, rkt, t1, t5, hm, hf, no, nq, ok = _compute_logit_tensors(
+            base_logits.reshape(-1, V), q_logits.reshape(-1, V), tgts.reshape(-1), mask=m_f
+        )
+        assert bool(ok.item())
+        return float(
+            _summarize_token_slice(
+                kt.numpy(), t1.numpy(), t5.numpy(), hm.numpy(), hf.numpy(), no.numpy(), nq.numpy(),
+                rev_kl=rkt.numpy(), mask=m_f.numpy().astype(np.bool_),
+            )["kl_mean"]
+        )
+
+    prompt_only = vm_a & (~sm_a)
+    assert bool(prompt_only.any())
+    q_prompt = base_logits.clone()
+    q_prompt[prompt_only, 5] = -8.0
+    q_prompt[prompt_only, 11] = 8.0
+    assert _kl(q_prompt, sm_a) == pytest.approx(0.0, abs=1e-7)
+    assert _kl(q_prompt, sm_o) > 0.5
+
+    chat_r = info_a["row_categories"].index("chat")
+    asst_pos = torch.nonzero(sm_a[chat_r], as_tuple=False).squeeze(-1)
+    assert asst_pos.numel() > 0
+    q_asst = base_logits.clone()
+    q_asst[chat_r, int(asst_pos[0].item()), 5] = -8.0
+    q_asst[chat_r, int(asst_pos[0].item()), 11] = 8.0
+    assert _kl(q_asst, sm_a) > 0.05
+    assert _kl(q_asst, sm_o) > 0.02
+
+    # 3. </think>-aware windowing in eval_text under --kl-mask auto vs prefix slice under --kl-mask off
+    think_jsonl = tmp_path / "long_think_eval.jsonl"
+    think_rec = {
+        "category": "code",
+        "messages": [
+            {"role": "user", "content": "Solve this."},
+            {"role": "assistant", "reasoning_content": "T" * 180, "content": "FINAL_CODE_OK_1234567890_DONE"},
+        ],
+    }
+    think_jsonl.write_text(json.dumps(think_rec) + "\n", encoding="utf-8")
+    ids_ta, _, sm_ta, info_ta = _load_eval_tokens(
+        [str(think_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="auto", tokenizer=tok
+    )
+    ids_to, _, sm_to, info_to = _load_eval_tokens(
+        [str(think_jsonl)], orig_dir, max_rows=1, seq_len=128, kl_mask="off", tokenizer=tok
+    )
+    txt_ta = "".join(chr(int(x)) for x in ids_ta[0].tolist())
+    txt_to = "".join(chr(int(x)) for x in ids_to[0].tolist())
+    assert "</think>" in txt_ta and "FINAL_CODE_OK" in txt_ta
+    assert "FINAL_CODE_OK" not in txt_to  # off keeps naive prefix slice
+    assert info_ta["kl_mask_mode"] == "auto" and info_to["kl_mask_mode"] == "off"
+
+    # 4. Safe fallback when chat row has 0 masked assistant tokens inside window: fallback_unmasked_rows == 1, no NaN!
+    no_asst_jsonl = tmp_path / "zero_asst_win.jsonl"
+    # Long user prompt (>64 tokens) + tiny 1-token assistant reply (<eff_doc) -> 0 assistant tokens in [0..64)!
+    no_asst_rec = {
+        "category": "chat",
+        "messages": [
+            {"role": "user", "content": "U" * 120},
+            {"role": "assistant", "content": "A"},
+        ],
+    }
+    no_asst_jsonl.write_text(json.dumps(no_asst_rec) + "\n", encoding="utf-8")
+    monkeypatch.setattr("fitq.eval_text._find_assistant_token_spans", lambda *a, **kw: [])
+    rep_fb = evaluate_checkpoint(
+        orig_dir, q_p8, [str(no_asst_jsonl)], rows=1, seq_len=64, kl_mask="auto",
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_fb["kl_mask_mode"] == "auto"
+    assert rep_fb["kl_mask_summary"]["fallback_unmasked_rows"] == 1
+    assert rep_fb["kl_mask_summary"]["scored_tokens"] == rep_fb["kl_mask_summary"]["total_tokens"] > 0
+    assert math.isfinite(rep_fb["metrics"]["kl_mean"])
+    assert math.isfinite(rep_fb["metrics"]["rev_kl_mean"])
+    monkeypatch.undo()
+
+    # 5. End-to-end 1-GPU vs 2-GPU shard parity preserves kl_mask_mode & kl_mask_summary identically (0.0 delta)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(fq_shards, "_default_worker_device_and_env", lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}))
+    monkeypatch.setattr(fq_shards, "query_min_free_vram_bytes", lambda gpu_ids: 0)
+    shard_tmp = tmp_path / "km_shards"
+    shard_tmp.mkdir()
+
+    multi_jsonl = tmp_path / "multi_chat_raw.jsonl"
+    m_recs = [
+        {"category": "chat", "messages": [{"role": "user", "content": f"Prompt {i} " * 4}, {"role": "assistant", "content": f"Answer {i} " * 4}]}
+        for i in range(4)
+    ] + [
+        {"category": "code", "text": f"def fn_{i}(x): return x + {i}\n" * 3}
+        for i in range(4)
+    ]
+    multi_jsonl.write_text("\n".join(json.dumps(r) for r in m_recs) + "\n", encoding="utf-8")
+
+    for km_mode in ("auto", "off"):
+        r_1 = evaluate_checkpoint(
+            orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+            kl_mask=km_mode, device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+        )
+        r_2 = evaluate_checkpoint(
+            orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+            kl_mask=km_mode, device="auto", gpus="0,1", dtype="fp32", tokenizer=tok,
+            quiet=True, shard_tmp_dir=shard_tmp,
+        )
+        assert r_1["kl_mask_mode"] == r_2["kl_mask_mode"] == km_mode
+        assert r_1["kl_mask_summary"] == r_2["kl_mask_summary"]
+        assert r_1["metrics"] == r_2["metrics"]
+        assert f"kl_mask={km_mode}" in format_eval_report(r_1)
+        cmp = compare_eval_reports(r_1, r_2, n_boot=100, seed=0)
+        assert cmp["pooled"]["delta"] == 0.0
+        assert cmp["macro"]["delta"] == 0.0
+
+    # Planted control: eval-compare refuses auto vs off mismatch
+    r_auto_cmp = evaluate_checkpoint(
+        orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+        kl_mask="auto", device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    r_off_cmp = evaluate_checkpoint(
+        orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+        kl_mask="off", device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    with pytest.raises(EvalCompareError):
+        compare_eval_reports(r_auto_cmp, r_off_cmp)
+    assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
+
+

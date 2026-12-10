@@ -63,6 +63,7 @@ from fitq.eval_shards import (
     run_sharded_eval as _run_sharded_eval,
 )
 from fitq.eval_text import (
+    KL_MASK_MODES,
     LOW_DOMAIN_TOKENS,
     SCORE_TOKEN_MODES,
     EvalError,
@@ -71,7 +72,9 @@ from fitq.eval_text import (
     _combined_trimmed_sha256,
     _load_eval_tokens,
     _trim_tokens,
+    build_kl_mask_summary,
     format_eval_report,
+    resolve_eval_mask_modes,
 )
 from fitq.eval_weights import (
     _apply_hx_layer,
@@ -1080,6 +1083,8 @@ def _build_eval_report(
         row_sls_c = [*(text_info_1.get("row_sub_langs") or [None] * n1), *(text_info_2.get("row_sub_langs") or [None] * int(r2["score_mask_np"].shape[0]))]
         scored_tot = int(text_info_1["scored_tokens"]) + int(text_info_2["scored_tokens"])
         valid_tot = int(text_info_1["total_valid_tokens"]) + int(text_info_2["total_valid_tokens"])
+        fb_tot = int(text_info_1.get("fallback_unmasked_rows", 0)) + int(text_info_2.get("fallback_unmasked_rows", 0))
+        km_mode_c = str(text_info_1.get("kl_mask_mode", "off" if text_info_1["score_tokens_mode"] == "all" else "auto"))
         text_info: dict[str, Any] = {
             "source": text_info_1["source"],
             "rows": int(text_info_1["rows"]) + int(text_info_2["rows"]),
@@ -1092,6 +1097,9 @@ def _build_eval_report(
             "scored_tokens": scored_tot,
             "total_valid_tokens": valid_tot,
             "score_tokens_mode": text_info_1["score_tokens_mode"],
+            "kl_mask_mode": km_mode_c,
+            "fallback_unmasked_rows": fb_tot,
+            "kl_mask_summary": build_kl_mask_summary(scored_tot, valid_tot, fb_tot),
             "unpacked_single_doc": True,
             "chat_rows": int(text_info_1.get("chat_rows", 0)) + int(text_info_2.get("chat_rows", 0)),
             "assistant_masked_rows": int(text_info_1.get("assistant_masked_rows", 0)) + int(text_info_2.get("assistant_masked_rows", 0)),
@@ -1271,11 +1279,18 @@ def _build_eval_report(
             pm["pos_start"], pm["pos_end"] = lo, hi
             by_position[label] = pm
 
-    _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths"})
+    _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary"})
+    kl_mask_mode = str(text_info.get("kl_mask_mode", "off" if text_info["score_tokens_mode"] == "all" else "auto"))
+    kl_mask_summary = build_kl_mask_summary(
+        int(n_tokens),
+        int(text_info["total_valid_tokens"]),
+        int(text_info.get("fallback_unmasked_rows", 0)),
+    )
     report: dict = {
         "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
         "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
         "batch_size": eff_bs, "score_tokens_mode": str(text_info["score_tokens_mode"]),
+        "kl_mask_mode": kl_mask_mode, "kl_mask_summary": kl_mask_summary,
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
         "scored_tokens": int(n_tokens), "total_valid_tokens": int(text_info["total_valid_tokens"]),
         "text": {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS},
@@ -1311,6 +1326,7 @@ def evaluate_checkpoint(
     logit_chunk: int = 256,
     domain_weights: str | dict[str, float] | None = None,
     score_tokens: str = "auto",
+    kl_mask: str = "auto",
     activation: str = "a8",
     device: str = "auto",
     gpus: str | None = None,
@@ -1330,9 +1346,7 @@ def evaluate_checkpoint(
     activation = str(activation).strip().lower()
     if activation not in ACTIVATION_ROUTES:
         raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
-    score_mode = str(score_tokens).strip().lower()
-    if score_mode not in SCORE_TOKEN_MODES:
-        raise EvalError(f"Unsupported --score-tokens mode {score_tokens!r}: expected one of {SCORE_TOKEN_MODES}")
+    score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
     if batch_size is not None and int(batch_size) < 1:
         raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
     gpu_ids = parse_eval_gpus(gpus, device=device)
@@ -1431,6 +1445,7 @@ def evaluate_checkpoint(
             seq_len=pass1_seq_cap,
             domain_weights=None,
             score_tokens=score_mode,
+            kl_mask=kl_mask_mode,
             trust_remote_code=trust_remote_code,
             tokenizer=tok_cached,
             exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
@@ -1445,6 +1460,7 @@ def evaluate_checkpoint(
             seq_len=pass1_seq_cap,
             domain_weights=domain_weights,
             score_tokens=score_mode,
+            kl_mask=kl_mask_mode,
             trust_remote_code=trust_remote_code,
             tokenizer=tok_cached,
             _preloaded=preloaded,
@@ -1467,6 +1483,7 @@ def evaluate_checkpoint(
             seq_len=pass2_seq_cap,
             domain_weights=None,
             score_tokens=score_mode,
+            kl_mask=kl_mask_mode,
             trust_remote_code=trust_remote_code,
             tokenizer=tok_cached,
             include_sub_domains=LONG_EVAL_SUB_DOMAINS,
@@ -1708,6 +1725,8 @@ def build_parser() -> argparse.ArgumentParser:
                    ))
     p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
                    help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
+    p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto",
+                   help="Assistant-only chat KL masking: auto (default: score assistant tokens on chat records with </think>-aware windowing and all valid tokens on raw non-chat records) or off (score all valid tokens without chat masking or window shifting)")
     p.add_argument("--batch-size", type=int, default=None,
                    help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
     p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
@@ -1797,7 +1816,7 @@ def main(argv: list[str] | None = None) -> int:
             a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
             no_long=bool(a.no_long),
             batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens, activation=a.activation, device=a.device, gpus=a.gpus, dtype=a.dtype,
+            score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, device=a.device, gpus=a.gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
