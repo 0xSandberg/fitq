@@ -869,11 +869,27 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     k_gu = f"{rk}.in.{kp}{xm}.gate_up"
     U_gu = ctx.rots.get(k_gu, D)
     _sign_record(ctx, k_gu, U_gu, records)
-    outs: dict = {}        # tap-chunk start -> its sub-chunk results in order (assembled in expert order below)
+    outs: dict = {}        # tap-chunk start -> its sub-chunk results in order (assembled in canonical 0..E-1 order below)
     deferred: dict = {}    # tap chunks another process (a card worker) has claimed: their parts are awaited
     claim = getattr(chunks, "claim", None)
+
+    def _choice_sort_key(c) -> tuple:
+        if isinstance(c, str):
+            return (0, c, 0, "", "")
+        return (1, str(c.name), int(c.keep), str(getattr(c, "end", "")), str(getattr(c, "kernel", "")))
+
+    def _expert_sort_key(e: int) -> tuple:
+        return (
+            _choice_sort_key(ctx.choice_of("experts", f"{pfx}{xm}.{e}.gate_up")),
+            _choice_sort_key(ctx.choice_of("experts", f"{pfx}{xm}.{e}.down")),
+            e,
+        )
+
+    expert_order = sorted(range(E), key=_expert_sort_key)
+    reordered = expert_order != list(range(E))
     queue, qi = list(range(0, E, tap_chunk)), 0
     cached_hall = None
+    route_cache: dict = {}
     while qi < len(queue) or deferred:
         if qi == len(queue):   # only chunks claimed by other processes are left: poll all deferred without HOL blocking
             poll_fn = getattr(chunks, "poll", None)
@@ -906,9 +922,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             continue
         c0 = queue[qi]
         qi += 1
-        es_tap = list(range(c0, min(E, c0 + tap_chunk)))
+        es_tap = expert_order[c0:min(E, c0 + tap_chunk)]
         starts = list(range(0, len(es_tap), ctx.expert_chunk))
-        keys = [f"e{es_tap[e0]:04d}" for e0 in starts]
+        keys = [f"e{c0 + e0:04d}" for e0 in starts]
         saved = {e0: (chunks.load(k) if chunks is not None else None) for e0, k in zip(starts, keys)}
         if claim is not None and any(v is None for v in saved.values()) and not claim(f"t{c0:04d}"):
             deferred[c0] = keys
@@ -916,10 +932,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         eres = None
         if any(v is None for v in saved.values()):
             _ps = prof.start("experts.tap")   # FITQ_CONV_PROF (off: None)
-            tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev)
+            tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev, route_cache=route_cache)
             # the calls loaded, pinned and copied to the card one call ahead (fitq.convert.runtime.streamio): the same tensors
-            for x, idx, w, *pw in calls_on(rec_calls, dev):   # pw: --position-weights (4-element calls)
-                tap.feed(x, idx.long(), w, pw[0] if pw else None)
+            for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, dev)):   # pw: --position-weights (4-element calls)
+                tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
             eres = tap.result()
             if _GC_EACH_TAP:
                 # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
@@ -1025,27 +1041,29 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     Wr = torch.cat([rotate_weight(Wp, U, Vp) for Wp, Vp in zip(Ws, Vs)])
                     Hr = rotate_hessian(Hq[i], U)
                     Hob = torch.cat(Hps) if two else None
+                    ho_norm = None
                     if two_e:
                         hop_item = Hob
                     elif shared_dn_e and not defer_shared_hop:
                         Hoq = rotate_hessian(Ho_shared_dev, Vs[0])
                         hop_item = prepare_hout(Hoq, ctx.damp_out)
+                        ho_norm = (Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30)).float()
                         del Hoq
                     else:
                         hop_item = None
                     q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain
                          else c.quantizer(full))
                     items.append(Item(name=full, W=Wr, H=Hr, q=q, Hop=hop_item))
-                    aux[full] = (i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e)
+                    aux[full] = (i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e, ho_norm)
                 prof.stop(_ps)
                 return down, Hq, R, items, aux, srec
 
-            def post_sub(down, Hq, R, items, aux, srec, res, pos_sub, got_sub):
+            def post_sub(down, Hq, R, items, aux, srec, res, pos_sub, got_sub, *, precomputed_p2: dict | None = None):
                 got_sub["records"].extend(srec)   # the down experts' sign vectors (and asis records) first, as before
                 for it in items:
                     it.Hop = None
                     r = res[it.name]
-                    i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e = aux[it.name]   # i: the expert's place in the chunk
+                    i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e, ho_norm = aux[it.name]   # i: the expert's place in the chunk
                     W = torch.cat(Ws)
                     out_neg = torch.cat([_neg(v) for v in Vs]) if Vs[0].b > 1 else None
                     Qparts, r0 = [], 0
@@ -1055,6 +1073,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     Q = torch.cat(Qparts)
                     if Hob is not None:
                         p2 = proxy2_blocks(it.W, r.Q, it.H, Hob)
+                    elif precomputed_p2 is not None and it.name in precomputed_p2:
+                        p2 = precomputed_p2[it.name]
+                    elif ho_norm is not None:
+                        p2 = proxy2(it.W, r.Q, it.H, ho_norm)
                     elif down and use_shared_down and Ho_shared_dev is not None:
                         Hoq = rotate_hessian(Ho_shared_dev, Vs[0])
                         p2 = proxy2(it.W, r.Q, it.H, Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30))
@@ -1092,23 +1114,30 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         got_sub["records"].append(PackedTensor(code=c.describe(),
                                                                states=r.states.to(st_dtype).cpu(), **common))
 
-            def _round_chunked_shared_down(items_dn: list[Item], aux_dn: dict) -> dict:
+            def _round_chunked_shared_down(items_dn: list[Item], aux_dn: dict) -> tuple[dict, dict]:
                 """Round shared-H_out down items in VRAM-safe slices when max_batch_exps < len(items_dn)."""
                 res_dn = {}
+                p2_dn = {}
                 step = max(1, int(max_batch_exps))
                 for s0 in range(0, len(items_dn), step):
                     sl = items_dn[s0:s0 + step]
+                    ho_norms: dict[str, torch.Tensor] = {}
                     for it in sl:
                         entry = aux_dn[it.name]
                         if entry[9]:   # shared_dn_e
                             Hoq = rotate_hessian(Ho_shared_dev, entry[4][0])
                             it.Hop = prepare_hout(Hoq, ctx.damp_out)
+                            ho_norms[it.name] = (Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30)).float()
                             del Hoq
                     sub_res = round_items(sl, damp=ctx.damp, lazy=ctx.lazy)
                     for it in sl:
                         it.Hop = None
+                        hn = ho_norms.pop(it.name, None)
+                        if hn is not None:
+                            p2_dn[it.name] = proxy2(it.W, sub_res[it.name].Q, it.H, hn)
+                            del hn
                     res_dn.update(sub_res)
-                return res_dn
+                return res_dn, p2_dn
 
             sub_entries = []
             for e0 in run_e0:
@@ -1148,25 +1177,26 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     ]
                     _ps = prof.start("experts.round_items")
                     its = [it for _, _, k in prepped for it in k[3]]
+                    precomputed_p2 = None
                     if not its:
                         res = {}
                     elif defer_hop:
                         merged_aux = {}
                         for _, _, k in prepped:
                             merged_aux.update(k[4])
-                        res = _round_chunked_shared_down(its, merged_aux)
+                        res, precomputed_p2 = _round_chunked_shared_down(its, merged_aux)
                     else:
                         res = round_items(its, damp=ctx.damp, lazy=ctx.lazy)
                         for it in its:
                             it.Hop = None
                     prof.stop(_ps)
                     for pos_sub, got_sub, k in prepped:
-                        post_sub(*k, res, pos_sub, got_sub)
-                    del prepped, res, its
+                        post_sub(*k, res, pos_sub, got_sub, precomputed_p2=precomputed_p2)
+                    del prepped, res, its, precomputed_p2
                     k = it = merged_aux = None   # as above: nothing of this kind's batch outlives it
             prof.stop(_pc)
             if chunks is not None:
-                batch_items = [(f"e{es_sub[0]:04d}", got_sub) for _pos_sub, es_sub, got_sub in sub_entries]
+                batch_items = [(f"e{c0 + e0:04d}", got_sub) for e0, (_pos_sub, _es_sub, got_sub) in zip(run_e0, sub_entries)]
                 if len(batch_items) > 1 and hasattr(chunks, "save_batch"):
                     chunks.save_batch(batch_items)
                 else:
@@ -1176,14 +1206,80 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 got_by_e0[e0] = got_sub
         outs[c0] = [got_by_e0[e0] for e0 in starts]
         del eres
+    route_cache.clear()
     del Ho_shared_dev
-    for c0 in sorted(outs):
-        for got in outs[c0]:
-            records += got["records"]
-            stats.update(got["stats"])
-            if orig is not None:
-                for (kind, e), Q in got["orig"].items():
-                    orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
+    if not reordered:
+        for c0 in sorted(outs):
+            for got in outs[c0]:
+                records += got["records"]
+                stats.update(got["stats"])
+                if orig is not None:
+                    for (kind, e), Q in got["orig"].items():
+                        orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
+    else:
+        gu_asis_by_e: dict[int, object] = {}
+        gu_rec_by_e: dict[int, object] = {}
+        dn_pre_by_e: dict[int, object] = {}
+        dn_rec_by_e: dict[int, object] = {}
+        stats_all: dict = {}
+        rec_pfx = f"{pfx}{xm}."
+        sign_pfx = f"{rk}.in.{kp}{xm}."
+        for c0 in sorted(outs):
+            for got in outs[c0]:
+                stats_all.update(got["stats"])
+                if orig is not None:
+                    for (kind, e), Q in got["orig"].items():
+                        orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
+                for rec in got["records"]:
+                    is_sign = isinstance(rec, SignVector) or (
+                        hasattr(rec, "entry") and isinstance(rec.entry, dict) and rec.entry.get("kind") == "signs"
+                    )
+                    if is_sign:
+                        rkey = rec.key if isinstance(rec, SignVector) else rec.name
+                        if rkey.startswith(sign_pfx) and rkey.endswith(".down"):
+                            e_idx = int(rkey[len(sign_pfx):-len(".down")])
+                            dn_pre_by_e[e_idx] = rec
+                        else:
+                            records.append(rec)
+                        continue
+                    rname = rec.name
+                    is_asis = (
+                        type(rec).__name__ in ("NVFP4Tensor", "MXFP8Tensor")
+                        or (hasattr(rec, "entry") and isinstance(rec.entry, dict)
+                            and rec.entry.get("kind") in ("nvfp4", "mxfp8"))
+                    )
+                    if rname.startswith(rec_pfx) and rname.endswith(".gate_up"):
+                        e_idx = int(rname[len(rec_pfx):-len(".gate_up")])
+                        (gu_asis_by_e if is_asis else gu_rec_by_e)[e_idx] = rec
+                    elif rname.startswith(rec_pfx) and rname.endswith(".down"):
+                        e_idx = int(rname[len(rec_pfx):-len(".down")])
+                        (dn_pre_by_e if is_asis else dn_rec_by_e)[e_idx] = rec
+                    else:
+                        records.append(rec)
+        for ec0 in range(0, E, ctx.expert_chunk):
+            es_canon = range(ec0, min(E, ec0 + ctx.expert_chunk))
+            for e_idx in es_canon:
+                if e_idx in gu_asis_by_e:
+                    records.append(gu_asis_by_e[e_idx])
+            for e_idx in es_canon:
+                if e_idx in gu_rec_by_e:
+                    records.append(gu_rec_by_e[e_idx])
+            for e_idx in es_canon:
+                if e_idx in dn_pre_by_e:
+                    records.append(dn_pre_by_e[e_idx])
+            for e_idx in es_canon:
+                if e_idx in dn_rec_by_e:
+                    records.append(dn_rec_by_e[e_idx])
+            for e_idx in es_canon:
+                k_g = f"{rec_pfx}{e_idx}.gate_up"
+                if k_g in stats_all:
+                    stats[k_g] = stats_all.pop(k_g)
+            for e_idx in es_canon:
+                k_d = f"{rec_pfx}{e_idx}.down"
+                if k_d in stats_all:
+                    stats[k_d] = stats_all.pop(k_d)
+        if stats_all:
+            stats.update(stats_all)
     mode_lbl = "two-sided" if two else ("down-two-sided (shared H_out)" if use_shared_down else "one-sided")
     log(f"  {pfx}: {E} experts rounded ({mode_lbl})")
     return records, stats, orig
