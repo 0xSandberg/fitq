@@ -2601,3 +2601,51 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
 
 
+def test_eval_persists_oom_halved_batch_size_across_layers(tmp_path: Path, monkeypatch):
+    """Once a pass halves batch_size on CUDA OOM, subsequent layers and quant reuse the halved batch_size."""
+    from fitq.eval import evaluate_checkpoint
+
+    orig_dir = tmp_path / "orig"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=19)
+    q_dir = tmp_path / "quant_p8"
+    _write_fitq_from_sd(q_dir, orig_dir, sd, quantize_linears=True)
+
+    text_file = tmp_path / "sample.jsonl"
+    recs = [{"category": "code", "text": f"def f{i}(x): return x + {i}\n" * 6} for i in range(6)]
+    text_file.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    tok = _ByteChatTok()
+
+    oom_count = {"n": 0}
+    seen_bs: list[int] = []
+    from fitq.convert.families.decoder import DecoderArch
+    orig_run_layer = DecoderArch.run_layer
+
+    def _oom_on_bs_gt_1(self, layer, layer_idx, x, ids, *args, **kwargs):
+        seen_bs.append(int(x.shape[0]))
+        if int(x.shape[0]) > 1:
+            oom_count["n"] += 1
+            raise torch.cuda.OutOfMemoryError("simulated OOM for batch_size > 1")
+        return orig_run_layer(self, layer, layer_idx, x, ids, *args, **kwargs)
+
+    monkeypatch.setattr(DecoderArch, "run_layer", _oom_on_bs_gt_1)
+
+    rep_oom = evaluate_checkpoint(
+        orig_dir, q_dir, [str(text_file)], rows=4, seq_len=64, batch_size=2,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    # Without persistence, every layer x 2 (orig + quant) OOMs; with persistence, strictly 1 OOM on layer 0!
+    assert oom_count["n"] == 1, f"expected exactly 1 OOM across all layers, got {oom_count['n']} (bs={seen_bs})"
+    assert seen_bs[0] == 2
+    assert len(seen_bs) > 4
+    assert all(b == 1 for b in seen_bs[1:])
+
+    # Bit-exact parity against clean batch_size=1 run with no OOM
+    monkeypatch.setattr(DecoderArch, "run_layer", orig_run_layer)
+    rep_ref = evaluate_checkpoint(
+        orig_dir, q_dir, [str(text_file)], rows=4, seq_len=64, batch_size=1,
+        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+    )
+    assert rep_oom["metrics"] == rep_ref["metrics"]
+
+
+

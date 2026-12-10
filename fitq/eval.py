@@ -31,7 +31,7 @@ import sys
 import time
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -224,6 +224,7 @@ def _run_batched_layer(
     app: int | None,
     takes_app: bool,
     row_lens: list[int] | None = None,
+    on_bs_reduce: Callable[[int], None] | None = None,
 ) -> torch.Tensor:
     """Run ``layer`` over hidden states (GPU-resident when VRAM allows, else CPU) in batches, trimming
     each batch to its max valid row length, updating in-place when shape/dtype match, and automatically
@@ -248,6 +249,8 @@ def _run_batched_layer(
             if cur_bs <= 1:
                 raise
             cur_bs = max(1, cur_bs // 2)
+            if on_bs_reduce is not None:
+                on_bs_reduce(cur_bs)
             torch.cuda.empty_cache()
             continue
         del xb
@@ -805,6 +808,9 @@ def _run_eval_passes(
                     return nxt_l
             return None
 
+        def _persist_reduced_bs(ps: dict[str, Any], new_bs: int) -> None:
+            ps["eff_bs"] = max(1, min(int(ps["eff_bs"]), int(new_bs)))
+
         def _run_orig_and_noise_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
             for ps in states:
                 if not ps["active"]:
@@ -813,6 +819,7 @@ def _run_eval_passes(
                     ps["orig_h"] = _run_batched_layer(
                         arch, mod_l, phys_l, ps["orig_h"], ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
+                        on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
                     if ps["noise_h"] is not None and ps["noise_ids"] is not None:
                         ps["noise_h"] = _run_batched_layer(
@@ -832,6 +839,7 @@ def _run_eval_passes(
                     ps["quant_h"] = _run_batched_layer(
                         arch, mod_l, phys_l, ps["quant_h"], ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
+                        on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
                 except torch.cuda.OutOfMemoryError:
                     if not ps["allow_oom"]:
