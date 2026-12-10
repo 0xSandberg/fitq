@@ -364,34 +364,39 @@ def _fp64_gram(X: torch.Tensor) -> torch.Tensor:
     return (H + H.T).mul_(0.5)
 
 
-def is_gram_psd(H: torch.Tensor, tol: float = 1e-3) -> bool:
+def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) -> bool:
     """Return True iff symmetric Gram matrix ``H`` is positive definite after ``tol * mean_live_diag`` damping.
 
     Matches ``prepare_hessian`` dead-channel decoupling (``diag <= 0`` set to identity) and checks
-    positive definiteness with ``torch.linalg.cholesky_ex`` (no silent damping retries).
+    positive definiteness with ``torch.linalg.cholesky_ex`` (no silent damping retries) in a single
+    device-to-host synchronization.
     """
     if H.numel() == 0:
         return True
-    if not bool(torch.isfinite(H).all()):
-        return False
     Hc = H.to(dtype=torch.float32, copy=True)
-    Hc = (Hc + Hc.T).mul_(0.5)
+    if not symmetric:
+        Hc = (Hc + Hc.T).mul_(0.5)
+    all_finite = torch.isfinite(Hc).all()
     diag = torch.diagonal(Hc)
     dead = diag <= 0
     live = ~dead
-    if not bool(live.any()):
-        return True
-    mean_live = diag[live].mean()
-    if not bool(torch.isfinite(mean_live)) or float(mean_live.item()) <= 0.0:
-        return False
-    if bool(dead.any()):
-        Hc[dead, :] = 0.0
-        Hc[:, dead] = 0.0
-    Hc.diagonal().add_(float(tol) * mean_live)
-    if bool(dead.any()):
-        Hc[dead, dead] = 1.0
+    live_cnt = live.sum()
+    any_live = live_cnt > 0
+    zero_d = torch.zeros_like(diag)
+    mean_live = torch.where(
+        any_live,
+        torch.where(live, diag, zero_d).sum() / live_cnt.clamp_min(1).to(Hc.dtype),
+        torch.ones((), dtype=Hc.dtype, device=Hc.device),
+    )
+    mean_ok = torch.isfinite(mean_live) & (mean_live > 0)
+    live_f = live.to(Hc.dtype)
+    new_diag = torch.where(live, diag + float(tol) * mean_live, torch.ones_like(diag))
+    Hc.mul_(live_f[:, None])
+    Hc.mul_(live_f[None, :])
+    Hc.diagonal().copy_(new_diag)
     _, info = torch.linalg.cholesky_ex(Hc, check_errors=False)
-    return int(info.item()) == 0
+    ok = all_finite & ((~any_live) | (mean_ok & (info == 0)))
+    return bool(ok.item())
 
 
 def syrk_gram(
@@ -421,12 +426,14 @@ def syrk_gram(
         if out_dtype == torch.float64:
             return H64
         H32 = H64.float()
-        if out_dtype is None and psd_tol is not None and psd_tol > 0 and not is_gram_psd(H32, psd_tol):
+        if out_dtype is None and psd_tol is not None and psd_tol > 0 and not is_gram_psd(H32, psd_tol, symmetric=True):
             return H64
         return H32 if out_dtype is None else H64.to(dtype=out_dtype)
 
+    is_sym = False
     if _use_triton_for(X, m):
         H = triton_syrk(X, layout="sym")
+        is_sym = True
     elif X.dtype == torch.float32:
         H = X.T @ X
     else:
@@ -437,13 +444,13 @@ def syrk_gram(
             Xt = X.T.contiguous()
             H = mm_f32(Xt, Xt.T)
 
-    if psd_tol is not None and psd_tol > 0 and H.numel() > 0 and not is_gram_psd(H, psd_tol):
+    if psd_tol is not None and psd_tol > 0 and H.numel() > 0 and not is_gram_psd(H, psd_tol, symmetric=is_sym):
         if bool(torch.isfinite(X).all()):
             H64 = _fp64_gram(X)
             if out_dtype == torch.float64:
                 return H64
             H32 = H64.float()
-            if out_dtype is None and not is_gram_psd(H32, psd_tol):
+            if out_dtype is None and not is_gram_psd(H32, psd_tol, symmetric=True):
                 return H64
             H = H32 if out_dtype is None else H64.to(dtype=out_dtype)
 

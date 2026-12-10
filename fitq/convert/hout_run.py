@@ -46,6 +46,8 @@ def main():
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
+    p.add_argument("--width-map", default=None, metavar="FILE",
+                   help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     a = p.parse_args()
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         sys.exit(f"hout_run: --offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
@@ -78,7 +80,7 @@ def main():
     try:
         hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                    log=log, labels=a.hout_labels, experts=a.experts, sums=a.sums,
-                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask)
+                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

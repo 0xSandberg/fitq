@@ -8,8 +8,10 @@ and sensitivity probing share identical A8 quantization behavior.
 from __future__ import annotations
 
 import contextlib
+import threading
 import types
 from typing import Any
+import weakref
 
 import torch
 import torch.nn as nn
@@ -18,20 +20,54 @@ import torch.nn.functional as F
 from fitq.convert.roles import PACKED_ROLES
 from fitq.format.hadamard import RHT, name_seed
 
+_A8_MEMO = threading.local()
+
+
+def clear_a8_memo() -> None:
+    """Clear the thread-local 1-entry dense A8 activation quantization memo."""
+    _A8_MEMO.entry = None
+
 
 def quantize_activation_a8(x: torch.Tensor, U: RHT) -> tuple[torch.Tensor, torch.Tensor]:
     """FORMAT.md §9.2 per-token symmetric INT8 activation quantization in the input-rotated basis.
 
     Returns ``(a_fp32, scale_fp32)`` where ``a_fp32`` holds exact integer values in ``[-127, 127]``
     and ``scale_fp32 = amax / 127`` has shape ``[..., 1]``.
+    Memoizes the most recent ``(x, U)`` quantization per thread (keyed by identity, tensor version,
+    and ``U`` identity/signs version via weakrefs) so sibling projections (``q/k/v``, ``gate/up``,
+    ``in_proj_qkv/z``) share bit-identical ``(a, scale)`` without retaining input tensors.
     """
     if U.signs.device != x.device:
         U.to(x.device)
+    can_memo = not x.requires_grad
+    if can_memo:
+        ent = getattr(_A8_MEMO, "entry", None)
+        if ent is not None:
+            x_id, x_ver, u_id, s_ver, dev_s, x_ref, u_ref, a_cached, s_cached = ent
+            if (
+                x_id == id(x)
+                and x_ver == x._version
+                and u_id == id(U)
+                and s_ver == U.signs._version
+                and dev_s == x.device
+                and x_ref() is x
+                and u_ref() is U
+            ):
+                return a_cached, s_cached
     x_rot = U.fwd(x.float())
     amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
     s_inv = 127.0 / amax
     a = torch.round(x_rot * s_inv).clamp(-127.0, 127.0)
-    return a, amax / 127.0
+    scale = amax / 127.0
+    if can_memo:
+        try:
+            _A8_MEMO.entry = (
+                id(x), x._version, id(U), U.signs._version, x.device,
+                weakref.ref(x), weakref.ref(U), a, scale,
+            )
+        except TypeError:
+            _A8_MEMO.entry = None
+    return a, scale
 
 
 def a8_matmul_hilo(

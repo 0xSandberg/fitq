@@ -189,12 +189,20 @@ def query_min_free_vram_bytes(gpu_ids: list[str]) -> int:
     return min(found) if found else 0
 
 
-def compute_batch_aligned_ranges(total_rows: int, n_shards: int, batch_size: int) -> list[tuple[int, int]]:
+def compute_batch_aligned_ranges(
+    total_rows: int,
+    n_shards: int,
+    batch_size: int,
+    *,
+    row_lens: list[int] | None = None,
+) -> list[tuple[int, int]]:
     """Partition ``[0, total_rows)`` into ``n_shards`` disjoint contiguous batch-aligned slices.
 
     Every non-final slice boundary is an exact multiple of ``batch_size``, preserving identical
-    GEMM batch boundaries and per-batch sequence trimming to a single-GPU run. Shards beyond
-    available batches receive empty ranges ``(total_rows, total_rows)``.
+    GEMM batch boundaries and per-batch sequence trimming to a single-GPU run without reordering
+    rows. When ``row_lens`` is supplied with varying batch lengths, minimizes the maximum per-shard
+    batch compute cost via contiguous painter's partition DP. Shards beyond available batches
+    receive empty ranges ``(total_rows, total_rows)``.
     """
     n = int(total_rows)
     m = int(n_shards)
@@ -205,11 +213,51 @@ def compute_batch_aligned_ranges(total_rows: int, n_shards: int, batch_size: int
         return [(0, 0)] * m
     n_batches = (n + bs - 1) // bs
     active = min(m, n_batches)
+    use_weighted = False
+    batch_costs: list[float] = []
+    if row_lens is not None and len(row_lens) >= n and active > 1 and n_batches > active:
+        for bi in range(n_batches):
+            r0 = bi * bs
+            r1 = min(n, r0 + bs)
+            max_l = max(1, max(int(row_lens[r]) for r in range(r0, r1)))
+            batch_costs.append(float(r1 - r0) * float(max_l) * (1.0 + float(max_l) / 8192.0))
+        if max(batch_costs) > min(batch_costs) * 1.0001:
+            use_weighted = True
+
     ranges: list[tuple[int, int]] = []
-    for k in range(active):
-        b0 = k * n_batches // active
-        b1 = (k + 1) * n_batches // active
-        ranges.append((min(n, b0 * bs), min(n, b1 * bs)))
+    if use_weighted:
+        prefix = [0.0]
+        for c in batch_costs:
+            prefix.append(prefix[-1] + c)
+        inf = float("inf")
+        dp = [[inf] * (n_batches + 1) for _ in range(active + 1)]
+        split = [[0] * (n_batches + 1) for _ in range(active + 1)]
+        dp[0][0] = 0.0
+        for k in range(1, active + 1):
+            for j in range(k, n_batches - (active - k) + 1):
+                best_v = inf
+                best_i = k - 1
+                for i in range(k - 1, j):
+                    cand = max(dp[k - 1][i], prefix[j] - prefix[i])
+                    if cand < best_v:
+                        best_v = cand
+                        best_i = i
+                dp[k][j] = best_v
+                split[k][j] = best_i
+        bounds = [n_batches]
+        cur = n_batches
+        for k in range(active, 0, -1):
+            cur = split[k][cur]
+            bounds.append(cur)
+        bounds.reverse()
+        for k in range(active):
+            b0, b1 = bounds[k], bounds[k + 1]
+            ranges.append((min(n, b0 * bs), min(n, b1 * bs)))
+    else:
+        for k in range(active):
+            b0 = k * n_batches // active
+            b1 = (k + 1) * n_batches // active
+            ranges.append((min(n, b0 * bs), min(n, b1 * bs)))
     for _ in range(active, m):
         ranges.append((n, n))
     return ranges
@@ -802,17 +850,17 @@ def run_sharded_eval(
     eff_bs_2 = batch_size_from_free_bytes(batch_size, s2, min_free_b) if (dual_pass and ids_2 is not None) else 0
     row_lens_2 = extract_row_lens_fn(ids_2, text_info_2) if (dual_pass and ids_2 is not None and text_info_2 is not None) else []
 
-    raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1)
+    raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1, row_lens=row_lens_1)
     active_1 = sum(1 for a, b in raw_ranges_1 if b > a)
-    raw_ranges_2 = compute_batch_aligned_ranges(n2, len(gpu_ids), eff_bs_2) if (dual_pass and ids_2 is not None) else []
+    raw_ranges_2 = compute_batch_aligned_ranges(n2, len(gpu_ids), eff_bs_2, row_lens=row_lens_2) if (dual_pass and ids_2 is not None) else []
     active_2 = sum(1 for a, b in raw_ranges_2 if b > a) if raw_ranges_2 else 0
     m_spawn = max(active_1, active_2)
     if m_spawn <= 1:
         return None
 
     use_gpus = list(gpu_ids[:m_spawn])
-    ranges_1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs_1)
-    ranges_2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs_2) if (dual_pass and ids_2 is not None) else None
+    ranges_1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs_1, row_lens=row_lens_1)
+    ranges_2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs_2, row_lens=row_lens_2) if (dual_pass and ids_2 is not None) else None
 
     noise_idx_1: list[int] = []
     if bool(teacher_noise) and dtype == "bf16" and n1 >= 2 and eff_bs_1 >= 2 and int(teacher_noise_rows) > 0:
@@ -988,6 +1036,7 @@ def run_eval_shard_worker(
     run_pass_fn: Callable[..., dict[str, Any]],
     check_overlap_fn: Callable[..., bool],
     free_cuda_fn: Callable[[torch.device], None],
+    run_passes_fn: Callable[..., list[dict[str, Any] | None]] | None = None,
     standalone_plan: tuple[dict[str, Any], dict[str, torch.Tensor]] | None = None,
 ) -> Path:
     """Execute one shard worker (Pass 1 + optional Pass 2) and save its compact ``.npz`` payload."""
@@ -1095,12 +1144,74 @@ def run_eval_shard_worker(
             hx_meta=hx.header.get("meta"),
         )
         lin_names = hx.linear_names()
-        r1_res, p1_status, r0_1, r1_1 = _run_slice(hx, lin_names, p1_plan, ids_1, score_mask_1, allow_oom=False)
-        r2_res = None
-        p2_status = "empty"
+        r0_1, r1_1 = int(p1_plan["ranges"][k][0]), int(p1_plan["ranges"][k][1])
         r0_2 = r1_2 = 0
-        if p2_plan is not None and ids_2 is not None and score_mask_2 is not None:
-            r2_res, p2_status, r0_2, r1_2 = _run_slice(hx, lin_names, p2_plan, ids_2, score_mask_2, allow_oom=True)
+        if p2_plan is not None:
+            r0_2, r1_2 = int(p2_plan["ranges"][k][0]), int(p2_plan["ranges"][k][1])
+        has_p1_slice = r1_1 > r0_1
+        has_p2_slice = bool(p2_plan is not None and ids_2 is not None and score_mask_2 is not None and r1_2 > r0_2)
+
+        if run_passes_fn is not None and (has_p1_slice or has_p2_slice):
+            def _make_spec(p_plan: dict[str, Any], p_ids: torch.Tensor, p_mask: torch.Tensor, r0: int, r1: int, allow_oom: bool) -> dict[str, Any]:
+                ids_s = p_ids[r0:r1].contiguous()
+                mask_s = p_mask[r0:r1].contiguous()
+                row_lens_s = [int(x) for x in p_plan["row_lengths"][r0:r1]]
+                ti_s = {
+                    "rows": r1 - r0,
+                    "seq_len": int(p_plan["seq_len"]),
+                    "scored_tokens": int(mask_s.sum().item()),
+                    "total_valid_tokens": int(sum(max(0, ln - 1) for ln in row_lens_s)),
+                    "score_tokens_mode": str(p_plan["score_tokens_mode"]),
+                    "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
+                    "row_lengths": row_lens_s,
+                }
+                loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
+                base_pname = p_plan.get("pass_name")
+                pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
+                return {
+                    "ids": ids_s,
+                    "score_mask": mask_s,
+                    "text_info": ti_s,
+                    "batch_size": int(p_plan["eff_bs"]),
+                    "teacher_noise": bool(loc_noise),
+                    "teacher_noise_rows": len(loc_noise),
+                    "pass_name": pname_tag,
+                    "noise_idx_override": loc_noise,
+                    "allow_oom": allow_oom,
+                }
+
+            fused_specs: list[dict[str, Any]] = []
+            idx_p1 = idx_p2 = -1
+            if has_p1_slice:
+                idx_p1 = len(fused_specs)
+                fused_specs.append(_make_spec(p1_plan, ids_1, score_mask_1, r0_1, r1_1, allow_oom=False))
+            if has_p2_slice:
+                assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
+                idx_p2 = len(fused_specs)
+                fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
+            fused_res = run_passes_fn(
+                arch, hx, lin_names,
+                pass_specs=fused_specs,
+                takes_app=takes_app, schedule=schedule,
+                logit_chunk=logit_chunk, activation=activation,
+                dev=dev, dt=dt, dtype=dtype,
+                orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                release_untied_embed=True,
+            )
+            r1_res = fused_res[idx_p1] if idx_p1 >= 0 else None
+            p1_status = "ok" if r1_res is not None else "empty"
+            if idx_p2 >= 0:
+                r2_res = fused_res[idx_p2]
+                p2_status = "ok" if r2_res is not None else "oom"
+            else:
+                r2_res, p2_status = None, "empty"
+        else:
+            r1_res, p1_status, r0_1, r1_1 = _run_slice(hx, lin_names, p1_plan, ids_1, score_mask_1, allow_oom=False)
+            r2_res = None
+            p2_status = "empty"
+            r0_2 = r1_2 = 0
+            if p2_plan is not None and ids_2 is not None and score_mask_2 is not None:
+                r2_res, p2_status, r0_2, r1_2 = _run_slice(hx, lin_names, p2_plan, ids_2, score_mask_2, allow_oom=True)
 
     passes_meta: dict[str, Any] = {}
     all_arrays: dict[str, np.ndarray] = {}

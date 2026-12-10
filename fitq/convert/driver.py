@@ -589,7 +589,8 @@ def main(argv=None):
                        "--device", dev, "--offload-experts", a.offload_experts, "--kl-mask", "auto"] + (
                        ["--text-dir", str(a.text)] if a.text else []) + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
-                       ["--model-settings", a.model_settings] if a.model_settings else [])
+                       ["--model-settings", a.model_settings] if a.model_settings else []) + (
+                       ["--width-map", str(a.width_map)] if a.width_map else [])
                 if a.budget_min is not None:
                     hout_argv += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
                 with clock.phase("statistics"):
