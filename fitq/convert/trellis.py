@@ -42,7 +42,9 @@ class _TileTrellisQuantizer(Quantizer):
         if bk is not None:
             return bk
         code = getattr(self, "code", None)
-        if code is not None:
+        if code is not None and all(
+            hasattr(code, attr) for attr in ("L", "kS", "V", "mode", "keep", "unit", "centre", "end", "kernel")
+        ):
             pm = code
             return (
                 "fitq_pm",

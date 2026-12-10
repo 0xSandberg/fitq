@@ -3,12 +3,25 @@
 """Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import torch
 
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
+
+SHARD_FORMAT = "fitq-sensitivity-shard/2"
+ADAPTIVE_ROUTE_MIN_HITS = 10
+ADAPTIVE_ROUTE_TAIL_FRAC = 0.05
+ADAPTIVE_ROUTE_SPEARMAN_TARGET = 0.99
+ADAPTIVE_ROUTE_DEAD_EXPERT_SPEARMAN = 0.995
+ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE = 2
+
+
+class AutoSensitivityError(ValueError):
+    """Hard refusal for invalid auto-sensitivity inputs, unmatched units, or non-finite measurements."""
 
 TRUNK_PROBE_BITS = 5
 SENSITIVITY_MODES: tuple[str, ...] = ("2pt-fp32", "1pt-legacy")
@@ -750,3 +763,356 @@ def _assemble_sensitivity_doc_2pt(
         route_counts=route_counts, route_rows=route_rows, expert_errors=expert_errors, routed_energy=routed_energy,
         kl_mask_summary=kl_mask_summary,
     )
+
+
+# ---------------------------------------------------------------------------------------------------- adaptive routing convergence
+def _average_ranks(vals: list[float]) -> list[float]:
+    n = len(vals)
+    order = sorted(range(n), key=lambda i: vals[i])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and vals[order[j]] == vals[order[i]]:
+            j += 1
+        avg_r = 0.5 * (i + j - 1) + 1.0
+        for k in range(i, j):
+            ranks[order[k]] = avg_r
+        i = j
+    return ranks
+
+
+def _spearman_rank_corr(a: list[float], b: list[float]) -> float:
+    n = len(a)
+    if n != len(b) or n < 2:
+        return 1.0
+    ra, rb = _average_ranks([float(x) for x in a]), _average_ranks([float(x) for x in b])
+    ma, mb = sum(ra) / float(n), sum(rb) / float(n)
+    da, db = [x - ma for x in ra], [x - mb for x in rb]
+    na, nb = math.sqrt(sum(x * x for x in da)), math.sqrt(sum(x * x for x in db))
+    if na <= 1e-12 or nb <= 1e-12:
+        return 1.0 if (na <= 1e-12 and nb <= 1e-12) else 0.0
+    return max(-1.0, min(1.0, float(sum(x * y for x, y in zip(da, db)) / (na * nb))))
+
+
+def _routing_tail_under_hits_median(
+    route_counts: dict[str, dict[Any, list[int | float]]], n_experts: int, *, min_hits: int = ADAPTIVE_ROUTE_MIN_HITS,
+) -> float:
+    if n_experts <= 0 or not route_counts:
+        return 1.0
+    layers = {lk for by_l in route_counts.values() if isinstance(by_l, dict) for lk in by_l}
+    if not layers:
+        return 1.0
+    fracs: list[float] = []
+    for lk in sorted(layers, key=lambda x: int(x)):
+        cells = under = 0
+        for by_l in route_counts.values():
+            vec = by_l.get(lk) if isinstance(by_l, dict) else None
+            if vec is not None and len(vec) >= n_experts:
+                cells += n_experts
+                under += sum(1 for c in vec[:n_experts] if float(c) < float(min_hits))
+        if cells > 0:
+            fracs.append(float(under) / float(cells))
+    if not fracs:
+        return 1.0
+    fracs.sort()
+    m = len(fracs) // 2
+    return fracs[m] if len(fracs) % 2 == 1 else 0.5 * (fracs[m - 1] + fracs[m])
+
+
+def _routing_usage_weights_by_layer(route_counts: dict[str, dict[Any, list[int | float]]], n_experts: int) -> dict[int, list[float]]:
+    if n_experts <= 0 or not route_counts:
+        return {}
+    from fitq.budget import automap
+
+    rc_int: dict[str, dict[int, list[float]]] = {}
+    layers: set[int] = set()
+    for dom, by_l in route_counts.items():
+        if not isinstance(by_l, dict):
+            continue
+        d_map = {int(lk): [float(x) for x in vec] for lk, vec in by_l.items()
+                 if isinstance(vec, list) and len(vec) == n_experts}
+        if d_map:
+            rc_int[str(dom)] = d_map
+            layers.update(d_map)
+    out: dict[int, list[float]] = {}
+    for li in sorted(layers):
+        res = automap._compute_per_expert_usage_and_shares(li, n_experts, rc_int)
+        if res is not None:
+            out[li] = res[0]
+    return out
+
+
+class _AdaptiveRoutingStopper:
+    """Convergence checker for adaptive streaming MoE routing coverage (tail hits + Spearman stability)."""
+
+    def __init__(
+        self, n_experts: int, *, min_hits: int = ADAPTIVE_ROUTE_MIN_HITS,
+        tail_frac_target: float = ADAPTIVE_ROUTE_TAIL_FRAC, spearman_target: float = ADAPTIVE_ROUTE_SPEARMAN_TARGET,
+        dead_expert_spearman_target: float = ADAPTIVE_ROUTE_DEAD_EXPERT_SPEARMAN,
+        dead_expert_consecutive: int = ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE,
+    ):
+        self.n_experts, self.min_hits = int(n_experts), int(min_hits)
+        self.tail_frac_target, self.spearman_target = float(tail_frac_target), float(spearman_target)
+        self.dead_expert_spearman_target = float(dead_expert_spearman_target)
+        self.dead_expert_consecutive = max(1, int(dead_expert_consecutive))
+        self.batches_seen = self.high_stab_streak = 0
+        self.prev_weights: dict[int, list[float]] | None = None
+        self.last_tail_frac, self.last_mean_spearman, self.stop_reason = 1.0, None, None
+
+    def update(self, route_counts: dict[str, dict[Any, list[int | float]]]) -> tuple[bool, dict[str, Any]]:
+        self.batches_seen += 1
+        tail_frac = _routing_tail_under_hits_median(route_counts, self.n_experts, min_hits=self.min_hits)
+        cur_weights = _routing_usage_weights_by_layer(route_counts, self.n_experts)
+        mean_spearman: float | None = None
+        if self.prev_weights is not None and cur_weights:
+            common = sorted(set(self.prev_weights) & set(cur_weights))
+            if common:
+                mean_spearman = sum(_spearman_rank_corr(self.prev_weights[li], cur_weights[li]) for li in common) / float(len(common))
+        self.prev_weights, self.last_tail_frac, self.last_mean_spearman = cur_weights, tail_frac, mean_spearman
+        self.high_stab_streak = (self.high_stab_streak + 1
+                                 if (mean_spearman is not None and mean_spearman >= self.dead_expert_spearman_target) else 0)
+        tail_ok = tail_frac <= self.tail_frac_target + 1e-12
+        rank_ok = self.batches_seen < 2 or (mean_spearman is not None and mean_spearman >= self.spearman_target - 1e-12)
+        if tail_ok and rank_ok:
+            should_stop, reason = True, "converged"
+        elif self.high_stab_streak >= self.dead_expert_consecutive:
+            should_stop, reason = True, "ranking_stabilized_dead_experts"
+        else:
+            should_stop, reason = False, None
+        self.stop_reason = reason
+        return should_stop, {
+            "batches_seen": self.batches_seen, "tail_under_min_frac": tail_frac,
+            "mean_spearman": mean_spearman, "high_stab_streak": self.high_stab_streak, "reason": reason,
+        }
+
+
+# ---------------------------------------------------------------------------------------------------- sharding & assembly
+def _assign_shard_work(
+    n_layers: int, units: list[Any], anchor_layers: set[int], direct_layers: set[int],
+    shard_idx: int, num_shards: int, *, schedule: list[tuple[int, int]] | None = None,
+    return_head_shard: bool = False, is_2pt: bool = True,
+):
+    """Balance layer isolation, stream-weighted LPT anchor propagation, singleton-deduped LPT direct checks, and lm_head."""
+    my_layers = [l for l in range(n_layers) if (l % num_shards) == shard_idx]
+    if schedule:
+        n_apps, first_app = len(schedule), {}
+        for ai, (li, _p) in enumerate(schedule):
+            first_app.setdefault(li, ai)
+    else:
+        n_apps, first_app = max(1, int(n_layers)), {l: l for l in range(n_layers)}
+
+    by_l: dict[int, list[Any]] = {}
+    for u in units:
+        by_l.setdefault(u.layer, []).append(u)
+
+    grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+    grps_by_l: dict[int, dict[str, list[Any]]] = {}
+    for l, us in by_l.items():
+        gm: dict[str, list[Any]] = {}
+        for u in us:
+            gm.setdefault(grp_fn(u), []).append(u)
+        grps_by_l[l] = gm
+
+    anc_loads, anc_counts = [0] * num_shards, [0] * num_shards
+    anc_by_shard: list[set[int]] = [set() for _ in range(num_shards)]
+    anc_owner: dict[int, int] = {}
+
+    def _anc_cost(l: int) -> int:
+        n_grps = len(grps_by_l.get(l, {}))
+        n_streams = 1 + (n_grps if n_grps >= 2 else 0)
+        return n_streams * max(1, n_apps - first_app.get(l, l))
+
+    for l in sorted(anchor_layers, key=lambda l: (-_anc_cost(l), l)):
+        dst = min(range(num_shards), key=lambda s: (anc_loads[s], anc_counts[s], s))
+        anc_by_shard[dst].add(l)
+        anc_owner[l] = dst
+        anc_loads[dst] += _anc_cost(l)
+        anc_counts[dst] += 1
+
+    total_loads, my_direct = list(anc_loads), set()
+    direct_items: list[tuple[int, int, str, int | None]] = []
+    for l in sorted(direct_layers):
+        gm = grps_by_l.get(l, {})
+        has_submap = l in anchor_layers and len(gm) >= 2
+        single_uids = {us[0].uid for us in gm.values() if len(us) == 1} if has_submap else set()
+        rem_apps = max(1, n_apps - first_app.get(l, l))
+        for u in by_l.get(l, []):
+            coloc = anc_owner[l] if u.uid in single_uids else None
+            direct_items.append((rem_apps, l, u.uid, coloc))
+    # Co-locate singleton direct units with their anchor shard (0 extra stream propagation), then LPT-balance the rest.
+    for rem_apps, l, uid, coloc in direct_items:
+        if coloc is not None:
+            if coloc == shard_idx:
+                my_direct.add(uid)
+    for rem_apps, l, uid, coloc in sorted(
+        (it for it in direct_items if it[3] is None),
+        key=lambda it: (-it[0], it[1], it[2]),
+    ):
+        dst = min(range(num_shards), key=lambda s: (total_loads[s], s))
+        total_loads[dst] += rem_apps
+        if dst == shard_idx:
+            my_direct.add(uid)
+    if return_head_shard:
+        return my_layers, anc_by_shard[shard_idx], my_direct, min(range(num_shards), key=lambda s: (total_loads[s], s))
+    return my_layers, anc_by_shard[shard_idx], my_direct
+
+
+def _write_sensitivity_json(out_dir: Path | str, doc: dict, filename: str = "sensitivity.json") -> dict:
+    from fitq.convert.runtime.atomic import atomic_write_json
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    dst = out_path / filename
+    atomic_write_json(dst, doc, indent=2, sort_keys=True, trailing_newline=True)
+    return {"path": str(dst), "document": doc}
+
+
+def _empty_probe_state(domains: list[str], group_names: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "unit_iso_sq_by_domain": {d: {} for d in domains},
+        "layer_iso_sq_by_domain": {d: {} for d in domains},
+        "layer_map_kl_by_domain": {d: {} for d in domains},
+        "sublayer_map_kl_by_domain": {d: {g: {} for g in group_names} for d in domains},
+        "direct_unit_kl_by_domain": {d: {} for d in domains},
+    }
+
+
+def _serialize_probe_state(ps: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "unit_iso_sq_by_domain": ps["unit_iso_sq_by_domain"],
+        "layer_iso_sq_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in ps["layer_iso_sq_by_domain"].items()},
+        "layer_map_kl_by_domain": {d: {str(k): v for k, v in sorted(m.items())} for d, m in ps["layer_map_kl_by_domain"].items()},
+        "sublayer_map_kl_by_domain": {
+            d: {g: {str(k): v for k, v in sorted(m.items())} for g, m in sm.items()}
+            for d, sm in ps["sublayer_map_kl_by_domain"].items()
+        },
+        "direct_unit_kl_by_domain": ps["direct_unit_kl_by_domain"],
+    }
+
+
+def _merge_probe_state(dst: dict[str, Any], src: dict[str, Any], domains: list[str], group_names: tuple[str, ...]) -> None:
+    for d in domains:
+        dst["unit_iso_sq_by_domain"][d].update((src.get("unit_iso_sq_by_domain") or {}).get(d, {}))
+        dst["layer_iso_sq_by_domain"][d].update({int(lk): float(iv) for lk, iv in ((src.get("layer_iso_sq_by_domain") or {}).get(d) or {}).items()})
+        dst["layer_map_kl_by_domain"][d].update({int(lk): float(kv) for lk, kv in ((src.get("layer_map_kl_by_domain") or {}).get(d) or {}).items()})
+        for g in group_names:
+            dst["sublayer_map_kl_by_domain"][d][g].update(
+                {int(lk): float(kv) for lk, kv in (((src.get("sublayer_map_kl_by_domain") or {}).get(d) or {}).get(g) or {}).items()}
+            )
+        dst["direct_unit_kl_by_domain"][d].update((src.get("direct_unit_kl_by_domain") or {}).get(d, {}))
+
+
+def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
+    """Deterministically merge ``N`` shard files/dirs from ``--shard I/N`` into ``out_dir/sensitivity.json``."""
+    from fitq.convert.runner import check_cold_expert_coverage as _check_cold_expert_coverage
+
+    shard_files: list[Path] = []
+    for item in shard_inputs:
+        p = Path(item)
+        if p.is_file():
+            shard_files.append(p)
+        elif p.is_dir():
+            found = sorted(p.glob("shard_*_of_*.json"))
+            if not found:
+                raise AutoSensitivityError(f"--merge {p}: no shard_*_of_*.json files found")
+            shard_files.extend(found)
+        else:
+            raise AutoSensitivityError(f"--merge {p}: file or directory not found")
+    if not shard_files:
+        raise AutoSensitivityError("--merge: no shard files supplied")
+    shards = [json.loads(fp.read_text(encoding="utf-8")) for fp in shard_files]
+    for fp, s in zip(shard_files, shards):
+        if s.get("format") != SHARD_FORMAT:
+            raise AutoSensitivityError(f"--merge {fp}: unexpected format {s.get('format')!r} (expected {SHARD_FORMAT!r})")
+    num_shards = int(shards[0]["num_shards"])
+    if sorted(int(s["shard"]) for s in shards) != list(range(num_shards)):
+        raise AutoSensitivityError(f"--merge: expected shard indices 0..{num_shards - 1}, got {sorted(int(s['shard']) for s in shards)}")
+    ref = shards[0]
+    sens_mode = str(ref.get("sensitivity_mode") or "1pt-legacy")
+    probe_pair = str(ref.get("probe_pair") or DEFAULT_PROBE_PAIR)
+    for s in shards[1:]:
+        for k in ("model", "rows", "seq_len", "seed", "n_layers", "domains"):
+            if s.get(k) != ref.get(k):
+                raise AutoSensitivityError(f"--merge: shard mismatch on {k!r}: {s.get(k)!r} != {ref.get(k)!r}")
+        if str(s.get("sensitivity_mode") or "1pt-legacy") != sens_mode:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'sensitivity_mode': {s.get('sensitivity_mode')!r} != {sens_mode!r}")
+        if sens_mode == "2pt-fp32" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'probe_pair': {s.get('probe_pair')!r} != {probe_pair!r}")
+        if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}")
+        if s.get("kl_mask_sha256") != ref.get("kl_mask_sha256"):
+            raise AutoSensitivityError(
+                f"--merge: shard mismatch on 'kl_mask_sha256': {s.get('kl_mask_sha256')!r} != {ref.get('kl_mask_sha256')!r}"
+            )
+        if s.get("kl_mask_summary") != ref.get("kl_mask_summary"):
+            raise AutoSensitivityError(
+                f"--merge: shard mismatch on 'kl_mask_summary': {s.get('kl_mask_summary')!r} != {ref.get('kl_mask_summary')!r}"
+            )
+
+    domains = list(ref["domains"])
+    head_curve = route_counts = None
+    expert_errors: dict[str, list[float]] = {}
+    routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
+    probes_merged = (
+        {pt: _empty_probe_state(domains, ROLE_GROUPS_2PT) for pt in ("lo", "hi")}
+        if sens_mode == "2pt-fp32"
+        else {"legacy": _empty_probe_state(domains, ("attn", "mlp"))}
+    )
+    for s in sorted(shards, key=lambda d: int(d["shard"])):
+        if sens_mode == "2pt-fp32":
+            s_probes = s.get("probes") or {}
+            for pt in ("lo", "hi"):
+                _merge_probe_state(probes_merged[pt], s_probes.get(pt) or {}, domains, ROLE_GROUPS_2PT)
+        else:
+            _merge_probe_state(probes_merged["legacy"], s, domains, ("attn", "mlp"))
+        head_curve = s["head_curve_by_domain"] if s.get("head_curve_by_domain") else head_curve
+        route_counts = s["route_counts"] if (s.get("route_counts") and route_counts is None) else route_counts
+        expert_errors.update(s.get("expert_errors") or {})
+        if isinstance(s.get("routed_energy"), dict):
+            for sec in ("gate_up", "down", "counts"):
+                for d in domains:
+                    routed_energy[sec][d].update({str(lk): vec for lk, vec in ((s["routed_energy"].get(sec) or {}).get(d) or {}).items()})
+    if route_counts:
+        _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
+    has_re = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
+    if sens_mode == "2pt-fp32":
+        return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc_2pt(
+            model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
+            n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
+            probes=probes_merged, probe_pair=probe_pair, layer_regimes=ref.get("layer_regimes"),
+            head_curve_by_domain=head_curve, route_counts=route_counts,
+            expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
+            routed_energy=routed_energy if has_re else None,
+            kl_mask_summary=ref.get("kl_mask_summary"),
+        ))
+    ps = probes_merged["legacy"]
+    has_sub = any(bool(ps["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
+    return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc(
+        model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
+        n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
+        unit_iso_sq_by_domain=ps["unit_iso_sq_by_domain"], layer_iso_sq_by_domain=ps["layer_iso_sq_by_domain"],
+        layer_map_kl_by_domain=ps["layer_map_kl_by_domain"], direct_unit_kl_by_domain=ps["direct_unit_kl_by_domain"],
+        layer_regimes=ref.get("layer_regimes"), head_curve_by_domain=head_curve, route_counts=route_counts,
+        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps["sublayer_map_kl_by_domain"] if has_sub else None,
+        route_rows=ref.get("route_rows"), routed_energy=routed_energy if has_re else None,
+        kl_mask_summary=ref.get("kl_mask_summary"),
+    ))
+
+
+def _order_probe_units(
+    units_to_probe: list[Any], matched_by_uid: dict[str, list[torch.nn.Parameter]],
+    need_iso: bool, need_whole: bool, allow_keep_last: bool = True,
+) -> tuple[list[Any], bool]:
+    """Place the largest disjoint unit last when a whole-layer probe follows so it stays quantized in-place."""
+    if not (allow_keep_last and need_iso and need_whole and units_to_probe):
+        return list(units_to_probe), False
+    seen: set[int] = set()
+    for u in units_to_probe:
+        for p in matched_by_uid[u.uid]:
+            if id(p) in seen:
+                return list(units_to_probe), False
+            seen.add(id(p))
+    best_i = max(range(len(units_to_probe)),
+                 key=lambda i: sum(int(p.numel()) * int(p.element_size()) for p in matched_by_uid[units_to_probe[i].uid]))
+    return [u for i, u in enumerate(units_to_probe) if i != best_i] + [units_to_probe[best_i]], True

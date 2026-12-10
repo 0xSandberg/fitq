@@ -38,6 +38,8 @@ def _make_cpu_tile_quantizer(name: str = "t.weight"):
             return max(1, n * 64)
 
     class _TestTileQ(_TileTrellisQuantizer):
+        _batch_key = ("_cpu_fake_tile",)
+
         def _make_code(self, device):
             return _FakeCode()
 

@@ -40,17 +40,12 @@ import torch.nn.functional as F
 
 from fitq.convert.a8 import (
     a8_matmul_hilo as _a8_matmul_hilo,
-    attach_a8_input_hook as _attach_a8_input_hook,
-    bind_a8_experts as _bind_a8_experts,
-    bind_a8_linear as _bind_a8_linear,
     clear_a8_memo as _clear_a8_memo,
     quantize_activation_a8,
 )
 from fitq.convert.runner import (
     LayerPrefetcher,
     arch_schedule_info,
-    build_ckpt_local_inv,
-    candidate_param_keys,
     free_cuda_mem,
     free_vram_bytes as _free_vram_bytes,
     loop_cache_budget_bytes as _loop_cache_budget_bytes,
@@ -58,17 +53,7 @@ from fitq.convert.runner import (
     ple_ctx as _ple_ctx,
 )
 from fitq.format.container import HxFile, resolve_weights_path
-from fitq.format.hadamard import RHT, hadamard_matrix, unrotate_weight
-from fitq.format.header import (
-    MATRIX_KINDS,
-    ROW_CHUNK,
-    ROW_CHUNK_ABOVE,
-    rht_from_signs,
-    split_streams_to_states,
-    streams_to_states,
-    unpack_signs,
-    untile,
-)
+from fitq.format.hadamard import RHT
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     batch_size_from_free_bytes as _batch_size_from_free_bytes,
@@ -78,6 +63,7 @@ from fitq.eval_shards import (
     run_sharded_eval as _run_sharded_eval,
 )
 from fitq.eval_text import (
+    LOW_DOMAIN_TOKENS,
     SCORE_TOKEN_MODES,
     EvalError,
     _attach_tag_summaries,
@@ -85,6 +71,15 @@ from fitq.eval_text import (
     _combined_trimmed_sha256,
     _load_eval_tokens,
     _trim_tokens,
+    format_eval_report,
+)
+from fitq.eval_weights import (
+    _apply_hx_layer,
+    _decode_packed_batch,
+    _decode_packed_batch_tensors,
+    _input_rht,
+    _unrotate_weight_batch,
+    _weight_in_rotated,
 )
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -104,7 +99,6 @@ from fitq.text.schema import (
 )
 
 ACTIVATION_ROUTES = ("a8", "a16")
-LOW_DOMAIN_TOKENS = 8192
 DEFAULT_TEACHER_NOISE_ROWS = 12
 DEFAULT_LONG_TEACHER_NOISE_ROWS = 4
 DEFAULT_EVAL_SEQ_LEN = 4096
@@ -194,337 +188,6 @@ def _effective_batch_size(batch_size: int | None, seq_len: int, *, device: torch
 
 def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
     free_cuda_mem(dev, min_free_gib=min_free_gib)
-
-
-def _input_rht(hx: HxFile, tname: str, device) -> RHT | None:
-    """Return input RHT ``U`` for a packed/plain8 record with ``rot_in > 1``, else None (A16 route)."""
-    e = hx.entry(tname)
-    if e["kind"] not in MATRIX_KINDS or int(e.get("rot_in", 1)) <= 1:
-        return None
-    return RHT.from_signs(hx.signs(e["sign_in"]), int(e["rot_in"]), device=device)
-
-
-def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
-    """FORMAT.md §9.2 step 1: ``W_c = V^T W~ = W U^T`` (input-rotated basis, fp32 on ``hx.device``)."""
-    e = hx.entry(tname)
-    N, K = e["shape"]
-    U_id = rht_from_signs(K, 1, None, hx.device)
-    neg = unpack_signs(hx._raw(tname, "out_signs"), N, tname) if int(e["rot_out"]) > 1 else None
-    if N * K <= ROW_CHUNK_ABOVE:
-        Wr = hx.rotated(tname, device=hx.device)
-        V = rht_from_signs(N, int(e["rot_out"]), neg, hx.device)
-        return unrotate_weight(Wr, U_id, V)
-    Wr = hx.rotated(tname)
-    out = torch.empty(N, K, dtype=torch.float32, device=hx.device)
-    step = max(ROW_CHUNK, int(e["rot_out"]))
-    for a in range(0, N, step):
-        b = min(N, a + step)
-        V = rht_from_signs(b - a, int(e["rot_out"]), neg[a:b] if neg is not None else None, hx.device)
-        out[a:b] = unrotate_weight(Wr[a:b].to(hx.device), U_id, V)
-    return out
-
-
-def _decode_packed_batch_tensors(
-    hx: HxFile,
-    items: list[tuple[int, str]],
-    *,
-    device: torch.device,
-    chunk: int = 32,
-):
-    """Yield ``(sub_items, Wr_batch[M, N, K])`` for packed experts sharing ``(code, N, K, V, centre, unit)``."""
-    if not items:
-        return
-    e0 = hx.entry(items[0][1])
-    N, K = int(e0["shape"][0]), int(e0["shape"][1])
-    L, kS, V = int(e0["L"]), int(e0["kS"]), int(e0["V"])
-    centre, unit = float(e0["centre"]), float(e0["unit"])
-    cc = hx._cc(e0["code"], V=V, centre=centre)
-    c32 = torch.tensor(centre, dtype=torch.float32, device=device)
-    u32 = torch.tensor(unit, dtype=torch.float32, device=device)
-    for start in range(0, len(items), chunk):
-        sub = items[start : start + chunk]
-        M = len(sub)
-        raw_all = np.concatenate([hx._raw(tn, "streams").view("<u4") for _, tn in sub])
-        s_all = torch.stack([hx._fp16(tn, "s_row") for _, tn in sub], dim=0).to(device).float().unsqueeze(-1)
-        if cc.pm.is_split:
-            st = split_streams_to_states(raw_all, cc, M * N, K, sub[0][1], device=device)
-        else:
-            st = streams_to_states(raw_all, L, kS, V, M * N, K, device=device)
-        q = untile(cc.qbytes_cpu(st)).reshape(M, N, K)
-        Wr = ((q.float() - c32) * u32) * s_all
-        del st, q, s_all
-        yield sub, Wr
-        del Wr
-
-
-def _decode_packed_batch(
-    hx: HxFile,
-    items: list[tuple[int, str]],
-    *,
-    device: torch.device,
-    chunk: int = 32,
-):
-    """Yield ``(e, tname, Wr)`` for packed experts sharing ``(code, N, K, V, centre, unit)`` decoded in GPU batches."""
-    for sub, Wr in _decode_packed_batch_tensors(hx, items, device=device, chunk=chunk):
-        for idx, (e_idx, tn) in enumerate(sub):
-            yield e_idx, tn, Wr[idx]
-
-
-def _unrotate_weight_batch(
-    Wr_batch: torch.Tensor,
-    *,
-    rot_in: int,
-    signs_in: torch.Tensor | None,
-    rot_out: int,
-    signs_out: torch.Tensor | None,
-) -> torch.Tensor:
-    """Batched FP64 ``V^T Wr U`` for ``[M, N, K]`` experts sharing ``(rot_in, rot_out)``."""
-    M, N, K = int(Wr_batch.shape[0]), int(Wr_batch.shape[1]), int(Wr_batch.shape[2])
-    dev = Wr_batch.device
-    X = Wr_batch.double()
-    if rot_in > 1 and signs_in is not None:
-        H_in = hadamard_matrix(rot_in, dev, torch.float64)
-        X = (X.reshape(M, N, K // rot_in, rot_in) @ H_in).reshape(M, N, K) * signs_in.to(dtype=torch.float64).unsqueeze(1)
-    if rot_out > 1 and signs_out is not None:
-        H_out = hadamard_matrix(rot_out, dev, torch.float64)
-        Xt = X.transpose(-2, -1)
-        Xt = (Xt.reshape(M, K, N // rot_out, rot_out) @ H_out).reshape(M, K, N) * signs_out.to(dtype=torch.float64).unsqueeze(1)
-        X = Xt.transpose(-2, -1)
-    return X.to(Wr_batch.dtype)
-
-
-def _apply_hx_layer(
-    arch,
-    layer,
-    layer_idx: int,
-    hx: HxFile,
-    lin_names: dict,
-    *,
-    activation: str = "a8",
-    skipped_tables: list[str] | None = None,
-) -> tuple[int, int]:
-    """Overwrite quantized weights in decoder ``layer`` from ``hx``.
-
-    Under ``activation="a8"`` (FORMAT.md §9.2), rotated packed/plain8 matrices (``rot_in > 1``)
-    are loaded in their input-rotated basis ``W_c`` (with exact BF16 ``hi/lo`` split when running
-    in BF16) and paired with per-token rotated INT8 activation quantization.
-    Returns ``(tensors_applied, a8_matrices_bound)``.
-    """
-    params = dict(layer.named_parameters())
-    modules = dict(layer.named_modules())
-    inv_local, renames = build_ckpt_local_inv(arch.st if hasattr(arch, "st") else None)
-    use_a8 = activation == "a8"
-    applied = 0
-    a8_bound = 0
-    u_dense_cache: dict[tuple[str, int, str], RHT] = {}
-
-    for (li, short_name), tname in sorted(lin_names.items()):
-        if li != layer_idx:
-            continue
-        if hx.entry(tname).get("role") == "table":
-            # Host-side n-gram tables (PLE / Engram) are gathered on host via ple_cache, not layer parameters
-            if skipped_tables is not None and tname not in skipped_tables:
-                skipped_tables.append(tname)
-            continue
-        candidates = candidate_param_keys(short_name, inv_local, renames)
-        target_key = next((c for c in candidates if c in params), None)
-        if target_key is None:
-            raise EvalError(
-                f"Layer {layer_idx}: quantized tensor {tname!r} (short={short_name!r}) "
-                f"does not match any parameter on {type(layer).__name__}"
-            )
-        p = params[target_key]
-        mod_path = target_key[: -len(".weight")] if target_key.endswith(".weight") else target_key
-        mod = modules.get(mod_path)
-        u_in: RHT | None = None
-        if use_a8:
-            ent_lin = hx.entry(tname)
-            if ent_lin["kind"] in MATRIX_KINDS and int(ent_lin.get("rot_in", 1)) > 1:
-                rot_in_lin = int(ent_lin["rot_in"])
-                dkey = (str(ent_lin["sign_in"]), rot_in_lin, str(p.device))
-                u_in = u_dense_cache.get(dkey)
-                if u_in is None:
-                    u_in = RHT.from_signs(hx.signs(ent_lin["sign_in"]), rot_in_lin, device=p.device)
-                    u_dense_cache[dkey] = u_in
-        if u_in is not None and type(mod) is nn.Linear:
-            w = _weight_in_rotated(hx, tname)
-            if tuple(w.shape) != tuple(p.shape):
-                raise EvalError(
-                    f"Layer {layer_idx}: shape mismatch for {tname!r}: FITQ {tuple(w.shape)} != model {tuple(p.shape)}"
-                )
-            w_hi = w.to(device=p.device, dtype=p.dtype)
-            w_lo = (w.to(device=p.device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16) if p.dtype == torch.bfloat16 else None
-            p.data.copy_(w_hi)
-            _bind_a8_linear(mod, u_in, w_lo=w_lo)
-            a8_bound += 1
-        else:
-            w = hx.weight(tname)
-            if tuple(w.shape) != tuple(p.shape):
-                raise EvalError(
-                    f"Layer {layer_idx}: shape mismatch for {tname!r}: FITQ {tuple(w.shape)} != model {tuple(p.shape)}"
-                )
-            p.data.copy_(w.to(device=p.device, dtype=p.dtype))
-            if u_in is not None and isinstance(mod, nn.Module):
-                _attach_a8_input_hook(mod, u_in)
-                a8_bound += 1
-        applied += 1
-
-    ex_map = hx._experts.get(layer_idx)
-    if ex_map is not None:
-        ex_mod = arch.experts(layer)
-        if ex_mod is None:
-            raise EvalError(f"Layer {layer_idx}: FITQ file contains routed experts but model layer has none")
-        E = len(ex_map)
-        p_gu = ex_mod.gate_up_proj
-        p_dn = ex_mod.down_proj
-        # When experts are CPU-offloaded (--offload-experts), p_gu/p_dn live on CPU while hidden_states run on arch.dev.
-        # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) on the execution device, not p_all.device!
-        raw_exec_dev = getattr(arch, "dev", None)
-        exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else p_gu.device
-        gu_lo = torch.zeros_like(p_gu.data) if (use_a8 and p_gu.dtype == torch.bfloat16) else None
-        dn_lo = torch.zeros_like(p_dn.data) if (use_a8 and p_dn.dtype == torch.bfloat16) else None
-        u_gu_list: list[RHT | None] = [None] * E
-        u_dn_list: list[RHT | None] = [None] * E
-        u_cache: dict[tuple[str, int, str], RHT] = {}
-        u_id_cache: dict[tuple[int, str], RHT] = {}
-        gu_keys: set[tuple[str, int, str] | None] = set()
-        any_ex_a8 = False
-
-        def _get_u_id(k_dim: int, dev_: torch.device) -> RHT:
-            id_key = (k_dim, str(dev_))
-            u0 = u_id_cache.get(id_key)
-            if u0 is None:
-                u0 = rht_from_signs(k_dim, 1, None, dev_)
-                u_id_cache[id_key] = u0
-            return u0
-
-        def _get_u_in(ent_: dict, dev_: torch.device) -> tuple[tuple[str, int, str], RHT]:
-            rot_in_ = int(ent_["rot_in"])
-            ckey_ = (str(ent_["sign_in"]), rot_in_, str(dev_))
-            u_obj_ = u_cache.get(ckey_)
-            if u_obj_ is None:
-                u_obj_ = RHT.from_signs(hx.signs(ent_["sign_in"]), rot_in_, device=dev_)
-                u_cache[ckey_] = u_obj_
-            return ckey_, u_obj_
-
-        def _store_expert(
-            e_idx: int,
-            kind_: str,
-            w_e: torch.Tensor,
-            p_all: torch.nn.Parameter,
-            lo_all: torch.Tensor | None,
-            is_a8_ex: bool,
-        ) -> None:
-            nonlocal applied
-            if tuple(w_e.shape) != tuple(p_all.shape[1:]):
-                raise EvalError(
-                    f"Layer {layer_idx}: expert {e_idx} {kind_} shape mismatch: "
-                    f"FITQ {tuple(w_e.shape)} != model {tuple(p_all.shape[1:])}"
-                )
-            w_hi_e = w_e.to(device=p_all.device, dtype=p_all.dtype)
-            p_all.data[e_idx].copy_(w_hi_e)
-            if lo_all is not None and is_a8_ex:
-                lo_all[e_idx].copy_(
-                    (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
-                )
-            applied += 1
-
-        for kind, p_all, lo_all, u_list, is_gu in (
-            ("gate_up", p_gu, gu_lo, u_gu_list, True),
-            ("down", p_dn, dn_lo, u_dn_list, False),
-        ):
-            packed_groups: dict[tuple, list[tuple[int, str]]] = {}
-            other_items: list[tuple[int, str]] = []
-            for e in range(E):
-                tn = ex_map[e][kind]
-                ent = hx.entry(tn)
-                N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
-                if p_all.device.type == "cuda" and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
-                    gkey = (
-                        str(ent["code"]), N_e, K_e, int(ent["V"]), float(ent["centre"]), float(ent["unit"]),
-                        int(ent.get("rot_in", 1)), int(ent.get("rot_out", 1)),
-                    )
-                    packed_groups.setdefault(gkey, []).append((e, tn))
-                else:
-                    other_items.append((e, tn))
-
-            def _finish_expert(e_i: int, ent_i: dict, w_e: torch.Tensor, is_a8_ex: bool, ckey=None, u_obj=None) -> None:
-                nonlocal any_ex_a8, a8_bound
-                if is_a8_ex:
-                    u_list[e_i] = u_obj
-                    if is_gu:
-                        gu_keys.add(ckey)
-                    any_ex_a8 = True
-                    a8_bound += 1
-                elif is_gu:
-                    gu_keys.add(None)
-                _store_expert(e_i, kind, w_e, p_all, lo_all, is_a8_ex)
-
-            for gkey, items in packed_groups.items():
-                N_g, K_g, rot_in_g, rot_out_g = gkey[1], gkey[2], gkey[6], gkey[7]
-                is_a8_g = bool(use_a8 and rot_in_g > 1)
-                if (N_g, K_g) != tuple(p_all.shape[1:]):
-                    raise EvalError(
-                        f"Layer {layer_idx}: expert {items[0][0]} {kind} shape mismatch: "
-                        f"FITQ {(N_g, K_g)} != model {tuple(p_all.shape[1:])}"
-                    )
-                for sub, Wr_b in _decode_packed_batch_tensors(hx, items, device=p_all.device):
-                    if rot_out_g > 1:
-                        neg_out_b = torch.stack([unpack_signs(hx._raw(tn, "out_signs"), N_g, tn) for _, tn in sub], dim=0)
-                        signs_out_b = (1.0 - 2.0 * neg_out_b.to(torch.float32)).to(p_all.device)
-                    else:
-                        signs_out_b = None
-                    if not is_a8_g and rot_in_g > 1:
-                        signs_in_b = torch.stack([_get_u_in(hx.entry(tn), p_all.device)[1].signs for _, tn in sub], dim=0)
-                    else:
-                        signs_in_b = None
-                    W_b = _unrotate_weight_batch(
-                        Wr_b, rot_in=rot_in_g, signs_in=signs_in_b, rot_out=rot_out_g, signs_out=signs_out_b,
-                    )
-                    w_hi_b = W_b.to(device=p_all.device, dtype=p_all.dtype)
-                    w_lo_b = (
-                        (W_b.to(device=p_all.device, dtype=torch.float32) - w_hi_b.float()).to(torch.bfloat16)
-                        if (lo_all is not None and is_a8_g) else None
-                    )
-                    e_idxs = [e for e, _ in sub]
-                    contiguous_e = len(e_idxs) > 0 and e_idxs == list(range(e_idxs[0], e_idxs[0] + len(e_idxs)))
-                    if contiguous_e:
-                        e0_c, e1_c = e_idxs[0], e_idxs[0] + len(e_idxs)
-                        p_all.data[e0_c:e1_c].copy_(w_hi_b)
-                        if w_lo_b is not None and lo_all is not None:
-                            lo_all[e0_c:e1_c].copy_(w_lo_b)
-                    else:
-                        for b_i, e_i in enumerate(e_idxs):
-                            p_all.data[e_i].copy_(w_hi_b[b_i])
-                            if w_lo_b is not None and lo_all is not None:
-                                lo_all[e_i].copy_(w_lo_b[b_i])
-                    for e_i, tn in sub:
-                        if is_a8_g:
-                            ckey, u_obj = _get_u_in(hx.entry(tn), exec_dev)
-                            u_list[e_i] = u_obj
-                            if is_gu:
-                                gu_keys.add(ckey)
-                            any_ex_a8 = True
-                            a8_bound += 1
-                        elif is_gu:
-                            gu_keys.add(None)
-                        applied += 1
-                    del W_b, w_hi_b, w_lo_b, signs_in_b, signs_out_b
-
-            for e, tn in other_items:
-                ent = hx.entry(tn)
-                if use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1:
-                    ckey, u_obj = _get_u_in(ent, exec_dev)
-                    _finish_expert(e, ent, _weight_in_rotated(hx, tn), True, ckey, u_obj)
-                else:
-                    _finish_expert(e, ent, hx.weight(tn), False)
-
-        if use_a8 and any_ex_a8:
-            only_key = next(iter(gu_keys)) if len(gu_keys) == 1 else None
-            shared_u_gu = u_cache[only_key] if only_key is not None else None
-            _bind_a8_experts(ex_mod, u_gu_list, u_dn_list, shared_u_gu, gu_lo=gu_lo, dn_lo=dn_lo)
-
-    return applied, a8_bound
 
 
 def _run_batched_embed(
@@ -2008,128 +1671,6 @@ def evaluate_checkpoint(
         warn_fn=_warn,
         t0=t0,
     )
-
-
-def format_eval_report(r: dict) -> str:
-    m = r["metrics"]
-    act = str(r.get("activation_route", "a16")).upper()
-    a8_n = int(r.get("a8_matrices", 0))
-    act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
-    score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
-    unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))
-    scored_n = int(r.get("scored_tokens", r.get("tokens_evaluated", 0)))
-    valid_n = int(r.get("total_valid_tokens", scored_n))
-    doc_mode = "unpacked single-doc" if unpacked else "pre-packed"
-    passes = r.get("text", {}).get("passes")
-    if isinstance(passes, list) and len(passes) >= 2:
-        pass_desc = " + ".join(f"{int(p['rows'])}x{int(p['seq_len'])}" for p in passes)
-        text_summary = f"{r['text']['rows']} rows ({pass_desc}), {doc_mode}"
-    else:
-        text_summary = f"{r['text']['rows']} rows x {r['text']['seq_len']} tok, {doc_mode}"
-    lines = [
-        "FITQ Held-Out Evaluation Report",
-        "=" * 72,
-        f"  Original model:     {r['orig_model']}",
-        f"  Quantized model:    {r['quant_model']}",
-        f"  Evaluation text:    {r['text']['source']} ({text_summary})",
-        f"  Token scoring:      mode={score_mode}, scored={scored_n:,} / {valid_n:,} valid predictions",
-        f"  Activation route:   {act_str}",
-        f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
-        "-" * 72,
-        f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
-    ]
-    if "kl_macro_mean" in m:
-        doc_n, eff_n = m.get("doc_count", r.get("text", {}).get("rows")), m.get("eff_n")
-        doc_s = (
-            f"  (docs={int(doc_n)}, eff_n={eff_n:.1f})" if isinstance(doc_n, (int, float)) and isinstance(eff_n, (int, float))
-            else (f"  (docs={int(doc_n)})" if isinstance(doc_n, (int, float)) else "")
-        )
-        lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
-    if "rev_kl_mean" in m:
-        parts = [
-            f"{lbl}={m[k]:{fmt}}"
-            for k, lbl, fmt in (("rev_kl_macro_mean", "macro", ".6f"), ("rev_kl_p95", "p95", ".4f"), ("rev_kl_max", "max", ".4f"))
-            if isinstance(m.get(k), (int, float))
-        ]
-        lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok" + (f"  ({', '.join(parts)})" if parts else ""))
-    tn = r.get("teacher_noise_floor")
-    if isinstance(tn, dict):
-        rv = tn.get("quant_to_floor_kl_ratio")
-        ratio_s = f", quant/floor={rv:.2f}x" if isinstance(rv, (int, float)) else ""
-        lines.append(
-            f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
-            f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
-            f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
-        )
-    if "row_kl_median" in m and "row_kl_max" in m:
-        lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
-    lines.extend([
-        f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
-        f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",
-        f"  Perplexity:         {m['ppl_quant']:.3f} vs. {m['ppl_orig']:.3f} orig  ({m['delta_ppl']:+.3f} / {m['rel_delta_ppl_pct']:+.2f}%)",
-    ])
-    if by_domain := r.get("by_domain"):
-        tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
-        has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
-        fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
-        lines.extend([
-            "-" * 72, "  By Domain:",
-            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
-        ])
-        low_domains: list[str] = []
-        for cat, dm in by_domain.items():
-            hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
-            kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
-            rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
-            fl_col = ""
-            if has_tn_dom:
-                td = tn_dom.get(cat)  # type: ignore[union-attr]
-                fl_s = (
-                    (f"{td['kl_mean']:.4f} ({td['quant_to_floor_kl_ratio']:.1f}x)" if isinstance(td.get("quant_to_floor_kl_ratio"), (int, float)) else f"{td['kl_mean']:.4f}")
-                    if isinstance(td, dict) else "-"
-                )
-                fl_col = f" {fl_s:>14s}"
-            lines.append(
-                f"  {cat:<13s} {int(dm.get('doc_count', dm.get('rows', 0))):>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
-                f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
-            )
-            if dm.get("low_sample_warning"):
-                low_domains.append(cat)
-        if low_domains:
-            lines.append(f"  Note: low token count (<{LOW_DOMAIN_TOKENS:,} tok) in domain(s): {', '.join(low_domains)} (increase --rows for tighter per-domain confidence).")
-        if isinstance(dom_mac := r.get("domain_macro"), dict):
-            for m_key, m_lbl in (("all_domains", "domains"), ("domains_2k", "2K domains, excl. long_context")):
-                if isinstance(dm_i := dom_mac.get(m_key), dict):
-                    rkl_s = f", RevKL={dm_i['rev_kl_mean']:.5f}" if isinstance(dm_i.get("rev_kl_mean"), (int, float)) else ""
-                    lines.append(
-                        f"  Equal-domain macro ({dm_i['domain_count']} {m_lbl}): KL={dm_i['kl_mean']:.5f} (item={dm_i['kl_macro_mean']:.5f}){rkl_s}, Top-1={dm_i['top1_match'] * 100:.2f}%"
-                    )
-    if by_sub_domain := r.get("by_sub_domain"):
-        lines.extend([
-            "-" * 72, "  By Sub-Domain:",
-            f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'EffN':>5s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'KL p99':>8s} {'Top-1':>7s} {'HC flips':>19s}",
-        ])
-        for sd, sm in by_sub_domain.items():
-            hc_s = f"{sm['hc_flip_rate'] * 100:.3f}% ({sm['hc_flips']}, >={float(sm.get('hc_threshold', DEFAULT_HC_THRESHOLD)):.1f})"
-            lines.append(
-                f"  {sd:<22s} {str(sm.get('domain', '-')):<12s} {int(sm.get('doc_count', sm.get('rows', 0))):>4d} "
-                f"{float(sm.get('eff_n', 0.0)):>5.1f} {int(sm.get('scored_tokens', sm.get('tokens_evaluated', 0))):>8,d} "
-                f"{sm['kl_mean']:>9.5f} {sm['kl_macro_mean']:>9.5f} {sm['kl_p99']:>8.4f} {sm['top1_match'] * 100:>6.2f}% {hc_s:>19s}"
-            )
-    if by_pos := r.get("by_position"):
-        lines.extend([
-            "-" * 72, "  By Position Bucket:",
-            f"  {'Positions':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}",
-        ])
-        for label, pm in by_pos.items():
-            hc_s = f"{pm['hc_flip_rate'] * 100:.3f}% ({pm['hc_flips']})"
-            lines.append(f"  {label:<16s} {pm['tokens_evaluated']:>9,d} {pm['kl_mean']:>10.6f} {pm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {pm['rel_delta_ppl_pct']:>+7.2f}%")
-    lines.append("=" * 72)
-    if r.get("in_sample_warning"):
-        lines.append("  WARNING: evaluation text SHA-256 matches calibration text (in-sample, not held-out).")
-    for w in r.get("warnings") or ():
-        lines.append(f"  WARNING: {w}")
-    return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:

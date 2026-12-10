@@ -31,8 +31,10 @@ from fitq.text.ingest import (
     parse_text_specs,
     resolve_pad_token_id as _resolve_pad_token_id,
 )
+from fitq.text.schema import DEFAULT_HC_THRESHOLD
 
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
+LOW_DOMAIN_TOKENS = 8192
 
 
 class EvalError(ValueError):
@@ -623,3 +625,125 @@ def _check_calib_overlap(
             except Exception:
                 pass
     return False
+
+
+def format_eval_report(r: dict) -> str:
+    m = r["metrics"]
+    act = str(r.get("activation_route", "a16")).upper()
+    a8_n = int(r.get("a8_matrices", 0))
+    act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
+    score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
+    unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))
+    scored_n = int(r.get("scored_tokens", r.get("tokens_evaluated", 0)))
+    valid_n = int(r.get("total_valid_tokens", scored_n))
+    doc_mode = "unpacked single-doc" if unpacked else "pre-packed"
+    passes = r.get("text", {}).get("passes")
+    if isinstance(passes, list) and len(passes) >= 2:
+        pass_desc = " + ".join(f"{int(p['rows'])}x{int(p['seq_len'])}" for p in passes)
+        text_summary = f"{r['text']['rows']} rows ({pass_desc}), {doc_mode}"
+    else:
+        text_summary = f"{r['text']['rows']} rows x {r['text']['seq_len']} tok, {doc_mode}"
+    lines = [
+        "FITQ Held-Out Evaluation Report",
+        "=" * 72,
+        f"  Original model:     {r['orig_model']}",
+        f"  Quantized model:    {r['quant_model']}",
+        f"  Evaluation text:    {r['text']['source']} ({text_summary})",
+        f"  Token scoring:      mode={score_mode}, scored={scored_n:,} / {valid_n:,} valid predictions",
+        f"  Activation route:   {act_str}",
+        f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
+        "-" * 72,
+        f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
+    ]
+    if "kl_macro_mean" in m:
+        doc_n, eff_n = m.get("doc_count", r.get("text", {}).get("rows")), m.get("eff_n")
+        doc_s = (
+            f"  (docs={int(doc_n)}, eff_n={eff_n:.1f})" if isinstance(doc_n, (int, float)) and isinstance(eff_n, (int, float))
+            else (f"  (docs={int(doc_n)})" if isinstance(doc_n, (int, float)) else "")
+        )
+        lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
+    if "rev_kl_mean" in m:
+        parts = [
+            f"{lbl}={m[k]:{fmt}}"
+            for k, lbl, fmt in (("rev_kl_macro_mean", "macro", ".6f"), ("rev_kl_p95", "p95", ".4f"), ("rev_kl_max", "max", ".4f"))
+            if isinstance(m.get(k), (int, float))
+        ]
+        lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok" + (f"  ({', '.join(parts)})" if parts else ""))
+    tn = r.get("teacher_noise_floor")
+    if isinstance(tn, dict):
+        rv = tn.get("quant_to_floor_kl_ratio")
+        ratio_s = f", quant/floor={rv:.2f}x" if isinstance(rv, (int, float)) else ""
+        lines.append(
+            f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
+            f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
+            f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
+        )
+    if "row_kl_median" in m and "row_kl_max" in m:
+        lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
+    lines.extend([
+        f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
+        f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",
+        f"  Perplexity:         {m['ppl_quant']:.3f} vs. {m['ppl_orig']:.3f} orig  ({m['delta_ppl']:+.3f} / {m['rel_delta_ppl_pct']:+.2f}%)",
+    ])
+    if by_domain := r.get("by_domain"):
+        tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
+        has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
+        fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
+        lines.extend([
+            "-" * 72, "  By Domain:",
+            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
+        ])
+        low_domains: list[str] = []
+        for cat, dm in by_domain.items():
+            hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
+            kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
+            rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
+            fl_col = ""
+            if has_tn_dom:
+                td = tn_dom.get(cat)  # type: ignore[union-attr]
+                fl_s = (
+                    (f"{td['kl_mean']:.4f} ({td['quant_to_floor_kl_ratio']:.1f}x)" if isinstance(td.get("quant_to_floor_kl_ratio"), (int, float)) else f"{td['kl_mean']:.4f}")
+                    if isinstance(td, dict) else "-"
+                )
+                fl_col = f" {fl_s:>14s}"
+            lines.append(
+                f"  {cat:<13s} {int(dm.get('doc_count', dm.get('rows', 0))):>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
+                f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
+            )
+            if dm.get("low_sample_warning"):
+                low_domains.append(cat)
+        if low_domains:
+            lines.append(f"  Note: low token count (<{LOW_DOMAIN_TOKENS:,} tok) in domain(s): {', '.join(low_domains)} (increase --rows for tighter per-domain confidence).")
+        if isinstance(dom_mac := r.get("domain_macro"), dict):
+            for m_key, m_lbl in (("all_domains", "domains"), ("domains_2k", "2K domains, excl. long_context")):
+                if isinstance(dm_i := dom_mac.get(m_key), dict):
+                    rkl_s = f", RevKL={dm_i['rev_kl_mean']:.5f}" if isinstance(dm_i.get("rev_kl_mean"), (int, float)) else ""
+                    lines.append(
+                        f"  Equal-domain macro ({dm_i['domain_count']} {m_lbl}): KL={dm_i['kl_mean']:.5f} (item={dm_i['kl_macro_mean']:.5f}){rkl_s}, Top-1={dm_i['top1_match'] * 100:.2f}%"
+                    )
+    if by_sub_domain := r.get("by_sub_domain"):
+        lines.extend([
+            "-" * 72, "  By Sub-Domain:",
+            f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'EffN':>5s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'KL p99':>8s} {'Top-1':>7s} {'HC flips':>19s}",
+        ])
+        for sd, sm in by_sub_domain.items():
+            hc_s = f"{sm['hc_flip_rate'] * 100:.3f}% ({sm['hc_flips']}, >={float(sm.get('hc_threshold', DEFAULT_HC_THRESHOLD)):.1f})"
+            lines.append(
+                f"  {sd:<22s} {str(sm.get('domain', '-')):<12s} {int(sm.get('doc_count', sm.get('rows', 0))):>4d} "
+                f"{float(sm.get('eff_n', 0.0)):>5.1f} {int(sm.get('scored_tokens', sm.get('tokens_evaluated', 0))):>8,d} "
+                f"{sm['kl_mean']:>9.5f} {sm['kl_macro_mean']:>9.5f} {sm['kl_p99']:>8.4f} {sm['top1_match'] * 100:>6.2f}% {hc_s:>19s}"
+            )
+    if by_pos := r.get("by_position"):
+        lines.extend([
+            "-" * 72, "  By Position Bucket:",
+            f"  {'Positions':<16s} {'Tokens':>9s} {'KL mean':>10s} {'Top-1':>8s} {'HC flips':>14s} {'dPPL':>8s}",
+        ])
+        for label, pm in by_pos.items():
+            hc_s = f"{pm['hc_flip_rate'] * 100:.3f}% ({pm['hc_flips']})"
+            lines.append(f"  {label:<16s} {pm['tokens_evaluated']:>9,d} {pm['kl_mean']:>10.6f} {pm['top1_match'] * 100:>7.2f}% {hc_s:>14s} {pm['rel_delta_ppl_pct']:>+7.2f}%")
+    lines.append("=" * 72)
+    if r.get("in_sample_warning"):
+        lines.append("  WARNING: evaluation text SHA-256 matches calibration text (in-sample, not held-out).")
+    for w in r.get("warnings") or ():
+        lines.append(f"  WARNING: {w}")
+    return "\n".join(lines)
