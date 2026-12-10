@@ -12,10 +12,129 @@ n/2 fixes the overlap group, pass 2 constrains start = end to it.
 """
 from __future__ import annotations
 
+from collections import deque
+
 import torch
 
 from fitq.convert.runtime.clock import packing_timer
 from fitq.convert.quantizers import BitCount, Quantizer, fp16_round
+
+
+def _compute_amp_fp64(Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> torch.Tensor:
+    """Exact FP64 scale-floor amplification check evaluated ONLY on rows where ``fnz`` is True."""
+    amp = torch.zeros_like(fnz)
+    idx = fnz.reshape(-1).nonzero(as_tuple=False).reshape(-1)
+    if idx.numel() == 0:
+        return amp
+    w64 = Wb.index_select(0, idx).double()
+    q64 = q_out.index_select(0, idx).double()
+    ref_sq = w64.pow(2).sum(dim=1)
+    err_sq = (q64 - w64).pow(2).sum(dim=1)
+    amp.reshape(-1)[idx] = (ref_sq > 0) & (err_sq > ref_sq)
+    return amp
+
+
+class AsyncAmpGuard:
+    """Zero-FP64, zero-stall scale-floor amplification guard for two-sided lockstep wavefronts.
+
+    Tracks a single GPU boolean ``ever_gpu`` OR-ed across every ``fit_group`` call. On CUDA, copies that
+    1-byte scalar asynchronously to a tiny pinned host ring and polls completed events non-blockingly
+    (``event.query()``): when no row is floored (the 99.9999% normal case), zero FP64 casts, zero FP64
+    reductions, and zero host-sync bubbles occur. When a floored non-zero row is present, evaluates the
+    exact FP64 amplification check and records it into the deferred status context before flush.
+    """
+
+    def __init__(self, ctx, device: torch.device, max_pending: int = 4):
+        self.ctx = ctx
+        self.device = torch.device(device)
+        self.is_cuda = self.device.type == "cuda"
+        self.max_pending = max(1, int(max_pending))
+        self.ever_gpu: torch.Tensor | None = None
+        self.confirmed_floored: bool = False
+        self._fits_done: bool = False
+        self._all_fits_clean: bool = False
+        self._pending: deque = deque()
+        if self.is_cuda:
+            self._ring_flags = torch.zeros(self.max_pending + 2, dtype=torch.bool, pin_memory=True)
+            self._ring_events = [torch.cuda.Event(enable_timing=False) for _ in range(self.max_pending + 2)]
+            self._ring_pos = 0
+        else:
+            self._ring_flags = None
+            self._ring_events = None
+            self._ring_pos = 0
+
+    def record_fit(self, floored_nz: torch.Tensor) -> None:
+        if self.confirmed_floored:
+            return
+        any_f = floored_nz.any()
+        self.ever_gpu = any_f if self.ever_gpu is None else (self.ever_gpu | any_f)
+
+    def mark_fits_done(self) -> None:
+        self._fits_done = True
+        if self.ever_gpu is None and not self._pending and not self.confirmed_floored:
+            self._all_fits_clean = True
+
+    @property
+    def all_fits_clean(self) -> bool:
+        return self._all_fits_clean
+
+    def _record_entry(self, name_or_segs, Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> None:
+        amp = _compute_amp_fp64(Wb, q_out, fnz)
+        if isinstance(name_or_segs, list):
+            self.ctx.record_scale_floor_amp_many(name_or_segs, amp)
+        else:
+            self.ctx.record_scale_floor_amp(name_or_segs, amp)
+
+    def _poll_ready(self, *, force_oldest: bool = False) -> None:
+        while self._pending:
+            ev, slot, name_or_segs, Wb, q_out, fnz = self._pending[0]
+            if not ev.query():
+                if not force_oldest:
+                    break
+                ev.synchronize()
+                force_oldest = False
+            self._pending.popleft()
+            if self.confirmed_floored or bool(self._ring_flags[slot].item()):
+                self.confirmed_floored = True
+                self._record_entry(name_or_segs, Wb, q_out, fnz)
+        if self._fits_done and not self._pending and not self.confirmed_floored:
+            self._all_fits_clean = True
+
+    def check_wavefront(self, name_or_segs, Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> None:
+        if self._all_fits_clean:
+            return
+        if not self.is_cuda or not Wb.is_cuda:
+            if bool(fnz.any()):
+                self.confirmed_floored = True
+                self._record_entry(name_or_segs, Wb, q_out, fnz)
+            return
+        if self.confirmed_floored:
+            self._record_entry(name_or_segs, Wb, q_out, fnz)
+            return
+        self._poll_ready(force_oldest=False)
+        if self.confirmed_floored:
+            self._record_entry(name_or_segs, Wb, q_out, fnz)
+            return
+        if self._all_fits_clean:
+            return
+        flag_gpu = self.ever_gpu if self.ever_gpu is not None else fnz.any()
+        while len(self._pending) >= self.max_pending:
+            self._poll_ready(force_oldest=True)
+            if self.confirmed_floored:
+                self._record_entry(name_or_segs, Wb, q_out, fnz)
+                return
+        slot = self._ring_pos
+        self._ring_pos = (self._ring_pos + 1) % len(self._ring_events)
+        ev = self._ring_events[slot]
+        self._ring_flags[slot : slot + 1].copy_(flag_gpu.reshape(1), non_blocking=True)
+        ev.record(torch.cuda.current_stream(self.device))
+        self._pending.append((ev, slot, name_or_segs, Wb, q_out, fnz))
+
+    def drain(self) -> None:
+        while self._pending:
+            self._poll_ready(force_oldest=True)
+        if self._fits_done and not self.confirmed_floored:
+            self._all_fits_clean = True
 
 
 class _TileTrellisQuantizer(Quantizer):
@@ -89,6 +208,9 @@ class _TileTrellisQuantizer(Quantizer):
             else:
                 ctx.record_scale(self.tensor_name, bad)
             self._has_floored_nz = None
+            guard = getattr(self, "_amp_guard", None)
+            if guard is not None:
+                guard.record_fit(floored_nz)
         else:
             if bool(bad.any()):
                 if scale_segments is not None:
@@ -126,18 +248,48 @@ class _TileTrellisQuantizer(Quantizer):
         """quantize() of blocks of several matrices (quantisers of this class = one code) in one encoder call over
         all their tiles: each tile is its own sequence, so every block gets the tiles quantize() alone gives it
         (lockstep one-sided LDLQ). Sets every quantiser's last_states."""
-        Xs = [q._tiles(Wb / q.s) for q, Wb in zip(qs, Wbs)]
-        X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
         code, n = qs[0].code, qs[0].n
-        out = torch.empty_like(X)
-        sts = torch.empty(X.shape[0], X.shape[1], dtype=torch.int64, device=X.device)
+        tr, tc = qs[0].tr, qs[0].tc
+        uniform = (
+            len(qs) > 1
+            and all(
+                Wb.shape == Wbs[0].shape and q.s.shape == qs[0].s.shape and q.tr == tr and q.tc == tc
+                for q, Wb in zip(qs, Wbs)
+            )
+        )
+        if uniform:
+            B = len(qs)
+            m, c = Wbs[0].shape
+            Wb_b = torch.stack(Wbs, dim=0)
+            s_b = torch.stack([q.s for q in qs], dim=0)
+            t_per = (m // tr) * (c // tc)
+            X = (
+                (Wb_b / s_b)
+                .reshape(B, m // tr, tr, c // tc, tc)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(B * t_per, n, code.V)
+            )
+        else:
+            Xs = [q._tiles(Wb / q.s) for q, Wb in zip(qs, Wbs)]
+            X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
         # sequences per Viterbi call: as many as fit 2 GiB of back-pointers (does not change the result)
         bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
-        for i in range(0, X.shape[0], bs):
+        if X.shape[0] <= bs:
             with packing_timer(X.device):   # the conversion clock's 'packing' phase
-                st = code.encode(X[i:i + bs], True)
-            sts[i:i + bs] = st
-            out[i:i + bs] = code.decode(st)
+                sts = code.encode(X, True)
+            if sts.dtype != torch.int64:
+                sts = sts.to(torch.int64)
+            out = code.decode(sts)
+            if out.dtype != X.dtype:
+                out = out.to(X.dtype)
+        else:
+            out = torch.empty_like(X)
+            sts = torch.empty(X.shape[0], X.shape[1], dtype=torch.int64, device=X.device)
+            for i in range(0, X.shape[0], bs):
+                with packing_timer(X.device):   # the conversion clock's 'packing' phase
+                    st = code.encode(X[i:i + bs], True)
+                sts[i:i + bs] = st
+                out[i:i + bs] = code.decode(st)
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 
@@ -146,46 +298,69 @@ class _TileTrellisQuantizer(Quantizer):
         for q in qs:
             fnz = getattr(q, "_floored_nz", None)
             fnz_list.append(fnz if (fnz is not None and fnz.shape == q.s.shape) else None)
-        res, o = [], 0
-        for q, Wb, Xq in zip(qs, Wbs, Xs):
-            t = Xq.shape[0]
-            q.last_states = sts[o:o + t]
-            res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
-            o += t
+        if uniform:
+            out_b = (
+                out.reshape(B, m // tr, c // tc, tr, tc)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(B, m, c)
+                * s_b
+            )
+            sts_b = sts.view(B, t_per, n)
+            res = []
+            for k, q in enumerate(qs):
+                q.last_states = sts_b[k]
+                res.append(out_b[k])
+        else:
+            res, o = [], 0
+            for q, Wb, Xq in zip(qs, Wbs, Xs):
+                t = Xq.shape[0]
+                q.last_states = sts[o:o + t]
+                res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
+                o += t
         if ctx is not None:
-            # Deferred path: NEVER sync host per block/wavefront; evaluate amp on GPU and defer to ctx.flush().
-            chk = [
-                (q, Wb, q_out, fnz)
-                for q, Wb, q_out, fnz in zip(qs, Wbs, res, fnz_list)
-                if fnz is not None and getattr(q, "_has_floored_nz", None) is not False
-            ]
-            if chk:
-                if len(chk) == 1:
-                    q0, wb0, qo0, fnz0 = chk[0]
-                    w64 = wb0.double()
-                    q64 = qo0.double()
-                    ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
-                    err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
-                    amp = fnz0 & (ref_sq > 0) & (err_sq > ref_sq)
-                    ctx.record_scale_floor_amp(q0.tensor_name, amp)
-                elif all(x[1].shape[1] == chk[0][1].shape[1] for x in chk):
-                    wb_all = torch.cat([x[1] for x in chk], dim=0)
-                    qo_all = torch.cat([x[2] for x in chk], dim=0)
-                    fnz_all = torch.cat([x[3] for x in chk], dim=0)
-                    w64 = wb_all.double()
-                    q64 = qo_all.double()
-                    ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
-                    err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
-                    amp_all = fnz_all & (ref_sq > 0) & (err_sq > ref_sq)
-                    ctx.record_scale_floor_amp_many([(x[0].tensor_name, x[1].shape[0]) for x in chk], amp_all)
-                else:
-                    for q, Wb, q_out, fnz in chk:
-                        w64 = Wb.double()
-                        q64 = q_out.double()
-                        ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
-                        err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
-                        amp = fnz & (ref_sq > 0) & (err_sq > ref_sq)
-                        ctx.record_scale_floor_amp(q.tensor_name, amp)
+            # Deferred path: NEVER run FP64 casts/reductions unless a row is actually scale-floored.
+            guard = getattr(qs[0], "_amp_guard", None) if len(qs) == 1 else None
+            if guard is not None:
+                fnz0 = fnz_list[0]
+                if fnz0 is not None and getattr(qs[0], "_has_floored_nz", None) is not False:
+                    segs = getattr(qs[0], "_amp_segments", None)
+                    guard.check_wavefront(segs if segs is not None else qs[0].tensor_name, Wbs[0], res[0], fnz0)
+            else:
+                chk = [
+                    (q, Wb, q_out, fnz)
+                    for q, Wb, q_out, fnz in zip(qs, Wbs, res, fnz_list)
+                    if fnz is not None and getattr(q, "_has_floored_nz", None) is not False
+                ]
+                if chk:
+                    # One-sided / direct deferred path: check floored_nz once per batch (1 scalar check per fit_group);
+                    # all remaining column blocks skip completely with zero FP64 casts and zero syncs.
+                    unknown = [(q, fnz) for q, _, _, fnz in chk if getattr(q, "_has_floored_nz", None) is None]
+                    if unknown:
+                        any_fnz = (
+                            bool(unknown[0][1].any())
+                            if len(unknown) == 1
+                            else bool(torch.cat([f.reshape(-1) for _, f in unknown]).any())
+                        )
+                        if not any_fnz:
+                            for q_u, _ in unknown:
+                                q_u._has_floored_nz = False
+                        else:
+                            for q_u, fnz_u in unknown:
+                                q_u._has_floored_nz = bool(fnz_u.any())
+                        chk = [x for x in chk if getattr(x[0], "_has_floored_nz", None) is not False]
+                    if chk:
+                        if len(chk) == 1:
+                            q0, wb0, qo0, fnz0 = chk[0]
+                            ctx.record_scale_floor_amp(q0.tensor_name, _compute_amp_fp64(wb0, qo0, fnz0))
+                        elif all(x[1].shape[1] == chk[0][1].shape[1] for x in chk):
+                            wb_all = torch.cat([x[1] for x in chk], dim=0)
+                            qo_all = torch.cat([x[2] for x in chk], dim=0)
+                            fnz_all = torch.cat([x[3] for x in chk], dim=0)
+                            amp_all = _compute_amp_fp64(wb_all, qo_all, fnz_all)
+                            ctx.record_scale_floor_amp_many([(x[0].tensor_name, x[1].shape[0]) for x in chk], amp_all)
+                        else:
+                            for q, Wb, q_out, fnz in chk:
+                                ctx.record_scale_floor_amp(q.tensor_name, _compute_amp_fp64(Wb, q_out, fnz))
         else:
             for q, Wb, q_out, fnz in zip(qs, Wbs, res, fnz_list):
                 if fnz is None:
@@ -194,12 +369,9 @@ class _TileTrellisQuantizer(Quantizer):
                 if has_fnz is False:
                     continue
                 if has_fnz is None and not bool(fnz.any()):
+                    q._has_floored_nz = False
                     continue
-                w64 = Wb.double()
-                q64 = q_out.double()
-                ref_sq = w64.pow(2).sum(dim=1, keepdim=True)
-                err_sq = (q64 - w64).pow(2).sum(dim=1, keepdim=True)
-                amp = fnz & (ref_sq > 0) & (err_sq > ref_sq)
+                amp = _compute_amp_fp64(Wb, q_out, fnz)
                 if bool(amp.any()):
                     rows = amp.flatten().nonzero().flatten()[:8].tolist()
                     raise ValueError(

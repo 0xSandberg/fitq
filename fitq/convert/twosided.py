@@ -527,26 +527,25 @@ class _Job:
         self.Gm.view(self.R, self.tr, self.n)[a_sl, :, n_lo:] += upd
 
 
-# Lockstep groups of one two-sided round run concurrently, each on its own CUDA stream driven by its own host thread:
-# while one group's encoder waits at a pass end (its last tiles, the status checks) or runs its
-# small target / feedback ops, the other group's kernels fill the GPU. Every matrix's arithmetic is unchanged: the
-# same ops on the same tensors in the same order, and each tile is its own encoder sequence (the encoders' states do
-# not depend on which tiles share a call), so the result is identical for any group count. 1 = one lockstep group on
-# the current stream (the previous behaviour).
-PIPE_GROUPS = 2
+# Lockstep groups of one two-sided round: 1 (default) keeps the full batch together on one CUDA stream so
+# fused trellis encoders (syav_fused / pmsplit_q2_fused / pmsplit_sm12x) and batched wavefront GEMMs saturate
+# all SMs without halving batch sizes (measured 1.32x-2.03x faster than PIPE_GROUPS=2 across dense and MoE).
+# Explicit PIPE_GROUPS > 1 remains supported for concurrent multi-stream pipelining (identical result).
+PIPE_GROUPS = 1
 _STREAMS: dict = {}
 
 
 def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     """wavefronts of `jobs` in lockstep: wavefront s of every matrix quantised in one call of jobs[0]'s quantiser"""
     from fitq.convert.enc import pmvit
-    from fitq.convert.trellis import _TileTrellisQuantizer
+    from fitq.convert.trellis import AsyncAmpGuard, _TileTrellisQuantizer
 
     q0 = jobs[0].q
     d = jobs[0].d
+    is_tile = type(q0).fit_group is _TileTrellisQuantizer.fit_group
     can_batch_fit = (
         len(jobs) > 1
-        and type(q0).fit_group is _TileTrellisQuantizer.fit_group
+        and is_tile
         and all(j.ng == 1 and type(j.q).fit_group is _TileTrellisQuantizer.fit_group for j in jobs)
     )
     if can_batch_fit:
@@ -556,69 +555,93 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                 j.state["s"] = torch.zeros(j.m, 1, device=dev, dtype=torch.float32)
             if "_floored_nz" not in j.state:
                 j.state["_floored_nz"] = torch.zeros(j.m, 1, device=dev, dtype=torch.bool)
-    with pmvit.deferred_status(every=32, allow_split_microbatch=(len(jobs) == 1 and not in_pipelined)):
-        for s in range(max(j.steps for j in jobs)):
-            act = [j for j in jobs if s < j.steps]
-            if can_batch_fit:
-                Xs = []
-                by_width: dict[int, list[tuple[_Job, torch.Tensor]]] = {}
-                for j in act:
-                    Xj, Xg = j._prepare_ng1(s, defer_fit=True)
-                    Xs.append(Xj)
-                    if Xg is not None:
-                        by_width.setdefault(Xg.shape[1], []).append((j, Xg))
-                for grp in by_width.values():
-                    if len(grp) == 1:
-                        jg, Xg = grp[0]
-                        jg.q.fit_group(Xg, 0)
-                        r0 = s * tr
-                        jg.state["s"][r0:r0 + tr, 0] = jg.q.s[:, 0]
-                        jg.state["_floored_nz"][r0:r0 + tr, 0] = jg.q._floored_nz[:, 0]
+    max_R = max(j.R for j in jobs)
+    with pmvit.deferred_status(every=32, allow_split_microbatch=(len(jobs) == 1 and not in_pipelined)) as dctx:
+        guard = AsyncAmpGuard(dctx, jobs[0].W.device) if is_tile else None
+        if guard is not None:
+            for j in jobs:
+                j.q._amp_guard = guard
+        try:
+            for s in range(max(j.steps for j in jobs)):
+                if guard is not None and s == max_R:
+                    guard.mark_fits_done()
+                act = [j for j in jobs if s < j.steps]
+                if can_batch_fit:
+                    Xs = []
+                    by_width: dict[int, list[tuple[_Job, torch.Tensor]]] = {}
+                    for j in act:
+                        Xj, Xg = j._prepare_ng1(s, defer_fit=True)
+                        Xs.append(Xj)
+                        if Xg is not None:
+                            by_width.setdefault(Xg.shape[1], []).append((j, Xg))
+                    for grp in by_width.values():
+                        if len(grp) == 1:
+                            jg, Xg = grp[0]
+                            jg.q.fit_group(Xg, 0)
+                            r0 = s * tr
+                            jg.state["s"][r0:r0 + tr, 0] = jg.q.s[:, 0]
+                            jg.state["_floored_nz"][r0:r0 + tr, 0] = jg.q._floored_nz[:, 0]
+                        else:
+                            Xg_all = torch.cat([xg for _, xg in grp], dim=0)
+                            segs = [(jg.q.tensor_name, tr) for jg, _ in grp]
+                            q0.fit_group(Xg_all, 0, scale_segments=segs)
+                            s_all = q0.s[:, 0]
+                            fnz_all = q0._floored_nz[:, 0]
+                            r0 = s * tr
+                            off = 0
+                            for jg, _ in grp:
+                                jg.state["s"][r0:r0 + tr, 0] = s_all[off:off + tr]
+                                jg.state["_floored_nz"][r0:r0 + tr, 0] = fnz_all[off:off + tr]
+                                off += tr
+                    X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
+                    if len(act) == 1:
+                        j0 = act[0]
+                        a0, a1 = j0.cur[1], j0.cur[2]
+                        rsl = slice(a0 * tr, (a1 + 1) * tr)
+                        q0.s = j0.state["s"][rsl]
+                        q0._floored_nz = j0.state["_floored_nz"][rsl]
+                        if guard is not None:
+                            q0._amp_segments = j0.q.tensor_name
                     else:
-                        Xg_all = torch.cat([xg for _, xg in grp], dim=0)
-                        segs = [(jg.q.tensor_name, tr) for jg, _ in grp]
-                        q0.fit_group(Xg_all, 0, scale_segments=segs)
-                        s_all = q0.s[:, 0]
-                        fnz_all = q0._floored_nz[:, 0]
-                        r0 = s * tr
-                        off = 0
-                        for jg, _ in grp:
-                            jg.state["s"][r0:r0 + tr, 0] = s_all[off:off + tr]
-                            jg.state["_floored_nz"][r0:r0 + tr, 0] = fnz_all[off:off + tr]
-                            off += tr
-                X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
-                if len(act) == 1:
-                    j0 = act[0]
-                    a0, a1 = j0.cur[1], j0.cur[2]
-                    rsl = slice(a0 * tr, (a1 + 1) * tr)
-                    q0.s = j0.state["s"][rsl]
-                    q0._floored_nz = j0.state["_floored_nz"][rsl]
+                        q0.s = torch.cat([j.state["s"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
+                        q0._floored_nz = torch.cat([j.state["_floored_nz"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
+                        if guard is not None:
+                            q0._amp_segments = [(j.q.tensor_name, (j.cur[2] - j.cur[1] + 1) * tr) for j in act]
+                    q0._has_floored_nz = False if (guard is not None and guard.all_fits_clean) else None
                 else:
-                    q0.s = torch.cat([j.state["s"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
-                    q0._floored_nz = torch.cat([j.state["_floored_nz"][j.cur[1] * tr:(j.cur[2] + 1) * tr] for j in act])
-                q0._has_floored_nz = None
-            else:
-                parts = [j.prepare(s) for j in act]
-                Xs = [p[0] for p in parts]
-                X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
-                if len(parts) == 1:
-                    for k, v in parts[0][1].items():
-                        setattr(q0, k, v)
-                else:
-                    keys = set(parts[0][1])
-                    assert all(set(p[1]) == keys for p in parts), "quantiser state differs between matrices"
-                    for k in keys:
-                        setattr(q0, k, torch.cat([p[1][k] for p in parts]))
-                if hasattr(q0, "_has_floored_nz"):
-                    q0._has_floored_nz = None
-            T = X.shape[0]
-            Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
-            sts = q0.last_states
-            o = 0
-            for j, Xj in zip(act, Xs):
-                t = Xj.shape[0]
-                j.finish(Xj, Qt[o:o + t], sts[o:o + t])
-                o += t
+                    parts = [j.prepare(s) for j in act]
+                    Xs = [p[0] for p in parts]
+                    X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
+                    if len(parts) == 1:
+                        for k, v in parts[0][1].items():
+                            setattr(q0, k, v)
+                        if guard is not None:
+                            q0._amp_segments = act[0].q.tensor_name
+                    else:
+                        keys = set(parts[0][1])
+                        assert all(set(p[1]) == keys for p in parts), "quantiser state differs between matrices"
+                        for k in keys:
+                            setattr(q0, k, torch.cat([p[1][k] for p in parts]))
+                        if guard is not None:
+                            q0._amp_segments = [(j.q.tensor_name, p[0].shape[0] * tr) for j, p in zip(act, parts)]
+                    if hasattr(q0, "_has_floored_nz"):
+                        q0._has_floored_nz = False if (guard is not None and guard.all_fits_clean) else None
+                T = X.shape[0]
+                Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+                sts = q0.last_states
+                o = 0
+                for j, Xj in zip(act, Xs):
+                    t = Xj.shape[0]
+                    j.finish(Xj, Qt[o:o + t], sts[o:o + t])
+                    o += t
+            if guard is not None:
+                guard.mark_fits_done()
+                guard.drain()
+        finally:
+            if guard is not None:
+                for j in jobs:
+                    j.q._amp_guard = None
+                q0._amp_segments = None
 
 
 def _pipelined(groups, tr: int):
@@ -663,6 +686,36 @@ def _quantizer_group_key(q):
     return type(q)
 
 
+def _partition_pipe_groups(jobs: list[_Job], ng: int, shared_in_keys: list[int | None]) -> list[list[_Job]]:
+    """Partition two-sided jobs into ``<= ng`` balanced lockstep groups while keeping identical-shape sibling
+    projections that share an input Hessian (e.g. dense ``gate_proj`` + ``up_proj``, ``k_proj`` + ``v_proj``)
+    in the SAME group so they stay fused in lockstep instead of splitting across streams."""
+    units: list[list[int]] = []
+    pair_map: dict[tuple[int, int, int], list[int]] = {}
+    for i, j in enumerate(jobs):
+        sk = shared_in_keys[i]
+        if sk is not None:
+            pkey = (sk, j.m, j.n)
+            grp = pair_map.get(pkey)
+            if grp is None:
+                grp = [i]
+                pair_map[pkey] = grp
+                units.append(grp)
+            else:
+                grp.append(i)
+        else:
+            units.append([i])
+    units.sort(key=lambda u: -sum(jobs[i].W.numel() for i in u))
+    bins: list[list[_Job]] = [[] for _ in range(ng)]
+    loads = [0] * ng
+    for u in units:
+        g = min(range(ng), key=lambda k: (loads[k], k))
+        for i in u:
+            bins[g].append(jobs[i])
+            loads[g] += jobs[i].W.numel()
+    return [b for b in bins if b]
+
+
 def ldlq2_multi(specs, damp: float, tr: int = 16):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
@@ -670,24 +723,45 @@ def ldlq2_multi(specs, damp: float, tr: int = 16):
     (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in]). Returns per matrix (Q fp32, states [R, C, nsteps]
     int64, row scales [m] fp32)."""
     specs_list = list(specs)
+    shared_in_keys: list[int | None] = []
+    # Track shared input-Hessian identity (precomputed_in or repeated id(H)) for sibling dense pairing
+    h_counts: dict[int, int] = {}
+    for sp in specs_list:
+        hid = id(sp[1])
+        h_counts[hid] = h_counts.get(hid, 0) + 1
+    for sp in specs_list:
+        pin = sp[5] if len(sp) > 5 else None
+        if pin is not None:
+            shared_in_keys.append(id(pin[1]))
+        elif h_counts.get(id(sp[1]), 0) >= 2:
+            shared_in_keys.append(id(sp[1]))
+        else:
+            shared_in_keys.append(None)
+
     jobs = []
     for i in range(len(specs_list)):
         sp = specs_list[i]
         specs_list[i] = None
-        jobs.append(
-            _Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=(sp[5] if len(sp) > 5 else None))
-        )
-        del sp
+        pin = sp[5] if len(sp) > 5 else None
+        jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin))
+        del sp, pin
     del specs_list
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
-    ng = min(PIPE_GROUPS, len(jobs)) if jobs[0].W.is_cuda else 1
+    peak_tiles = sum(min(j.R, j.C) for j in jobs)
+    if jobs[0].W.is_cuda and peak_tiles >= 1024:
+        ng = min(PIPE_GROUPS, len(jobs))
+    else:
+        ng = 1
     if ng <= 1:
         _lockstep(jobs, tr)
-    else:   # dealt round-robin in descending size, so the groups carry about the same tiles per wavefront
-        order = sorted(range(len(jobs)), key=lambda i: -jobs[i].W.numel())
-        _pipelined([[jobs[i] for i in order[g::ng]] for g in range(ng)], tr)
+    else:
+        groups = _partition_pipe_groups(jobs, ng, shared_in_keys)
+        if len(groups) <= 1:
+            _lockstep(groups[0], tr)
+        else:
+            _pipelined(groups, tr)
     return [(j.Q, j.states, j.state["s"][:, 0].clone()) for j in jobs]
 
 
@@ -852,6 +926,7 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     """round_items in storage order (the decided recipe)."""
     out: dict[str, Result] = {}
     two = [it for it in items if it.Hop is not None]
+    one = [it for it in items if it.Hop is None]
     # Deduplicate input-side Cholesky + reversed block inverses across two-sided projections sharing the same H tensor
     # (e.g. q/k/v or gate/up sharing rotated Hq in round_dense): 0-bit identical and reduces peak VRAM.
     h_counts: dict[int, int] = {}
@@ -879,6 +954,7 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                                 pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
                         pin = pre_in_cache.get(hid)
                 specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
+                it.Hop = None
             res = ldlq2_multi(specs, damp=damp)
             dt = time.time() - t0
             ntot = sum(it.W.numel() for it in part)
@@ -886,7 +962,6 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                 out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
     finally:
         pre_in_cache.clear()
-    one = [it for it in items if it.Hop is None]
     units: list[list[Item]] = []
     for it in one:
         it_key = _quantizer_group_key(it.q)

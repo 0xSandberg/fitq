@@ -449,14 +449,33 @@ def restore_layer_stats(state: dict, layers: Path, todo, layers_prefix: str, *, 
 
 
 def pipeline_wait(pending: list, K: int, work, assemble, idle) -> None:
-    """--pipeline K lead: while K captured layers are open (pending = captured, not assembled), work like a card worker
-    on the oldest (work(l) -> True when this process rounded something of it) and assemble it as soon as its parts
-    exist (assemble(l): finish_layer without waiting, removes l from pending once assembled); idle() when there was
-    nothing to take. K = 1 after the last capture: every open layer, oldest first."""
+    """--pipeline K lead: while >= K captured layers are open (pending = captured, not assembled), assemble any
+    completed layer immediately and claim open work on ANY pending layer (oldest first) instead of HOL-blocking on
+    `min(pending)` while another worker finishes its last chunk; call `idle()` only when nothing completed and no
+    pending layer has open work. K = 1 after the last capture drains all open layers."""
     while pending and len(pending) >= K:
-        j = min(pending)
-        while j in pending:
-            did = work(j)
+        progressed = False
+        for j in sorted(pending):
+            if j not in pending:
+                continue
+            before = len(pending)
             assemble(j)
-            if j in pending and not did:
-                idle()
+            if len(pending) < before:
+                progressed = True
+            if len(pending) < K:
+                return
+        for j in sorted(pending):
+            if j not in pending:
+                continue
+            if work(j):
+                progressed = True
+                assemble(j)
+                break
+            before = len(pending)
+            assemble(j)
+            if len(pending) < before:
+                progressed = True
+                if len(pending) < K:
+                    return
+        if pending and len(pending) >= K and not progressed:
+            idle()

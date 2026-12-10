@@ -19,7 +19,14 @@ import torch
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.cli_args import _mtp_ctx
 from fitq.convert.enc import pmvit
-from fitq.convert.layer import assemble_dense_tasks, plan_dense_tasks, round_dense, round_experts, shared_down_hout_from_dense
+from fitq.convert.layer import (
+    assemble_dense_tasks,
+    plan_dense_tasks,
+    plan_expert_tap_chunks,
+    round_dense,
+    round_experts,
+    shared_down_hout_from_dense,
+)
 from fitq.convert.runner import free_cuda_mem
 from fitq.convert.runtime import capshard, prof
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
@@ -671,7 +678,7 @@ class CaptureShardCoordinator:
                 continue
             if box:
                 del box["layer"]
-                free_cuda_mem(torch.device(self.dev))
+                free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
             if got:
                 return True
         return False
@@ -703,7 +710,7 @@ class WorkerCoordinator:
         if self._cache["layer"] is not None:
             self._cache["layer"] = None
             self._cache["layer_idx"] = None
-            free_cuda_mem(torch.device(self.dev))
+            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
 
     def get_layer(self, layer_idx: int):
         if self._cache["layer_idx"] == layer_idx and self._cache["layer"] is not None:
@@ -744,9 +751,14 @@ class WorkerCoordinator:
                 did = True
         if self.arch.moe:
             E = self.st.value(self.arch.tc, "num_experts")
-            taps = [f"t{c0:04d}" for c0 in range(0, E, self.a.tap_chunk)]
-            keys_of = {t: [f"e{e:04d}" for e in range(int(t[1:]), min(E, int(t[1:]) + self.a.tap_chunk), self.a.expert_chunk)]
-                       for t in taps}
+            if l >= 0:
+                pfx_t, ctx_t = self.arch.layer_prefix(l), self.ctx
+            else:
+                _ml, _kp = self.arch.mtp_records
+                pfx_t, ctx_t = self.st.drafting["prefix"] + _kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a)
+            tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
+            taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
+            keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
             open_ = [t for t in taps if is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])]
             calls = None
             if open_:
@@ -792,7 +804,7 @@ class WorkerCoordinator:
                 did = True
         if blk is not None and not (self.a.worker and l >= 0 and blk is self._cache["layer"]):
             del blk, hl
-            free_cuda_mem(torch.device(self.dev))
+            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
 
     def work_dense_shards(self, who: str = "worker", *, only_layer: int | None = None, gate=None) -> bool:
@@ -843,7 +855,7 @@ class WorkerCoordinator:
             finally:
                 if blk is not None and not (self.a.worker and blk is self._cache["layer"]):
                     del blk
-                    free_cuda_mem(torch.device(self.dev))
+                    free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
 
     def run_swap_verify(self) -> None:

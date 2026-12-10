@@ -65,6 +65,7 @@ class Plain8Quantizer(Quantizer):
 
     multi_block = True
     block_cols = 1
+    row_separable = True
     kind = "plain8"
 
     def __init__(self, tensor_name: str = "?"):

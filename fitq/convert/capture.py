@@ -401,6 +401,10 @@ class _SpillState(str, Enum):
     FAILED = "failed"
 
 
+_VERIFIED_SHARDS: dict[tuple[str, str, int, str, str], tuple[int, int, int, int]] = {}
+_VERIFIED_SHARDS_MAX = 16384
+
+
 class SpilledCalls:
     """--capture-spill: the recorded expert calls of one layer as shard files (one torch.save'd call tuple each, the
     same tensors, dtypes and strides the in-memory list holds) in `dir`, in call order. append() writes a shard and
@@ -499,17 +503,28 @@ class SpilledCalls:
     def __iter__(self):
         from fitq.convert.runtime.streamio import read_file
         scratch: list = []
+        dir_key = str(self.dir.resolve())
         for s in self.shards:
             fname = s["file"]
             p = self.dir / fname
+            alg = "blake2b_128" if "blake2b_128" in s else "xxh3_128"
+            cache_key = (dir_key, fname, int(s["bytes"]), alg, str(s.get(alg, "")))
+            st_info = p.stat()
+            stat_sig = (st_info.st_ino, st_info.st_size, st_info.st_mtime_ns, st_info.st_ctime_ns)
+            if _VERIFIED_SHARDS.get(cache_key) == stat_sig:
+                self._verified.add(fname)
+            elif fname in self._verified:
+                self._verified.discard(fname)
             if fname not in self._verified:
                 data = read_file(p, scratch)
-                alg = "blake2b_128" if "blake2b_128" in s else "xxh3_128"
                 if len(data) != s["bytes"] or alg not in s or shard_digest(data, algo=alg) != s[alg]:
                     raise RuntimeError(f"{p}: spilled expert call differs from its index entry (size / {alg})")
                 call = torch.load(io.BytesIO(data), weights_only=False)
                 del data
                 self._verified.add(fname)
+                if len(_VERIFIED_SHARDS) >= _VERIFIED_SHARDS_MAX:
+                    _VERIFIED_SHARDS.clear()
+                _VERIFIED_SHARDS[cache_key] = stat_sig
             else:
                 call = torch.load(p, mmap=True, weights_only=False)
             if _parts(call) != s["parts"]:
