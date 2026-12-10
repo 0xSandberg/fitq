@@ -1231,6 +1231,8 @@ def main(argv=None):
         worker_coord.run_worker_loop(state_p)
         return
 
+    _lead_idle_sec = [0.1]
+
     def lead_work(j: int) -> bool:
         name = f"L{j:03d}"
         ready = (((capd / f"{name}.dshards" / "manifest_00.json").is_file() or (work / "layers" / f"{name}.pt").exists())
@@ -1239,6 +1241,7 @@ def main(argv=None):
                   or (capd / f"{name}.dense.pt").exists() or (work / "layers" / f"{name}.pt").exists()))
         if not ready:
             finish_layer(j, block=True)
+            _lead_idle_sec[0] = 0.1
             return True
         if not lead_gate():
             if j not in deferred_to:
@@ -1248,18 +1251,23 @@ def main(argv=None):
                     f"{a.lead_claim_idle_min:g} min)" + ("" if n else
                     f"; grace: no worker registered since this start, {a.lead_claim_grace_min:g} min"))
             return False
-        return (worker_coord.work_dense_shards(who="lead", only_layer=j, gate=lead_gate) if not arch.moe
-                else worker_coord.work_layer(name, who="lead"))
+        did = (worker_coord.work_dense_shards(who="lead", only_layer=j, gate=lead_gate) if not arch.moe
+               else worker_coord.work_layer(name, who="lead"))
+        if did:
+            _lead_idle_sec[0] = 0.1
+        return did
 
     def lead_idle():
         if a.budget_min and (time.time() - T0) / 60 > a.budget_min:
             log("budget: stopping while waiting for card workers (parts saved, rerun to resume)")
             sys.exit(3)
-        time.sleep(5)
+        time.sleep(_lead_idle_sec[0])
+        _lead_idle_sec[0] = min(1.0, _lead_idle_sec[0] * 2.0)
 
     def lead_assemble(j: int):
         finish_layer(j, block=False)
         if j not in pending:
+            _lead_idle_sec[0] = 0.1
             state["hout"] = hout_state()
             save_state()
             _prune_internal_hout(f"layer{j:03d}.pt", str(j), work / "layers" / f"L{j:03d}.pt", last_of_layer=True)

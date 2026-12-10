@@ -107,6 +107,7 @@ class SharedChunkStore(ChunkStore):
         super().__init__(name, **kwargs)
         self.lead, self.defer = lead, defer
         self.gate = None
+        self._poll_backoff = 0.1
 
     def load(self, key: str):
         if self.lead:
@@ -129,13 +130,15 @@ class SharedChunkStore(ChunkStore):
             return ("done", [])
         st_t = task_status(self.dir / f"{tag}.claim", [self.dir / f"{k}.pt" for k in keys])
         if st_t == TaskStatus.DONE:
+            self._poll_backoff = 0.1
             return ("done", [super(SharedChunkStore, self).load(k) for k in keys])
         if st_t in (TaskStatus.OPEN, TaskStatus.CLAIMED_SELF, TaskStatus.STALE) and self.claim(tag):
+            self._poll_backoff = 0.1
             self.log(f"  {self.dir.name}: chunk {tag} taken over (its card worker stopped)")
             return ("taken_over", None)
         return ("pending", None)
 
-    def wait_tick(self, tag: str, keys: list, poll_sec: float = 5.0, block: bool = False) -> None:
+    def wait_tick(self, tag: str, keys: list, poll_sec: float | None = None, block: bool = False) -> None:
         if not self.lead:
             return
         if self.defer and not block:
@@ -143,11 +146,17 @@ class SharedChunkStore(ChunkStore):
         if self.budget_min and (time.time() - self.t0) / 60 > self.budget_min:
             self.log("budget: stopping while waiting for card workers (parts saved, rerun to resume)")
             sys.exit(3)
-        time.sleep(poll_sec)
+        if poll_sec is None:
+            sec = self._poll_backoff
+            self._poll_backoff = min(1.0, self._poll_backoff * 2.0)
+        else:
+            sec = poll_sec
+        time.sleep(sec)
 
-    def wait(self, tag: str, keys: list, poll_sec: float = 5.0, block: bool = False):
+    def wait(self, tag: str, keys: list, poll_sec: float | None = None, block: bool = False):
         if not self.lead:
             return []
+        self._poll_backoff = 0.1
         while True:
             status, got = self.poll(tag, keys)
             if status == "done":
@@ -848,13 +857,15 @@ class WorkerCoordinator:
     def run_worker_loop(self, state_p: Path) -> None:
         from fitq.convert.ends import work_head_chunks
 
-        idle0, beat_t = None, time.time()
+        idle0, beat_t, idle_sleep = None, time.time(), 0.1
         while True:
             if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
                 idle0 = None
+                idle_sleep = 0.1
                 continue
             if self.work_dense_shards():
                 idle0 = None
+                idle_sleep = 0.1
                 continue
             if (not self.a.record_to and self.head_choice not in ("int8row", "exact")
                     and (self.capd / "HEAD.dshards" / "manifest.json").is_file()):
@@ -863,6 +874,7 @@ class WorkerCoordinator:
                                     self.shared_store_cls("HEAD", lead=False), self.capd / "HEAD.dshards",
                                     self.sig, self.log):
                     idle0 = None
+                    idle_sleep = 0.1
                     continue
             pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
                           if self.capd.exists() and not self.a.record_to else ())
@@ -874,6 +886,7 @@ class WorkerCoordinator:
                 did = self.work_layer(name) or did
             if did:
                 idle0 = None
+                idle_sleep = 0.1
                 continue
             dshards_left = any(
                 int(mp.parent.name[1:].split(".")[0]) in self.todo
@@ -905,4 +918,5 @@ class WorkerCoordinator:
             if self.a.idle_exit_min is not None and (time.time() - idle0) / 60 > self.a.idle_exit_min:
                 self.log(f"worker: idle {self.a.idle_exit_min} min, card released (exit 3)")
                 sys.exit(3)
-            time.sleep(1 if (self.cap_coord.enabled or not self.arch.moe) else 10)
+            time.sleep(idle_sleep)
+            idle_sleep = min(1.0, idle_sleep * 2.0)
