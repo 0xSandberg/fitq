@@ -1,0 +1,661 @@
+diff --git a/fitq/convert/capture.py b/fitq/convert/capture.py
+index 6809eb2..0331994 100644
+--- a/fitq/convert/capture.py
++++ b/fitq/convert/capture.py
+@@ -23,6 +23,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ 
++from fitq.convert.expert_upload import expert_to_device
+ from fitq.convert.runtime.compat import mm_f32
+ 
+ 
+@@ -586,7 +587,7 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
+     w = w_gu if w_gu is not None else ex.gate_up_proj[e]
+     if w.device != x.device:
+         w = w.to(x.device, non_blocking=True)
+-    gu = F.linear(x, w)
++    gu = F.linear(x, expert_to_device(w, x.device))
+     if hasattr(ex, "_apply_gate"):
+         return ex._apply_gate(gu)
+     g, u = gu.chunk(2, -1)
+@@ -632,7 +633,7 @@ class ExpertTap:
+             else:
+                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
+             if E <= max_stage:
+-                self._gu_sub = ex.gate_up_proj[self.ids].to(dev, non_blocking=True)
++                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
+                 self._gu_chunk = E
+             else:
+                 self._gu_chunk = max(1, max_stage)
+diff --git a/fitq/convert/ckpt.py b/fitq/convert/ckpt.py
+index 08d0046..33fe373 100644
+--- a/fitq/convert/ckpt.py
++++ b/fitq/convert/ckpt.py
+@@ -14,6 +14,7 @@ import hashlib
+ import json
+ import os
+ import struct
++import warnings
+ import threading
+ from pathlib import Path
+ 
+@@ -145,6 +146,20 @@ class Checkpoint:
+         t = torch.from_numpy(np.array(self.memmap(name)))
+         return t.view(torch.bfloat16) if dt == "BF16" else t
+ 
++    def mmap_tensor(self, name: str) -> torch.Tensor:
++        """``get()`` for a plain weight without the host copy: a READ-ONLY CPU tensor aliasing the checkpoint
++        file's mapped pages (same bytes, same torch dtype as ``get``; BF16 storage viewed as torch.bfloat16).
++        The caller must treat the result as immutable: it shares memory with the page cache, and a write would
++        fault (the mapping is PROT_READ) or corrupt the file's cached pages. Block-scaled weights: not supported
++        (their shipped bytes are decoded, not mapped; ``get()`` handles them)."""
++        if name in self.blocks:
++            raise TypeError(f"{name}: a block-scaled weight has no plain map (get() decodes it, blockfp() its bytes)")
++        dt = self.dtype(name)
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore")   # torch warns once per process on read-only numpy arrays
++            t = torch.from_numpy(self.memmap(name))
++        return t.view(torch.bfloat16) if dt == "BF16" else t
++
+     raw = get
+ 
+     PIECE = 64 << 20   # bytes per read call of get_many
+diff --git a/fitq/convert/cli_args.py b/fitq/convert/cli_args.py
+index 4304329..612c160 100644
+--- a/fitq/convert/cli_args.py
++++ b/fitq/convert/cli_args.py
+@@ -424,6 +424,12 @@ def parser():
+     p.add_argument("--offload-expert-chunk", type=_positive_int_arg, default=None, metavar="N",
+                    help="experts per GPU transfer chunk when --offload-experts is active (default: auto-sized to "
+                         "<= 4 GiB/chunk, aligned to 16). Execution/memory only: not a recipe or signature input")
++    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
++                   help="how offloaded routed experts are held in host RAM: copy (default, a materialized private "
++                        "copy per process) | mmap (read-only views into the checkpoint's own mapped files: the "
++                        "pages stay shared in the host page cache instead of one private copy per process; the "
++                        "checkpoint's expert layout must be the module's -- supported for code paths qwen35 "
++                        "(and its families) and ergo). Execution/memory only: not a recipe or signature input")
+     return p
+ 
+ 
+diff --git a/fitq/convert/driver.py b/fitq/convert/driver.py
+index 8811065..33e978b 100644
+--- a/fitq/convert/driver.py
++++ b/fitq/convert/driver.py
+@@ -277,6 +277,7 @@ def main(argv=None):
+         settings=st,
+         offload_experts=a.offload_experts,
+         offload_expert_chunk=a.offload_expert_chunk,
++        expert_source=a.expert_source,
+         tap_chunk=a.tap_chunk,
+     )
+     arch.offload_log = log
+@@ -587,7 +588,8 @@ def main(argv=None):
+                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
+                        str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
+                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
+-                       "--device", dev, "--offload-experts", a.offload_experts, "--kl-mask", "auto"] + (
++                       "--device", dev, "--offload-experts", a.offload_experts,
++                       "--expert-source", a.expert_source, "--kl-mask", "auto"] + (
+                        ["--text-dir", str(a.text)] if a.text else []) + (
+                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
+                        ["--model-settings", a.model_settings] if a.model_settings else []) + (
+diff --git a/fitq/convert/expert_upload.py b/fitq/convert/expert_upload.py
+new file mode 100644
+index 0000000..ef3e101
+--- /dev/null
++++ b/fitq/convert/expert_upload.py
+@@ -0,0 +1,24 @@
++"""The single upload path for routed-expert weights (and the tensors derived from
++them) crossing to the compute device.
++
++WHY (proven 2026-12-10; see the project's re-audit note): with --expert-source mmap,
++Ergo's routed experts are transposed VIEWS of the checkpoint's own pages
++(families/ergo.py read_layer). Strides survive list-indexed tap staging AND
++``.to(device)`` (TensorIterator preserve-format), so a transposed-layout weight can
++reach cuBLAS as an op=T GEMM where the copy path supplies op=N: same values,
++different accumulation order, last-bit drift that rounding bakes into different
++weights. ``.contiguous()`` makes every upload byte-identical to the copy path; on an
++already-contiguous tensor it returns ``self`` (no copy, no behavior change).
++``non_blocking`` passes through to ``.to`` (ordering is safe: ``.contiguous()`` runs
++on the same stream after the copy).
++"""
++
++import torch
++
++
++def expert_to_device(w: torch.Tensor, dev, dtype=None, non_blocking: bool = False) -> torch.Tensor:
++    if dtype is not None:
++        w = w.to(dev, dtype, non_blocking=non_blocking)
++    else:
++        w = w.to(dev, non_blocking=non_blocking)
++    return w.contiguous()
+diff --git a/fitq/convert/families/_common.py b/fitq/convert/families/_common.py
+index eda429b..11c1ac2 100644
+--- a/fitq/convert/families/_common.py
++++ b/fitq/convert/families/_common.py
+@@ -15,12 +15,14 @@ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
++from fitq.convert.expert_upload import expert_to_device
+ from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
+ from fitq.convert.runtime.compat import mm_f32
+ 
+ _ROUTER_OK: dict = {}
+ 
+ OFFLOAD_EXPERTS_MODES = ("auto", "always", "never")
++EXPERT_SOURCE_MODES = ("copy", "mmap")
+ DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
+ DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
+ DEFAULT_OFFLOAD_TAP_CHUNK = 64                 # conservative fallback tap_chunk when caller leaves it unset
+@@ -391,8 +393,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
+                 c1 = min(E, c0 + chunk_size)
+                 if offs_all[c0] == offs_all[c1]:
+                     continue
+-                gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+-                dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
++                gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
++                dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                 for e in range(c0, c1):
+                     s0, s1 = offs_all[e], offs_all[e + 1]
+                     if s0 == s1:
+@@ -442,8 +444,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
+             c1 = min(E, c0 + chunk_size)
+             if offs_all[c0] == offs_all[c1]:
+                 continue
+-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
++            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
++            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+             for e in range(c1 - 1, c0 - 1, -1):
+                 s0, s1 = offs_all[e], offs_all[e + 1]
+                 if s0 == s1:
+@@ -532,8 +534,8 @@ def offloaded_experts_forward(
+             s0, s1 = offs_all[c0], offs_all[c1]
+             if s0 == s1:
+                 continue
+-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
++            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
++            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+             tok_c = tok[s0:s1]
+             x_c = hidden_states.index_select(0, tok_c)
+@@ -565,8 +567,8 @@ def offloaded_experts_forward(
+         c1 = min(E, c0 + chunk_size)
+         if offs_all[c0] == offs_all[c1]:
+             continue
+-        gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
+-        dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
++        gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
++        dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+         for e in range(c0, c1):
+             s0, s1 = offs_all[e], offs_all[e + 1]
+             if s0 == s1:
+@@ -633,9 +635,9 @@ def dispatch_grouped_experts(
+         if not c:
+             continue
+         t = tok[a0 : a0 + c]
+-        gu = F.linear(hidden_states[t], ex.gate_up_proj[e])
++        gu = F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))
+         h = apply_expert_gate(ex, gu)
+-        y = F.linear(h, ex.down_proj[e])
++        y = F.linear(h, expert_to_device(ex.down_proj[e], h.device))
+         if post_expert_fn is not None:
+             y = post_expert_fn(y, e)
+             out.index_add_(0, t, y.float() * wts[a0 : a0 + c].float()[:, None])
+@@ -654,15 +656,21 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+ # ----------------------------------------------------------------------------------------------------------------------
+ # Layer tensor I/O, declarative checkpoint transforms, and meta-device materialisation
+ # ----------------------------------------------------------------------------------------------------------------------
+-def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
+-    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``."""
++def read_layer_tensors(ck, prefix: str, names: list[str], pool=None, mmap_names=None) -> dict:
++    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``.
++
++    ``mmap_names``: full checkpoint keys to serve as read-only mmap views (``ck.mmap_tensor``) instead of
++    host copies (--expert-source mmap); the caller vouches that the consumer keeps the checkpoint layout."""
+     from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
+ 
++    mm = set(mmap_names or ())
+     plain_names, blk_items = [], []
+     for k in names:
+         bfp = ck.blockfp(k)
+         if bfp is not None and is_packed_blockfp_source(bfp):
+             blk_items.append((k, bfp))
++        elif k in mm:
++            continue
+         else:
+             plain_names.append(k)
+     got_plain = (
+@@ -670,6 +678,7 @@ def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
+         if (plain_names and pool is not None)
+         else {k: ck.get(k) for k in plain_names}
+     )
++    got_plain.update({k: ck.mmap_tensor(k) for k in mm})
+     if blk_items:
+         if pool is not None and len(blk_items) > 1:
+             got_blk = {k: pk for (k, _), pk in zip(blk_items, pool.map(lambda it: PackedBlockFP.from_block_source(it[1]), blk_items))}
+diff --git a/fitq/convert/families/base.py b/fitq/convert/families/base.py
+index 61415b4..02d37d7 100644
+--- a/fitq/convert/families/base.py
++++ b/fitq/convert/families/base.py
+@@ -20,6 +20,7 @@ from fitq.convert.families._common import (
+     DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
+     DEFAULT_OFFLOAD_HEADROOM_BYTES,
+     DEFAULT_OFFLOAD_TAP_CHUNK,
++    EXPERT_SOURCE_MODES,
+     OFFLOAD_EXPERTS_MODES,
+     _attr,
+     dispatch_grouped_experts,
+@@ -42,6 +43,12 @@ class FamilyAdapter(ABC):
+     read_pool = None
+     offload_experts: str = "auto"
+     offload_expert_chunk: int | None = None
++    expert_source: str = "copy"
++    # read_layer keeps the checkpoint's routed-expert layout (base path: no rename / restack), so
++    # --expert-source mmap can wrap its tensors as read-only views. A read_layer override may also opt in
++    # when it serves the checkpoint layout as strided views (ErgoArch). Overrides that rename / restack /
++    # concatenate (DecoderArch, DeepSeekV41Arch) must set this False (configure_expert_offload refuses mmap).
++    expert_source_mmap_ok: bool = True
+     offload_tap_chunk: int | None = None
+     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
+     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
+@@ -225,6 +232,7 @@ class FamilyAdapter(ABC):
+         mode: str = "auto",
+         chunk_size: int | None = None,
+         *,
++        source: str = "copy",
+         vram_headroom_bytes: int | None = None,
+         chunk_budget_bytes: int | None = None,
+         tap_chunk: int | None = None,
+@@ -236,12 +244,19 @@ class FamilyAdapter(ABC):
+             if isinstance(chunk_size, bool) or int(chunk_size) < 1:
+                 raise ValueError(f"offload_expert_chunk must be a positive integer >= 1, got {chunk_size!r}")
+             chunk_size = int(chunk_size)
++        if source not in EXPERT_SOURCE_MODES:
++            raise ValueError(f"expert_source must be one of {EXPERT_SOURCE_MODES}, got {source!r}")
++        if source == "mmap" and not getattr(self, "expert_source_mmap_ok", False):
++            raise ValueError(f"expert source 'mmap' is not supported for code path {self.CODE_PATH!r}: its read "
++                             f"path does not keep the checkpoint's routed-expert layout (renamed / transposed / "
++                             f"per-expert), so there is nothing to share; use --expert-source copy")
+         if tap_chunk is not None:
+             if isinstance(tap_chunk, bool) or int(tap_chunk) < 0:
+                 raise ValueError(f"tap_chunk must be a non-negative integer >= 0, got {tap_chunk!r}")
+             self.offload_tap_chunk = int(tap_chunk)
+         self.offload_experts = mode
+         self.offload_expert_chunk = chunk_size
++        self.expert_source = source
+         if vram_headroom_bytes is not None:
+             self.offload_vram_headroom_bytes = max(0, int(vram_headroom_bytes))
+         if chunk_budget_bytes is not None:
+@@ -382,8 +397,32 @@ class FamilyAdapter(ABC):
+     def layer_names(self, l: int) -> list[str]:
+         return self.ck.names(self.layer_prefix(l))
+ 
++    def expert_source_names(self, prefix: str = "") -> tuple[str, ...]:
++        """--expert-source mmap: the CHECKPOINT names of the fused routed experts (the model settings'
++        experts.module + gate_up_proj / down_proj). Families whose checkpoint names differ override this (Ergo:
++        feed_forward.up_proj / down_proj)."""
++        module = ((self.st.arch.get("experts") or {}).get("module") or "") if hasattr(self, "st") else ""
++        if not module:
++            return ()
++        return (f"{prefix}{module}.gate_up_proj", f"{prefix}{module}.down_proj")
++
+     def read_layer(self, l: int, pool=None) -> dict:
+-        return read_layer_tensors(self.ck, self.layer_prefix(l), self.layer_names(l), pool=pool)
++        """layer l's tensors (read_layer_tensors). With --expert-source mmap: the routed-expert tensors named
++        by ``expert_source_names`` come back as read-only views into the checkpoint's own mmap instead of host
++        copies (Checkpoint.mmap_tensor; same bytes), so offloaded experts stay page-cache-backed instead of
++        private anon (the layout here is the checkpoint's own, which is what expert_source_mmap_ok vouches for)"""
++        pfx, names = self.layer_prefix(l), self.layer_names(l)
++        if getattr(self, "expert_source", "copy") == "mmap":
++            want = set(self.expert_source_names(pfx))
++            mm_names = {k for k in names if k in want and self.ck.blockfp(k) is None}
++        else:
++            mm_names = set()
++        got = read_layer_tensors(self.ck, pfx, names, pool=pool, mmap_names=mm_names)
++        if getattr(self, "expert_source", "copy") == "mmap":
++            _mb = sum(got[k[len(pfx):]].numel() * got[k[len(pfx):]].element_size() for k in mm_names)
++            _msg = f"expert-source mmap: layer {l}: mapped {len(mm_names)} expert tensors, {_mb / 2**30:.2f} GiB"
++            (getattr(self, "offload_log", None) or (lambda m: print(m, flush=True)))(_msg)
++        return got
+ 
+     @abstractmethod
+     def new_layer(self, l: int) -> nn.Module:
+diff --git a/fitq/convert/families/decoder.py b/fitq/convert/families/decoder.py
+index 3b9fe07..a0f662e 100644
+--- a/fitq/convert/families/decoder.py
++++ b/fitq/convert/families/decoder.py
+@@ -21,6 +21,7 @@ class DecoderArch(FamilyAdapter):
+     """Plain transformers decoder-only text model driven declaratively by ``fitq/format/models/<arch>.json``."""
+ 
+     CODE_PATH = "decoder"
++    expert_source_mmap_ok = False   # read_layer renames / restacks / concatenates the checkpoint's expert tensors
+ 
+     def _load_ends(self) -> None:
+         super()._load_ends()
+diff --git a/fitq/convert/families/deepseek_v41.py b/fitq/convert/families/deepseek_v41.py
+index cb497fe..a4a5661 100644
+--- a/fitq/convert/families/deepseek_v41.py
++++ b/fitq/convert/families/deepseek_v41.py
+@@ -611,6 +611,7 @@ class DeepSeekV41Arch(FamilyAdapter):
+     """DeepSeek-V4.1-Flash streaming adapter (packs 4-stream HC + pre_mix + shared KV/indexer into carry width W)."""
+ 
+     CODE_PATH = "deepseek_v41"
++    expert_source_mmap_ok = False   # read_layer transforms the checkpoint's expert tensors
+     _FP32_PARAMS = FP32_PARAMS = frozenset({
+         "attn.attn_sink", "ffn.gate.bias", "ffn.gate.bias_vl",
+         "hc_attn_fn", "hc_ffn_fn", "hc_attn_base", "hc_ffn_base", "hc_attn_scale", "hc_ffn_scale",
+diff --git a/fitq/convert/families/ergo.py b/fitq/convert/families/ergo.py
+index f10100b..04fabe9 100644
+--- a/fitq/convert/families/ergo.py
++++ b/fitq/convert/families/ergo.py
+@@ -287,10 +287,32 @@ class ErgoArch(FamilyAdapter):
+     def new_layer(self, l: int) -> nn.Module:
+         return ErgoDecoderLayer(self.tc, l)
+ 
++    # read_layer's BF16 routed experts are the checkpoint's own tensors transposed; --expert-source mmap
++    # serves them as strided views of the checkpoint's pages instead of transposed private copies
++    expert_source_mmap_ok = True
++
++    def expert_source_names(self, prefix: str = "") -> tuple[str, ...]:
++        """--expert-source mmap: the CHECKPOINT names of the routed experts (Ergo publishes them as
++        feed_forward.up_proj / down_proj; the module names from experts.module never match them)"""
++        return (f"{prefix}feed_forward.up_proj", f"{prefix}feed_forward.down_proj")
++
+     def read_layer(self, l: int, pool=None) -> dict:
+         from fitq.format.blockfp_gpu import PackedBlockFP
+ 
+-        raw = apply_checkpoint_transforms(super().read_layer(l, pool), self.st, l)
++        pre = super().read_layer(l, pool)
++        # --expert-source mmap: the routed experts arrive as read-only views of the checkpoint's own pages
++        # in checkpoint layout; take them out before the declarative transforms so apply_checkpoint_transforms
++        # never materializes a .contiguous() private copy of them, and serve the module layout as a strided
++        # view (the upload path re-materializes per chunk through expert_to_device, byte-identically).
++        # Block-scaled experts stay PackedBlockFP (isinstance guard): their declared transforms are skipped
++        # (when: non_blockfp) and their layout is handled by the blockfp path, never by mmap.
++        mm_pre = {}
++        if getattr(self, "expert_source", "copy") == "mmap":
++            for k in ("feed_forward.up_proj", "feed_forward.down_proj"):
++                if isinstance(pre.get(k), torch.Tensor):
++                    mm_pre[k] = pre.pop(k).transpose(-2, -1)
++        raw = apply_checkpoint_transforms(pre, self.st, l)
++        raw.update(mm_pre)
+         out: dict = {}
+         for k, t in raw.items():
+             if k == "feed_forward.gate_kernel":
+diff --git a/fitq/convert/families/qwen35.py b/fitq/convert/families/qwen35.py
+index 3f9be5e..b6931f5 100644
+--- a/fitq/convert/families/qwen35.py
++++ b/fitq/convert/families/qwen35.py
+@@ -24,6 +24,10 @@ class Qwen35Arch(DecoderArch):
+     """Qwen3.5 dense / MoE text model (4D mRoPE + ``mtp.*`` multi-token prediction block)."""
+ 
+     CODE_PATH = "qwen35"
++    # 1.0.2 inverts the 1.0.1 hierarchy (Qwen35Arch now SUBCLASSES DecoderArch), so the base
++    # default (True) is shadowed by DecoderArch's False here; PR #20 semantics: the qwen35
++    # checkpoint layout IS the module layout, so mmap stays available for qwen35 and qwen4x
++    expert_source_mmap_ok = True
+ 
+     def layer_kwargs(self, B: int, S: int) -> dict:
+         """Per-layer-type kwargs using Qwen3.5 4D mRoPE position tensor ``[4, B, S]``."""
+diff --git a/fitq/convert/families/registry.py b/fitq/convert/families/registry.py
+index d19de7e..24764a0 100644
+--- a/fitq/convert/families/registry.py
++++ b/fitq/convert/families/registry.py
+@@ -102,6 +102,7 @@ def load_arch(
+     *,
+     offload_experts: str = "auto",
+     offload_expert_chunk: int | None = None,
++    expert_source: str = "copy",
+     tap_chunk: int | None = None,
+ ) -> Any:
+     """Instantiate the model source for ``path`` using ``settings.architecture.code_path``."""
+@@ -121,5 +122,6 @@ def load_arch(
+         mod, cls_name = CODE_PATHS[cp]
+         cls_obj = getattr(importlib.import_module(mod), cls_name)
+     arch = cls_obj(path, device=device, dtype=dtype, settings=st)
+-    arch.configure_expert_offload(mode=offload_experts, chunk_size=offload_expert_chunk, tap_chunk=tap_chunk)
++    arch.configure_expert_offload(mode=offload_experts, chunk_size=offload_expert_chunk, tap_chunk=tap_chunk,
++                                  source=expert_source)
+     return arch
+diff --git a/fitq/convert/hout.py b/fitq/convert/hout.py
+index b942d3a..80898d2 100644
+--- a/fitq/convert/hout.py
++++ b/fitq/convert/hout.py
+@@ -1643,6 +1643,9 @@ def _main_impl(argv=None) -> int:
+     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
+     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
+     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
++    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
++                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views "
++                        "into the checkpoint files, shared page cache)")
+     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
+     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
+     a = p.parse_args(argv)
+@@ -1711,7 +1714,8 @@ def _main_impl(argv=None) -> int:
+         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
+         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
+     arch = load_arch(a.model, a.device, settings=a.model_settings,
+-                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk)
++                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
++                     expert_source=a.expert_source)
+     arch.offload_log = log
+     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
+         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
+diff --git a/fitq/convert/hout_run.py b/fitq/convert/hout_run.py
+index 3ec3cff..12f037c 100644
+--- a/fitq/convert/hout_run.py
++++ b/fitq/convert/hout_run.py
+@@ -43,6 +43,9 @@ def main():
+                    help="within-layer MoE expert CPU offload: auto (default) | always | never")
+     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
+                    help="experts per GPU transfer chunk when --offload-experts is active")
++    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
++                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views "
++                        "into the checkpoint files, shared page cache)")
+     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
+     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
+                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
+@@ -68,6 +71,7 @@ def main():
+         settings=a.model_settings,
+         offload_experts=a.offload_experts,
+         offload_expert_chunk=a.offload_expert_chunk,
++        expert_source=a.expert_source,
+     )
+     ids = torch.load(a.ids, map_location="cpu")
+     text = json.loads(Path(a.text_json).read_text())
+diff --git a/fitq/convert/layer.py b/fitq/convert/layer.py
+index ae6d0bb..5c48555 100644
+--- a/fitq/convert/layer.py
++++ b/fitq/convert/layer.py
+@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
+ 
+ import torch
+ 
++from fitq.convert.expert_upload import expert_to_device
+ from fitq.convert.runtime import prof
+ from fitq.convert.capture import ExpertTap, cover_summary, expert_hessians, shrink_alpha
+ from fitq.format.hadamard import Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
+@@ -1125,9 +1126,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
+                     shared_dn_e = down and use_shared_down and not plain
+                     Ws, Vs, Hps = [], [], []
+                     for p in projs:
+-                        Wp = (ex.down_proj[e] if down else
++                        Wp = expert_to_device((ex.down_proj[e] if down else
+                               (ex.gate_up_proj[e] if not gated else
+-                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))).to(dev, torch.float32)
++                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))), dev, torch.float32)
+                         Vp = ctx.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
+                         if two and (Vp.b <= 0 or Vp.b > BLK or BLK % Vp.b != 0):
+                             raise ValueError(f"expert output rotation block {Vp.b} must divide {BLK} (the experts' output "
+diff --git a/tests/test_expert_source_names.py b/tests/test_expert_source_names.py
+new file mode 100644
+index 0000000..84dc85e
+--- /dev/null
++++ b/tests/test_expert_source_names.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright 2026 Morrowmake
++"""--expert-source mmap: the selected source names must match the checkpoint.
++
++For every registered family with ``expert_source_mmap_ok = True`` the mmap selection
++(the family's ``expert_source_names`` override, else the base default derived from the
++model settings' ``experts.module``) must return a non-empty set of names that intersect
++the family's real checkpoint expert names -- i.e. the ``mm_names`` the layer-staging
++code computes under ``--expert-source mmap`` must be non-empty, never a silent no-op.
++
++Regression (the 0106 no-op): ErgoArch declared ``expert_source_mmap_ok = True`` but
++did not override ``expert_source_names``, so the selection fell back to the module
++names (``feed_forward.experts.*``), which never match Ergo's checkpoint names
++(``feed_forward.up_proj`` / ``feed_forward.down_proj``) -- mmap silently mapped zero
++tensors. This test fails on that tree.
++"""
++from __future__ import annotations
++
++import importlib
++import types
++from pathlib import Path
++
++import pytest
++
++import fitq  # the tree under test -- resolved from sys.path (PYTHONPATH), not from __file__
++from fitq.convert.families.registry import _FAMILY_CLASSES, discover_family_code_paths
++
++# families register lazily: run the production discovery, then import every family
++# module under the tree-under-test's families/ dir (same enumeration as the production
++# loader and test_cross_family_invariants, so a newly added family is picked up)
++discover_family_code_paths()
++FAMILIES_DIR = Path(fitq.__file__).resolve().parent / "convert" / "families"
++for _mod in sorted(p.stem for p in FAMILIES_DIR.glob("*.py") if p.stem != "__init__"):
++    importlib.import_module(f"fitq.convert.families.{_mod}")
++
++# Representative CHECKPOINT expert-name contracts per family code_path, relative to a
++# decoder-layer prefix ``layers.0.``: the expert tensors a real checkpoint of that
++# family publishes, plus a few non-expert keys to keep the intersection honest.
++CHECKPOINT_EXPERT_NAMES = {
++    "qwen35": (
++        "layers.0.mlp.experts.gate_up_proj",
++        "layers.0.mlp.experts.down_proj",
++        "layers.0.mlp.norm.weight",
++        "layers.0.self_attn.q_proj.weight",
++    ),
++    "qwen4x": (
++        "layers.0.mlp.experts.gate_up_proj",
++        "layers.0.mlp.experts.down_proj",
++        "layers.0.mlp.norm.weight",
++        "layers.0.self_attn.q_proj.weight",
++    ),
++    "ergo": (
++        "layers.0.feed_forward.up_proj",
++        "layers.0.feed_forward.down_proj",
++        "layers.0.attention_norm.weight",
++        "layers.0.post_attention_norm.weight",
++    ),
++}
++
++# The experts.module each family's format config uses (feeds the base expert_source_names
++# default when the family does not define its own override).
++EXPERTS_MODULE = {
++    "qwen35": "mlp.experts",
++    "qwen4x": "mlp.experts",
++    "ergo": "feed_forward.experts",
++}
++
++
++@pytest.mark.parametrize("code_path", sorted(_FAMILY_CLASSES))
++def test_mm_names_nonempty_for_mmap_ok_families(code_path):
++    cls = _FAMILY_CLASSES[code_path]
++    if not getattr(cls, "expert_source_mmap_ok", False):
++        pytest.skip(f"{cls.__name__} does not vouch for expert-source mmap")
++    if code_path not in CHECKPOINT_EXPERT_NAMES:
++        # a new mmap_ok family must land its checkpoint contract here with the patch
++        pytest.fail(f"{cls.__name__}: add a CHECKPOINT_EXPERT_NAMES entry for {code_path!r}")
++    ckpt = CHECKPOINT_EXPERT_NAMES[code_path]
++    arch = object.__new__(cls)  # name contracts only; no __init__/config needed
++    # the base expert_source_names default reads the model settings' experts.module
++    arch.st = types.SimpleNamespace(arch={"experts": {"module": EXPERTS_MODULE[code_path]}})
++    sel = tuple(arch.expert_source_names("layers.0."))
++    assert sel, f"{cls.__name__}: --expert-source mmap selection returned no names"
++    mm = {k for k in ckpt if k in set(sel)}
++    assert mm, (
++        f"{cls.__name__}: mmap selection {sel} matches none of the checkpoint expert "
++        f"names {ckpt} -- --expert-source mmap would be a silent no-op"
++    )
++    assert set(sel) <= set(ckpt), (
++        f"{cls.__name__}: mmap selection {sel} is not a subset of the checkpoint names {ckpt}"
++    )
+diff --git a/tests/test_expert_upload_behavior.py b/tests/test_expert_upload_behavior.py
+new file mode 100644
+index 0000000..5bc7541
+--- /dev/null
++++ b/tests/test_expert_upload_behavior.py
+@@ -0,0 +1,66 @@
++"""Behavioral test: routed-expert weight uploads cross devices through
++expert_to_device, which pins a standard (contiguous) layout.
++
++Why: with --expert-source mmap, routed experts can be strided views of the
++checkpoint's pages (ErgoArch read_layer serves transposed bf16 views); strides
++survive list-indexed staging and .to(device), so an unguarded GEMM-facing consumer
++reaches cuBLAS with an op=T weight where the copy path supplies op=N -- same values,
++different accumulation order, last-bit rounding drift (proven 2026-12-10, see the
++PR re-audit note). The helper is the one normalization point; this test pins its
++behavior and its call sites.
++"""
++from pathlib import Path
++
++import torch
++
++import fitq
++from fitq.convert import expert_upload
++
++
++def _src(rel: str) -> str:
++    return (Path(fitq.__file__).parent / "convert" / rel).read_text()
++
++
++def test_helper_layout_and_values():
++    t = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
++    v = t.transpose(-2, -1)                      # strided view, as mmap serves experts
++    assert not v.is_contiguous()
++    w = v[[0, 1]]                                # list-indexed staging keeps strides
++    assert not w.is_contiguous()
++    out = expert_upload.expert_to_device(w, "cpu")
++    assert out.is_contiguous()
++    assert torch.equal(out, w)                   # values equal, layout normalized
++    cont = w.contiguous()
++    assert expert_upload.expert_to_device(cont, "cpu") is cont   # no copy on standard layout
++    up = expert_upload.expert_to_device(w, "cpu", dtype=torch.float64)
++    assert up.dtype == torch.float64 and up.is_contiguous() and torch.equal(up, w.to(torch.float64))
++
++
++def test_upload_call_sites_use_the_helper():
++    cap = _src("capture.py")
++    assert "self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)" in cap
++    assert "gu = F.linear(x, expert_to_device(w, x.device))" in cap        # down_input operand
++    assert "gu = F.linear(x, w)" not in cap
++    common = _src("families/_common.py")
++    assert common.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 4
++    assert common.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 4
++    assert "ex.gate_up_proj[c0:c1].to(dev" not in common
++    assert "ex.down_proj[c0:c1].to(dev" not in common
++    assert "F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))" in common
++    assert "F.linear(h, expert_to_device(ex.down_proj[e], h.device))" in common
++    ergo = _src("families/ergo.py")
++    assert "expert_source_mmap_ok = True" in ergo
++    assert "mm_pre[k] = pre.pop(k).transpose(-2, -1)" in ergo
++    base = _src("families/base.py")
++    assert "expert_source_mmap_ok: bool = True" in base
++    assert 'source == "mmap" and not getattr(self, "expert_source_mmap_ok", False)' in base
++    layer = _src("layer.py")
++    assert "Wp = expert_to_device((ex.down_proj[e] if down else" in layer
++    assert "I:]))), dev, torch.float32)" in layer
++
++
++def test_shared_hout_upload_is_not_guarded():
++    # The Ho upload takes arm-symmetric torch.load input (contiguous, byte-identical
++    # for both expert sources): deliberately NOT routed through the helper.
++    layer = _src("layer.py")
++    assert "Ho_shared_dev = shared_down_hout.to(dev) if use_shared_down else None" in layer
