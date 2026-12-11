@@ -1643,6 +1643,9 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
+    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
+                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views "
+                        "into the checkpoint files, shared page cache)")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     a = p.parse_args(argv)
@@ -1711,7 +1714,8 @@ def _main_impl(argv=None) -> int:
         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
-                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk)
+                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+                     expert_source=a.expert_source)
     arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"

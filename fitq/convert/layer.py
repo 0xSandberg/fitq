@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.runtime import prof
 from fitq.convert.capture import ExpertTap, cover_summary, expert_hessians, shrink_alpha
 from fitq.format.hadamard import Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
@@ -1125,9 +1126,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     shared_dn_e = down and use_shared_down and not plain
                     Ws, Vs, Hps = [], [], []
                     for p in projs:
-                        Wp = (ex.down_proj[e] if down else
+                        Wp = expert_to_device((ex.down_proj[e] if down else
                               (ex.gate_up_proj[e] if not gated else
-                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))).to(dev, torch.float32)
+                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))), dev, torch.float32)
                         Vp = ctx.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
                         if two and (Vp.b <= 0 or Vp.b > BLK or BLK % Vp.b != 0):
                             raise ValueError(f"expert output rotation block {Vp.b} must divide {BLK} (the experts' output "

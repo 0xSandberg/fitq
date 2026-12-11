@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.runtime.compat import mm_f32
 
 
@@ -586,7 +587,7 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
     w = w_gu if w_gu is not None else ex.gate_up_proj[e]
     if w.device != x.device:
         w = w.to(x.device, non_blocking=True)
-    gu = F.linear(x, w)
+    gu = F.linear(x, expert_to_device(w, x.device))
     if hasattr(ex, "_apply_gate"):
         return ex._apply_gate(gu)
     g, u = gu.chunk(2, -1)
@@ -632,7 +633,7 @@ class ExpertTap:
             else:
                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
             if E <= max_stage:
-                self._gu_sub = ex.gate_up_proj[self.ids].to(dev, non_blocking=True)
+                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
                 self._gu_chunk = E
             else:
                 self._gu_chunk = max(1, max_stage)

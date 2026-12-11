@@ -287,10 +287,32 @@ class ErgoArch(FamilyAdapter):
     def new_layer(self, l: int) -> nn.Module:
         return ErgoDecoderLayer(self.tc, l)
 
+    # read_layer's BF16 routed experts are the checkpoint's own tensors transposed; --expert-source mmap
+    # serves them as strided views of the checkpoint's pages instead of transposed private copies
+    expert_source_mmap_ok = True
+
+    def expert_source_names(self, prefix: str = "") -> tuple[str, ...]:
+        """--expert-source mmap: the CHECKPOINT names of the routed experts (Ergo publishes them as
+        feed_forward.up_proj / down_proj; the module names from experts.module never match them)"""
+        return (f"{prefix}feed_forward.up_proj", f"{prefix}feed_forward.down_proj")
+
     def read_layer(self, l: int, pool=None) -> dict:
         from fitq.format.blockfp_gpu import PackedBlockFP
 
-        raw = apply_checkpoint_transforms(super().read_layer(l, pool), self.st, l)
+        pre = super().read_layer(l, pool)
+        # --expert-source mmap: the routed experts arrive as read-only views of the checkpoint's own pages
+        # in checkpoint layout; take them out before the declarative transforms so apply_checkpoint_transforms
+        # never materializes a .contiguous() private copy of them, and serve the module layout as a strided
+        # view (the upload path re-materializes per chunk through expert_to_device, byte-identically).
+        # Block-scaled experts stay PackedBlockFP (isinstance guard): their declared transforms are skipped
+        # (when: non_blockfp) and their layout is handled by the blockfp path, never by mmap.
+        mm_pre = {}
+        if getattr(self, "expert_source", "copy") == "mmap":
+            for k in ("feed_forward.up_proj", "feed_forward.down_proj"):
+                if isinstance(pre.get(k), torch.Tensor):
+                    mm_pre[k] = pre.pop(k).transpose(-2, -1)
+        raw = apply_checkpoint_transforms(pre, self.st, l)
+        raw.update(mm_pre)
         out: dict = {}
         for k, t in raw.items():
             if k == "feed_forward.gate_kernel":

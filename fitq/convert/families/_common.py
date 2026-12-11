@@ -15,12 +15,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.runtime.compat import mm_f32
 
 _ROUTER_OK: dict = {}
 
 OFFLOAD_EXPERTS_MODES = ("auto", "always", "never")
+EXPERT_SOURCE_MODES = ("copy", "mmap")
 DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
 DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
 DEFAULT_OFFLOAD_TAP_CHUNK = 64                 # conservative fallback tap_chunk when caller leaves it unset
@@ -391,8 +393,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                 c1 = min(E, c0 + chunk_size)
                 if offs_all[c0] == offs_all[c1]:
                     continue
-                gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-                dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+                gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
                 for e in range(c0, c1):
                     s0, s1 = offs_all[e], offs_all[e + 1]
                     if s0 == s1:
@@ -442,8 +444,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
             c1 = min(E, c0 + chunk_size)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             for e in range(c1 - 1, c0 - 1, -1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 == s1:
@@ -532,8 +534,8 @@ def offloaded_experts_forward(
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             tok_c = tok[s0:s1]
             x_c = hidden_states.index_select(0, tok_c)
@@ -565,8 +567,8 @@ def offloaded_experts_forward(
         c1 = min(E, c0 + chunk_size)
         if offs_all[c0] == offs_all[c1]:
             continue
-        gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-        dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+        gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+        dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
         for e in range(c0, c1):
             s0, s1 = offs_all[e], offs_all[e + 1]
             if s0 == s1:
@@ -633,9 +635,9 @@ def dispatch_grouped_experts(
         if not c:
             continue
         t = tok[a0 : a0 + c]
-        gu = F.linear(hidden_states[t], ex.gate_up_proj[e])
+        gu = F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))
         h = apply_expert_gate(ex, gu)
-        y = F.linear(h, ex.down_proj[e])
+        y = F.linear(h, expert_to_device(ex.down_proj[e], h.device))
         if post_expert_fn is not None:
             y = post_expert_fn(y, e)
             out.index_add_(0, t, y.float() * wts[a0 : a0 + c].float()[:, None])
@@ -654,15 +656,21 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
 # ----------------------------------------------------------------------------------------------------------------------
 # Layer tensor I/O, declarative checkpoint transforms, and meta-device materialisation
 # ----------------------------------------------------------------------------------------------------------------------
-def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
-    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``."""
+def read_layer_tensors(ck, prefix: str, names: list[str], pool=None, mmap_names=None) -> dict:
+    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``.
+
+    ``mmap_names``: full checkpoint keys to serve as read-only mmap views (``ck.mmap_tensor``) instead of
+    host copies (--expert-source mmap); the caller vouches that the consumer keeps the checkpoint layout."""
     from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
 
+    mm = set(mmap_names or ())
     plain_names, blk_items = [], []
     for k in names:
         bfp = ck.blockfp(k)
         if bfp is not None and is_packed_blockfp_source(bfp):
             blk_items.append((k, bfp))
+        elif k in mm:
+            continue
         else:
             plain_names.append(k)
     got_plain = (
@@ -670,6 +678,7 @@ def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
         if (plain_names and pool is not None)
         else {k: ck.get(k) for k in plain_names}
     )
+    got_plain.update({k: ck.mmap_tensor(k) for k in mm})
     if blk_items:
         if pool is not None and len(blk_items) > 1:
             got_blk = {k: pk for (k, _), pk in zip(blk_items, pool.map(lambda it: PackedBlockFP.from_block_source(it[1]), blk_items))}

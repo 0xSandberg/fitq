@@ -21,6 +21,7 @@ class DecoderArch(FamilyAdapter):
     """Plain transformers decoder-only text model driven declaratively by ``fitq/format/models/<arch>.json``."""
 
     CODE_PATH = "decoder"
+    expert_source_mmap_ok = False   # read_layer renames / restacks / concatenates the checkpoint's expert tensors
 
     def _load_ends(self) -> None:
         super()._load_ends()

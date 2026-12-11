@@ -24,6 +24,10 @@ class Qwen35Arch(DecoderArch):
     """Qwen3.5 dense / MoE text model (4D mRoPE + ``mtp.*`` multi-token prediction block)."""
 
     CODE_PATH = "qwen35"
+    # 1.0.2 inverts the 1.0.1 hierarchy (Qwen35Arch now SUBCLASSES DecoderArch), so the base
+    # default (True) is shadowed by DecoderArch's False here; PR #20 semantics: the qwen35
+    # checkpoint layout IS the module layout, so mmap stays available for qwen35 and qwen4x
+    expert_source_mmap_ok = True
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         """Per-layer-type kwargs using Qwen3.5 4D mRoPE position tensor ``[4, B, S]``."""
