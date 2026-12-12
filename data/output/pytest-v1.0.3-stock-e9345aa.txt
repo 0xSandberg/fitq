@@ -1,0 +1,30 @@
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  ./fitq/convert/families/qwen35.py:38: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `create_recurrent_attention_mask`. Use `cache` instead.
+    masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  .venv/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3_5DecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+tests/test_hout_sens_io_fast.py::test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls
+  .venv/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3_5MoeDecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_expert_offload.py::test_recorder_tap_hout_stats_and_round_experts_bit_exact
+FAILED tests/test_expert_offload.py::test_end_to_end_hout_and_driver_conversion_bit_exact
+2 failed, 78 passed, 1 skipped, 41 warnings in 313.57s (0:05:13)

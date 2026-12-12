@@ -1,0 +1,8 @@
+  .venv/lib/python3.12/site-packages/transformers/modeling_layers.py:124: FutureWarning: `past_key_values` is deprecated and will be removed in version 5.40.0 for `Qwen3_5MoeDecoderLayer.forward`. Use `cache` instead.
+    return forward(self, *args, **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_expert_offload.py::test_recorder_tap_hout_stats_and_round_experts_bit_exact
+FAILED tests/test_expert_offload.py::test_end_to_end_hout_and_driver_conversion_bit_exact
+2 failed, 78 passed, 1 skipped, 48 warnings in 315.47s (0:05:15)

@@ -1,0 +1,17 @@
+fitq source: fitq/budget/auto_sensitivity.py
+mode: --no-gc (refcount only; cyclic GC disabled, _free_mem no-op)
+per build site: builds | builds that ran while an earlier build's expert module was alive | max alive | max alive expert param bytes | build sites the alive modules came from
+
+A  non-looped, no clean cache: fused layer loop
+  :1669  layer            4 |   0 |  0 |      0 | -
+
+B  non-looped, 12 layers, clean cache, --shard 2/3, 2-stream waves: standalone iso + wave loops
+  :1586  wave N          94 |   0 |  0 |      0 | -
+  :1626  iso_layer        3 |   0 |  0 |      0 | -
+
+C  looped/history, clean cache, --shard 0/2, 2-stream waves: iso + wave probe (+ wave propagation) loops
+  :1754  iso_layer        1 |   0 |  0 |      0 | -
+  :1783  wave N probe    11 |   0 |  0 |      0 | -
+  :1811  wave N prop     34 |   0 |  0 |      0 | -
+
+TOTAL: 0/147 layer builds ran while an earlier layer's expert module was still alive
