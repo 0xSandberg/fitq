@@ -53,12 +53,18 @@ CHECKPOINT_EXPERT_NAMES = {
         "model.layers.0.attention_norm.weight",
         "model.layers.0.post_attention_norm.weight",
     ),
+    "hy_v4_flash": (
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "model.layers.0.mlp.experts.down_proj",
+        "model.layers.0.self_attn.q_a_proj.weight",
+    ),
 }
 
 EXPERTS_MODULE = {
     "qwen35": "mlp.experts",
     "qwen4x": "mlp.experts",
     "ergo": "feed_forward.experts",
+    "hy_v4_flash": "mlp.experts",
 }
 
 

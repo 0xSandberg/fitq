@@ -548,10 +548,11 @@ def test_bug4_hadamard_tp_suffixes_and_all_model_jsons_classified():
     unclassified: list[tuple[str, str]] = []
     for jf in json_files:
         doc = json.loads(jf.read_text(encoding="utf-8"))
+        decl_rep = set((doc.get("tp_sharding") or {}).get("replicated") or ())
         for lin_name in (doc.get("linear_roles") or {}):
             is_col = is_tp_col_sharded(f"L0.in.{lin_name}")
             is_row = is_tp_row_sharded(f"L0.out.{lin_name}")
-            is_rep = lin_name in KNOWN_TP_REPLICATED_LINEAR_ROLES
+            is_rep = lin_name in KNOWN_TP_REPLICATED_LINEAR_ROLES or lin_name in decl_rep
             if not (is_col or is_row or is_rep):
                 unclassified.append((jf.name, lin_name))
             # Allowlist entries should not silently duplicate sharded suffixes

@@ -33,7 +33,8 @@ def test_extract_and_write_flips_jsonl_exact_math_and_dual_pass_order(tmp_path: 
     orig = torch.full((4, V), -6.0, dtype=torch.float32)
     orig[0, 3] = 4.0   # p1 > 0.999, top2 = -6.0 -> teacher_margin = 10.0
     orig[1, 5] = 3.5   # p1 > 0.999, no flip
-    orig[2, 2] = 0.2   # low-confidence (< 0.90), flipped -> must NOT be dumped
+    orig[2, :] = 0.0   # uniform low-confidence (~0.08 < 0.90), flipped -> must NOT be dumped
+    orig[2, 2] = 0.2
     orig[3, 7] = 5.0   # p1 > 0.999, flipped
     orig[3, 8] = 1.0   # runner-up -> teacher_margin = 4.0
 
@@ -120,13 +121,13 @@ def test_eval_cli_dump_flips_parity_zero_bit_when_omitted_and_zero_flip_control(
 
     # Exact-copy quant checkpoint -> 0 flips control
     q_exact = tmp_path / "quant_exact"
-    _write_fitq_from_sd(q_exact, orig_dir, sd_sharp)
+    _write_fitq_from_sd(q_exact, orig_dir, sd_sharp, quantize_linears=False)
 
     # Perturbed lm_head quant checkpoint -> guaranteed HC flips
     sd_pert = dict(sd_sharp)
     sd_pert["lm_head.weight"] = -sd_sharp["lm_head.weight"]
     q_pert = tmp_path / "quant_pert"
-    _write_fitq_from_sd(q_pert, orig_dir, sd_pert)
+    _write_fitq_from_sd(q_pert, orig_dir, sd_pert, quantize_linears=False)
 
     # Prepacked text dir with domain + sub-domain metadata
     tdir = tmp_path / "eval_toks"
@@ -229,6 +230,9 @@ def test_shard_payload_roundtrip_merges_flips_in_global_row_order(tmp_path: Path
             r1=r1,
             row_token_sha256=f"sha{k}",
             row_lengths=[pred_len + 1] * n_loc,
+            row_categories=None,
+            row_sub_domains=None,
+            row_sub_langs=None,
         )
         meta = {
             "format": EVAL_SHARD_FORMAT,

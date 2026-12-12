@@ -97,7 +97,7 @@ def test_ingest_propagates_calib_doc_hashes_and_eval_warns_end_to_end(tmp_path: 
     orig_dir = tmp_path / "orig"
     sd, _cfg = _write_tiny_qwen3_ckpt(orig_dir, seed=19)
     q_dir = tmp_path / "quant"
-    _write_fitq_from_sd(q_dir, orig_dir, sd)
+    _write_fitq_from_sd(q_dir, orig_dir, sd, quantize_linears=False)
 
     # 1. Ingest writes calib_doc_hashes into manifest.json
     calib_out = tmp_path / "calib_packed"
