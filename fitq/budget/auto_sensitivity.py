@@ -1602,6 +1602,7 @@ def run_auto_sensitivity(
                                              need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_w, wave_filter=w_spec[l])
                                 del h_cur_run, h_cur_o, h_out_o
                         del layer_mod
+                        attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                     _free_mem(dev)
                     _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)}", l - min_l + 1, n_layers - min_l, f"streams={len(wave_streams)}")
                 wave_eval: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]] = []
@@ -1632,6 +1633,7 @@ def run_auto_sensitivity(
                                          need_iso=True, need_direct_here=[], need_anchor_here=False,
                                          emit_stream=lambda *_a, **_k: None)
                         del h_cur_run, h_cur_cpu, h_out_cpu, layer_mod
+                        attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                     _free_mem(dev)
                     _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
                 for w_idx, w_spec in enumerate(waves):
@@ -1692,6 +1694,7 @@ def run_auto_sensitivity(
                                              need_iso=need_iso, need_direct_here=need_direct_here,
                                              need_anchor_here=need_anchor_here, emit_stream=_emit_fused, wave_filter=wf_l)
                         del h_cur_run, layer_mod
+                        attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                         h_cur_cpu = h_out_cpu
                         del h_out_cpu
                     _free_mem(dev)
@@ -1757,6 +1760,7 @@ def run_auto_sensitivity(
                                      need_iso=True, need_direct_here=[], need_anchor_here=False,
                                      emit_stream=lambda *_a, **_k: None)
                     del layer_mod, y0_by_app
+                    attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                 _free_mem(dev)
                 _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
 
@@ -1788,6 +1792,7 @@ def run_auto_sensitivity(
                                          need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_looped,
                                          wave_filter=w_spec[l])
                         del layer_mod, y0_by_app
+                        attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                     _free_mem(dev)
                     _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)} probe", pos_v + 1, len(w_layers), f"streams={len(wave_streams_l)}")
 
