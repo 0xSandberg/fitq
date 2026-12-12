@@ -740,7 +740,13 @@ class WorkerCoordinator:
             hres = load_dense_task(self.capd / f"{name}.dense.pt")
             if hres is not None:
                 t = time.time()
-                blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
+                build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
+                use_dense_only = build_dense is not None and not self.ctx.up_on
+                if use_dense_only:
+                    self.clear_layer()
+                    blk = build_dense(l)
+                else:
+                    blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
                 try:
                     hl = self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None}
                 except InputError:
@@ -750,6 +756,8 @@ class WorkerCoordinator:
                 with self.clock.phase("rounding"):
                     store.before()
                     dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))
+                if use_dense_only:
+                    blk = None
                 task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
                 atomic_write_json(store.dir / "dense.task.json", task)
                 store.save("dense", dp)

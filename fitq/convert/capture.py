@@ -132,9 +132,18 @@ class HessianHooks:
 
             h = syrk_gram(X)
             if name not in self.H:
-                self.H[name] = torch.zeros_like(h, dtype=torch.float64)
+                acc_dev = (
+                    torch.device("cpu")
+                    if wide_fp64_to_host(h.device, int(h.shape[0]), fp64_matrices=1)
+                    else h.device
+                )
+                self.H[name] = torch.zeros(h.shape, dtype=torch.float64, device=acc_dev)
                 self.n[name] = 0
-            self.H[name].add_(h)
+            if self.H[name].device != h.device:
+                self.H[name].add_(h.to(self.H[name].device))
+            else:
+                self.H[name].add_(h)
+            del h
             self.n[name] += X.shape[0]
 
         return f

@@ -402,7 +402,10 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 Ho = hout[name].to(dev)
                 Hoq = rotate_hessian(Ho, V)
                 del Ho
-                Hop = prepare_hout(Hoq, ctx.damp_out)
+                on_host = is_cuda and Hoq.shape[0] >= 24576
+                if on_host:
+                    log(f"  {unit}: preparing and factoring {Hoq.shape[0]} x {Hoq.shape[1]} output Hessian in host RAM")
+                Hop = prepare_hout(Hoq.cpu() if on_host else Hoq, ctx.damp_out)
                 if ctx.up_on and not slim_vram:
                     hoq_b[name] = Hoq
                 else:
