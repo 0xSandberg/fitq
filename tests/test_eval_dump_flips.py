@@ -157,11 +157,11 @@ def test_eval_cli_dump_flips_parity_zero_bit_when_omitted_and_zero_flip_control(
     )
 
     # Strictly 0-bit identical report metrics with vs without --dump-flips
-    assert rep_with["overall"] == rep_without["overall"]
+    assert rep_with["metrics"] == rep_without["metrics"]
     assert rep_with["by_domain"] == rep_without["by_domain"]
     assert rep_with["per_row"] == rep_without["per_row"]
 
-    n_hc_flips = int(rep_with["overall"]["hc_flips"])
+    n_hc_flips = int(rep_with["metrics"]["hc_flips"])
     assert n_hc_flips > 0, "Perturbed checkpoint must induce > 0 high-confidence flips"
     lines = [ln for ln in flips_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(lines) == n_hc_flips
@@ -183,7 +183,7 @@ def test_eval_cli_dump_flips_parity_zero_bit_when_omitted_and_zero_flip_control(
         activation="a16", device="cpu", dtype="fp32", teacher_noise=False, quiet=True,
         dump_flips=flips_zero,
     )
-    assert rep_zero["overall"]["hc_flips"] == 0
+    assert rep_zero["metrics"]["hc_flips"] == 0
     assert flips_zero.is_file() and flips_zero.read_text(encoding="utf-8") == ""
 
 
@@ -239,6 +239,11 @@ def test_shard_payload_roundtrip_merges_flips_in_global_row_order(tmp_path: Path
             "shard_idx": k,
             "num_shards": 2,
             "plan_signature": "sig",
+            "orig_model": "/orig",
+            "quant_model": "/quant",
+            "activation": "a16",
+            "dtype": "fp32",
+            "score_tokens_mode": "all",
             "in_sample_warning": False,
             "layers_evaluated": 2,
             "tensors_applied": 1,

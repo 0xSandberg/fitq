@@ -2553,8 +2553,14 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     monkeypatch.undo()
 
     # 5. End-to-end 1-GPU vs 2-GPU shard parity preserves kl_mask_mode & kl_mask_summary identically (0.0 delta)
+    # Pin both parent and CPU worker subprocesses to 1 OpenMP/MKL thread so FP32 CPU GEMM reduction order is
+    # bit-exact regardless of whether earlier tests in the pytest session called torch.set_num_threads().
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(fq_shards, "_default_worker_device_and_env", lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}))
+    monkeypatch.setattr(
+        fq_shards,
+        "_default_worker_device_and_env",
+        lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}),
+    )
     monkeypatch.setattr(fq_shards, "query_min_free_vram_bytes", lambda gpu_ids: 0)
     shard_tmp = tmp_path / "km_shards"
     shard_tmp.mkdir()
@@ -2569,23 +2575,28 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     ]
     multi_jsonl.write_text("\n".join(json.dumps(r) for r in m_recs) + "\n", encoding="utf-8")
 
-    for km_mode in ("auto", "off"):
-        r_1 = evaluate_checkpoint(
-            orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
-            kl_mask=km_mode, device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
-        )
-        r_2 = evaluate_checkpoint(
-            orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
-            kl_mask=km_mode, device="auto", gpus="0,1", dtype="fp32", tokenizer=tok,
-            quiet=True, shard_tmp_dir=shard_tmp,
-        )
-        assert r_1["kl_mask_mode"] == r_2["kl_mask_mode"] == km_mode
-        assert r_1["kl_mask_summary"] == r_2["kl_mask_summary"]
-        assert r_1["metrics"] == r_2["metrics"]
-        assert f"kl_mask={km_mode}" in format_eval_report(r_1)
-        cmp = compare_eval_reports(r_1, r_2, n_boot=100, seed=0)
-        assert cmp["pooled"]["delta"] == 0.0
-        assert cmp["macro"]["delta"] == 0.0
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        for km_mode in ("auto", "off"):
+            r_1 = evaluate_checkpoint(
+                orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+                kl_mask=km_mode, device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+            )
+            r_2 = evaluate_checkpoint(
+                orig_dir, q_p8, [str(multi_jsonl)], rows=8, seq_len=128, batch_size=2,
+                kl_mask=km_mode, device="auto", gpus="0,1", dtype="fp32", tokenizer=tok,
+                quiet=True, shard_tmp_dir=shard_tmp,
+            )
+            assert r_1["kl_mask_mode"] == r_2["kl_mask_mode"] == km_mode
+            assert r_1["kl_mask_summary"] == r_2["kl_mask_summary"]
+            assert r_1["metrics"] == r_2["metrics"]
+            assert f"kl_mask={km_mode}" in format_eval_report(r_1)
+            cmp = compare_eval_reports(r_1, r_2, n_boot=100, seed=0)
+            assert cmp["pooled"]["delta"] == 0.0
+            assert cmp["macro"]["delta"] == 0.0
+    finally:
+        torch.set_num_threads(prev_threads)
 
     # Planted control: eval-compare refuses auto vs off mismatch
     r_auto_cmp = evaluate_checkpoint(
