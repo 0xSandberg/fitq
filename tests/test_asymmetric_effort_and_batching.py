@@ -18,6 +18,7 @@ from fitq.convert.trellis import _TileTrellisQuantizer
 from fitq.convert.twosided import Item, _quantizer_group_key, round_items
 from fitq.format.codes import ASYM_MAX_EFFORT, CodeChoice, resolve_effort
 from fitq.format.hadamard import Rotations
+from tests._enc_guard import needs_trellis_encoder
 
 
 def _dummy_moe_settings():
@@ -208,6 +209,7 @@ def test_asymmetric_arm_c_constrained_effort_table():
     assert (bad_t4.keep, bad_t4.end) != expected_dense["t4"]  # RED control
 
 
+@needs_trellis_encoder
 def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
     """Two distinct CodeChoice instances with identical parameters group into ONE batched kernel launch
     (both one-sided and two-sided), while distinct keeps stay separated. Planted-fault control proves
@@ -327,6 +329,7 @@ def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
     assert torch.equal(res_frag["m2"].states, res_batched["m2"].states)
 
 
+@needs_trellis_encoder
 def test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact(monkeypatch):
     """round_experts groups unsaved sub-chunks across expert_chunk boundaries into one round_items call
     (even across saved-chunk gaps on resume), producing bit-identical results in exact expert order."""
@@ -433,6 +436,7 @@ def test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact(monkeypatch)
             assert torch.equal(rg.states, rr.states)
 
 
+@needs_trellis_encoder
 def test_scale_floor_amp_guard_planted_fault_still_red():
     """Fast scale_floor_amp guard skips FP64 math on normal rows while still raising ValueError on a floored tiny row."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"

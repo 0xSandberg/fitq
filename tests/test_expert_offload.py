@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
+from tests._enc_guard import needs_trellis_encoder
 
 
 def _test_device() -> torch.device:
@@ -415,6 +416,7 @@ def test_forward_and_backward_exact_parity_with_red_control(swiglu_limit):
 
 
 # ---------------------------------------------------------------------------------------------------- 4. Capture, H_out stats, RoundExperts parity
+@needs_trellis_encoder
 def test_recorder_tap_hout_stats_and_round_experts_bit_exact():
     from fitq.convert.arch import grouped_experts_forward
     from fitq.convert.capture import ExpertRecorder, ExpertTap
@@ -531,6 +533,7 @@ def test_recorder_tap_hout_stats_and_round_experts_bit_exact():
 
 
 # ---------------------------------------------------------------------------------------------------- 5. End-to-end hout + driver parity
+@needs_trellis_encoder
 def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
     from fitq.convert import driver
     from fitq.format.reader import HxFile

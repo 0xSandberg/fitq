@@ -28,6 +28,7 @@ from fitq.convert import syrk as fq_syrk
 from fitq.convert.capture import HessianHooks
 from fitq.convert.layer import LayerCtx, round_experts, shared_down_hout_from_dense
 from fitq.convert.rounding import HessianError, hinv_chol, prepare_hessian
+from tests._enc_guard import needs_trellis_encoder
 from fitq.convert.settings import load as load_settings
 from fitq.convert.syrk import is_gram_psd, syrk_gram
 from fitq.convert.twosided import prepare_hout
@@ -107,6 +108,7 @@ def test_shared_down_hout_from_dense_across_all_moe_families():
     assert shared_down_hout_from_dense({}, D, None, layer=0) is None
 
 
+@needs_trellis_encoder
 def test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes(monkeypatch):
     """Shared [D, D] H_out activates on routed down_proj with per-expert out_signs and damp_out=1.0,
     preserves exact +0 B file size, falls back cleanly when absent or twosided=False, and actually
@@ -252,6 +254,7 @@ def test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes(m
         )
 
 
+@needs_trellis_encoder
 def test_round_experts_shared_down_hout_composes_with_offload_and_batching(monkeypatch):
     """Shared down_proj H_out produces bit-identical results across Stream C (--offload-experts CPU tensors)
     and Stream D cross-chunk / slim chunked batching."""

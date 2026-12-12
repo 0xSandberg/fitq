@@ -27,6 +27,7 @@ from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.workers import LayerStatus, Stream
 from fitq.convert.sources import HoutSource, InputError, file_sha256, ids_sha256
 from fitq.format.codes import CodeChoice
+from tests._enc_guard import needs_trellis_encoder
 from fitq.format.container import (
     WEIGHTS_NAME,
     Names,
@@ -1103,6 +1104,7 @@ def test_hout_source_verify_available_and_note_crash_resume_and_planted_fault(tm
                           allow_pruned_assembled=True, need_mtp=True, mtp_assembled=True)
 
 
+@needs_trellis_encoder
 def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_path: Path, monkeypatch):
     """End-to-end driver.main() test proving:
       1. Internal work/hout/layer###.pt files are pruned strictly layer-by-layer right after commit + save_state.
@@ -1237,6 +1239,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
         assert f_res.meta["hout"]["files_read"] == base_files_read
 
 
+@needs_trellis_encoder
 def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, monkeypatch):
     """End-to-end driver.main() test with host-side lookup tables and rotated plain8 lm_head proving:
       1. streams/, capture/, and remaining internal hout/ are deleted STRICTLY BEFORE encode_tables runs.

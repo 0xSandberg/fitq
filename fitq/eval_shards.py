@@ -64,6 +64,100 @@ TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
 
 
+def extract_flip_records(
+    orig_logits: torch.Tensor,
+    quant_logits: torch.Tensor,
+    kl_tok: torch.Tensor,
+    hc_flip_tok: torch.Tensor,
+    active_flat_idx: torch.Tensor,
+    *,
+    r0: int,
+    b_pred: int,
+) -> list[dict[str, Any]]:
+    """Extract per-flip diagnostic records for tokens where ``hc_flip_tok`` is True (zero overhead when none)."""
+    f_loc = torch.nonzero(hc_flip_tok, as_tuple=False).squeeze(-1)
+    if f_loc.numel() == 0:
+        return []
+    import torch.nn.functional as F
+
+    lp = F.log_softmax(orig_logits.index_select(0, f_loc).float(), dim=-1)
+    lq = F.log_softmax(quant_logits.index_select(0, f_loc).float(), dim=-1)
+    k2 = min(2, int(lp.shape[-1]))
+    t_top = lp.topk(k2, dim=-1)
+    t1_ids = t_top.indices[:, 0]
+    t_p1 = t_top.values[:, 0].exp()
+    t_margin = (t_top.values[:, 0] - t_top.values[:, 1]) if k2 >= 2 else torch.zeros_like(t_p1)
+    q_top1_val, q1_ids = lq.max(dim=-1)
+    q_for_t1 = lq.gather(-1, t1_ids.unsqueeze(-1)).squeeze(-1)
+    q_margin = q_for_t1 - q_top1_val
+    kl_sel = kl_tok.index_select(0, f_loc)
+
+    flat_pos = active_flat_idx.index_select(0, f_loc.to(device=active_flat_idx.device)).detach().cpu().tolist()
+    p1_list = t_p1.detach().cpu().tolist()
+    tm_list = t_margin.detach().cpu().tolist()
+    qm_list = q_margin.detach().cpu().tolist()
+    kl_list = kl_sel.detach().cpu().tolist()
+    t1_list = t1_ids.detach().cpu().tolist()
+    q1_list = q1_ids.detach().cpu().tolist()
+    out: list[dict[str, Any]] = []
+    for fp, tp1, tm, qm, kl_v, tid, qid in zip(flat_pos, p1_list, tm_list, qm_list, kl_list, t1_list, q1_list):
+        fp_i = int(fp)
+        out.append({
+            "row": int(r0) + fp_i // int(b_pred),
+            "pos": fp_i % int(b_pred),
+            "teacher_p1": float(tp1),
+            "teacher_margin": float(tm),
+            "quant_margin": float(qm),
+            "kl": float(kl_v),
+            "top1_id": int(tid),
+            "quant_top1_id": int(qid),
+        })
+    return out
+
+
+def write_flips_jsonl(
+    out_path: str | Path,
+    r1_flips: list[dict[str, Any]] | None,
+    r2_flips: list[dict[str, Any]] | None,
+    *,
+    n1: int,
+    text_info: dict[str, Any],
+) -> int:
+    """Write deterministic per-flip JSONL diagnostics ordered by ``(doc_id, pos)``."""
+    row_cats = text_info.get("row_categories")
+    row_sds = text_info.get("row_sub_domains")
+    combined: list[dict[str, Any]] = []
+    for rec in (r1_flips or ()):
+        doc_id = int(rec["row"])
+        combined.append((doc_id, int(rec["pos"]), rec))
+    for rec in (r2_flips or ()):
+        doc_id = int(n1) + int(rec["row"])
+        combined.append((doc_id, int(rec["pos"]), rec))
+    combined.sort(key=lambda item: (item[0], item[1]))
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for doc_id, pos, rec in combined:
+        dom = str(row_cats[doc_id]) if (isinstance(row_cats, list) and doc_id < len(row_cats) and row_cats[doc_id] is not None) else None
+        sd = str(row_sds[doc_id]) if (isinstance(row_sds, list) and doc_id < len(row_sds) and row_sds[doc_id] is not None) else None
+        payload = {
+            "doc_id": doc_id,
+            "domain": dom,
+            "sub_domain": sd,
+            "pos": pos,
+            "teacher_p1": float(rec["teacher_p1"]),
+            "teacher_margin": float(rec["teacher_margin"]),
+            "quant_margin": float(rec["quant_margin"]),
+            "kl": float(rec["kl"]),
+            "top1_id": int(rec["top1_id"]),
+            "quant_top1_id": int(rec["quant_top1_id"]),
+        }
+        lines.append(json.dumps(payload, separators=(",", ":")))
+    dst.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    return len(lines)
+
+
 def _model_dir_uses_eager_or_history(orig_dir: Path | None) -> bool:
     """Detect models using eager attention or carried attention-residual history from ``config.json``."""
     if orig_dir is None:
@@ -408,6 +502,8 @@ def pack_pass_result(
     scored = pass_res["scored"]
     for key, dt in SCORED_ARRAY_SPECS:
         arrays[f"{prefix}_{key}"] = np.asarray(scored[key][loc_r, loc_p], dtype=dt)
+    if pass_res.get("flips") is not None:
+        meta["flips"] = [{**rec, "row": int(rec["row"]) + int(r0)} for rec in pass_res["flips"]]
 
     tn_scored = pass_res.get("tn_scored")
     tn_mask_np = pass_res.get("tn_mask_np")
@@ -668,15 +764,21 @@ def _reconstruct_pass_from_shards(
     # Collect per-pass metadata consistent across active shards
     tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
+    has_flips = False
+    merged_flips: list[dict[str, Any]] = []
     for meta, _arrs in shards:
-        if str(meta["passes"][pass_key]["status"]) == "ok":
+        pm_s = meta["passes"][pass_key]
+        if str(pm_s["status"]) == "ok":
             tensors_applied = int(meta["tensors_applied"])
             a8_matrices = int(meta["a8_matrices"])
+            if "flips" in pm_s and pm_s["flips"] is not None:
+                has_flips = True
+                merged_flips.extend(pm_s["flips"])
         for st_name in meta.get("skipped_tables") or ():
             if st_name not in skipped_tables:
                 skipped_tables.append(str(st_name))
 
-    return {
+    out_pass: dict[str, Any] = {
         "scored": scored,
         "score_mask_np": score_mask_np,
         "tn_scored": tn_scored,
@@ -687,7 +789,11 @@ def _reconstruct_pass_from_shards(
         "a8_matrices": a8_matrices,
         "skipped_tables": skipped_tables,
         "row_lens": row_lens_full,
-    }, False
+    }
+    if has_flips:
+        merged_flips.sort(key=lambda rec: (int(rec["row"]), int(rec["pos"])))
+        out_pass["flips"] = merged_flips
+    return out_pass, False
 
 
 def merge_shard_payloads(
@@ -871,6 +977,7 @@ def run_sharded_eval(
     extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
+    collect_flips: bool = False,
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
     query_free_vram_fn: Callable[[list[str]], int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
@@ -985,6 +1092,7 @@ def run_sharded_eval(
         "kl_mask_mode": kl_mask_mode_val,
         "dual_pass": bool(dual_pass and pass2_plan is not None),
         "num_shards": m_spawn,
+        "collect_flips": bool(collect_flips),
         "pass1": pass1_plan,
         "pass2": pass2_plan,
     }
@@ -1163,6 +1271,8 @@ def run_eval_shard_worker(
                 pass_extra["num_shards"] = m
             if "sim_tp" in inspect.signature(run_pass_fn).parameters:
                 pass_extra["sim_tp"] = int(sim_tp)
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["collect_flips"] = True
             res = run_pass_fn(
                 arch,
                 hx,
@@ -1254,6 +1364,8 @@ def run_eval_shard_worker(
                 passes_extra["num_shards"] = m
             if "sim_tp" in inspect.signature(run_passes_fn).parameters:
                 passes_extra["sim_tp"] = int(sim_tp)
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["collect_flips"] = True
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,

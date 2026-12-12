@@ -40,6 +40,7 @@ from fitq.convert.runtime.workers import PLACEMENT, Stream, check_placement
 from fitq.format.codes import CodeChoice
 from fitq.format.hadamard import Rotations
 from fitq.format.writer import write as fitq_write
+from tests._enc_guard import needs_trellis_encoder
 
 
 def _make_synth_experts(E: int = 8, D: int = 64, I: int = 32, device: str = "cpu", seed: int = 7):
@@ -182,6 +183,7 @@ def test_online_loop_etap_matches_raw_calls_and_idempotent_with_planted_faults(t
     assert (t_bad.result()["R"] - ref["R"][:4]).abs().max().item() > 1e-2
 
 
+@needs_trellis_encoder
 def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
     """End-to-end round_experts + .fitq write produces 0-bit identical model.fitq SHA-256 vs raw-calls merge."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"

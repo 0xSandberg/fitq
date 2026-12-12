@@ -56,10 +56,12 @@ from fitq.format.hadamard import RHT
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     batch_size_from_free_bytes as _batch_size_from_free_bytes,
+    extract_flip_records as _extract_flip_records,
     parse_eval_gpus,
     resolve_single_gpu_device as _resolve_single_gpu_device,
     run_eval_shard_worker as _run_eval_shard_worker,
     run_sharded_eval as _run_sharded_eval,
+    write_flips_jsonl as _write_flips_jsonl,
 )
 from fitq.eval_text import (
     KL_MASK_MODES,
@@ -567,6 +569,7 @@ def _score_logit_pair(
     row_lens: list[int] | None = None,
     cmp_head_u: RHT | None = None,
     return_top1_prob: bool = False,
+    flips_out: list[dict[str, Any]] | None = None,
     err_label: str = "logit evaluation",
 ) -> dict[str, np.ndarray]:
     """Stream final-norm + head logits and return 2D per-token metric arrays for a ``(ref, cmp)`` hidden pair."""
@@ -613,6 +616,8 @@ def _score_logit_pair(
                 ql = arch.logits(cmp_act[c0:c1], cmp_head).float()
             res = _compute_logit_tensors(ol, ql, tgt_act[c0:c1], return_top1_prob=return_top1_prob)
             kt, rkt, t1, t5, hm, hf, no, nq, cok = res[:9]
+            if flips_out is not None:
+                flips_out.extend(_extract_flip_records(ol, ql, kt, hf, active_idx[c0:c1], r0=r0, b_pred=b_pred))
             for k_arr, ten in (
                 ("kl", kt), ("rev_kl", rkt), ("top1", t1), ("top5", t5),
                 ("hc_mask", hm), ("hc_flip", hf), ("nll_o", no), ("nll_q", nq),
@@ -696,6 +701,7 @@ def _run_eval_passes(
     quiet: bool = False,
     release_untied_embed: bool = False,
     num_shards: int = 1,
+    collect_flips: bool = False,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -1017,11 +1023,12 @@ def _run_eval_passes(
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
                 if not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
+                flips_p: list[dict[str, Any]] | None = [] if collect_flips else None
                 scored = _score_logit_pair(
                     arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
-                    cmp_head_u=head_u, return_top1_prob=True, err_label="logit evaluation",
+                    cmp_head_u=head_u, return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
                 )
                 tn_scored: dict[str, np.ndarray] | None = None
                 tn_mask_np: np.ndarray | None = None
@@ -1037,7 +1044,7 @@ def _run_eval_passes(
                             eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["noise_row_lens"],
                             err_label="teacher noise-floor evaluation",
                         )
-                results.append({
+                pass_out: dict[str, Any] = {
                     "scored": scored,
                     "score_mask_np": score_mask_np,
                     "tn_scored": tn_scored,
@@ -1048,7 +1055,10 @@ def _run_eval_passes(
                     "a8_matrices": a8_matrices,
                     "skipped_tables": list(skipped_tables),
                     "row_lens": ps["row_lens"],
-                })
+                }
+                if flips_p is not None:
+                    pass_out["flips"] = flips_p
+                results.append(pass_out)
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
@@ -1097,6 +1107,7 @@ def _run_eval_pass(
     noise_idx_override: list[int] | None = None,
     release_untied_embed: bool = False,
     num_shards: int = 1,
+    collect_flips: bool = False,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     out = _run_eval_passes(
@@ -1118,6 +1129,7 @@ def _run_eval_pass(
         orig_name=orig_name, quant_name=quant_name, dev_str=dev_str, quiet=quiet,
         release_untied_embed=release_untied_embed,
         num_shards=num_shards,
+        collect_flips=collect_flips,
     )[0]
     assert out is not None
     return out
@@ -1147,6 +1159,7 @@ def _build_eval_report(
     warn_fn,
     t0: float,
     gpus: list[str] | None = None,
+    dump_flips: str | Path | None = None,
 ) -> dict:
     """Assemble a ``fitq-eval/1`` report from Pass 1 (and optional Pass 2) metric arrays."""
     tensors_applied = int(r1["tensors_applied"])
@@ -1237,6 +1250,12 @@ def _build_eval_report(
         tn_cmp_bs_list = None
         row_lens = list(r1["row_lens"])
         text_info = text_info_1
+
+    if dump_flips is not None:
+        _write_flips_jsonl(
+            dump_flips, r1.get("flips"), r2.get("flips") if r2 is not None else None,
+            n1=int(r1["score_mask_np"].shape[0]), text_info=text_info,
+        )
 
     n_rows, pred_len = int(score_mask_np.shape[0]), int(score_mask_np.shape[1])
     kl_2d, rev_kl_2d = scored["kl"], scored["rev_kl"]
@@ -1432,6 +1451,7 @@ def evaluate_checkpoint(
     teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
+    dump_flips: str | Path | None = None,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     t0 = time.time()
@@ -1641,6 +1661,7 @@ def evaluate_checkpoint(
             extract_row_lens_fn=_extract_row_lens,
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
+            collect_flips=(dump_flips is not None),
         )
         if sharded is not None:
             r1_s, r2_s, merge_warns, in_sample_s, layers_eval_s, eff_shards = sharded
@@ -1672,6 +1693,7 @@ def evaluate_checkpoint(
                 warn_fn=_warn,
                 t0=t0,
                 gpus=used_gpus,
+                dump_flips=dump_flips,
             )
 
     if gpu_ids:
@@ -1736,6 +1758,7 @@ def evaluate_checkpoint(
                 dev=dev, dt=dt, dtype=dtype,
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
+                collect_flips=(dump_flips is not None),
             )
             r1 = pass_results[0]
             assert r1 is not None
@@ -1743,6 +1766,7 @@ def evaluate_checkpoint(
             if has_p2 and r2 is None:
                 _warn(OOM_PASS2_WARNING)
         else:
+            _rp_extra = {"collect_flips": True} if (dump_flips is not None and "collect_flips" in inspect.signature(_run_eval_pass).parameters) else {}
             r1 = _run_eval_pass(
                 arch, hx, lin_names,
                 takes_app=takes_app, schedule=schedule,
@@ -1753,6 +1777,7 @@ def evaluate_checkpoint(
                 teacher_noise_group_key="row_categories",
                 pass_name=("standard_4k" if dual_pass else None),
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                **_rp_extra,
             )
             r2 = None
             if has_p2 and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None:
@@ -1767,6 +1792,7 @@ def evaluate_checkpoint(
                         teacher_noise_group_key="row_sub_domains",
                         pass_name="long_16k",
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                        **_rp_extra,
                     )
                 except torch.cuda.OutOfMemoryError:
                     free_cuda_mem(dev)
@@ -1792,6 +1818,7 @@ def evaluate_checkpoint(
         eval_warnings=eval_warnings,
         warn_fn=_warn,
         t0=t0,
+        dump_flips=dump_flips,
     )
 
 
@@ -1850,6 +1877,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
     p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
+    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help="Optional path to dump per-token high-confidence flip records as JSONL")
     p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
     p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
@@ -1928,6 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
+            dump_flips=a.dump_flips,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)

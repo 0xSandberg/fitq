@@ -301,9 +301,18 @@ def select_shm_clean_cache_dir(
     *,
     shm_root: Path = Path("/dev/shm"),
     min_headroom_mult: float = 1.5,
+    work_fallback_mult: float = 1.15,
     free_bytes_fn=None,
+    avail_ram_fn=None,
 ) -> Path | None:
-    """Return a unique ``/dev/shm/fitq-clean-<hash>`` path when ``shm_root`` has ``>= 1.5x`` headroom, else ``None``."""
+    """Return a unique ``/dev/shm/fitq-clean-<hash>`` path when ``shm_root`` fits safely, else ``None``.
+
+    Selects ``shm_root`` when either:
+    - ``shm_root`` has ``>= min_headroom_mult`` (default ``1.5x``) free space for ``est_cache_bytes``, OR
+    - ``shm_root`` has strictly more free space than the work filesystem containing ``requested_dir`` and
+      ``>= work_fallback_mult`` (default ``1.15x``) free space (avoiding dumping onto a smaller SSD),
+    provided host/cgroup available RAM (when readable) stays ``>= work_fallback_mult * est_cache_bytes``.
+    """
     if os.environ.get("FITQ_SENS_NO_SHM", "").strip().lower() in ("1", "true", "yes"):
         return None
     if est_cache_bytes is None or int(est_cache_bytes) <= 0:
@@ -313,7 +322,28 @@ def select_shm_clean_cache_dir(
         return None
     _free = free_disk_bytes if free_bytes_fn is None else free_bytes_fn
     free_b = _free(root)
-    if free_b is None or int(free_b) < int(float(est_cache_bytes) * float(min_headroom_mult)):
+    if free_b is None:
+        return None
+    est_b = int(est_cache_bytes)
+    shm_free = int(free_b)
+    min_fallback_b = int(float(est_b) * float(work_fallback_mult))
+    has_std_headroom = shm_free >= int(float(est_b) * float(min_headroom_mult))
+    if not has_std_headroom:
+        if shm_free < min_fallback_b:
+            return None
+        work_free = _free(Path(requested_dir))
+        if work_free is None or shm_free <= int(work_free):
+            return None
+    if avail_ram_fn is not None:
+        avail_ram = avail_ram_fn()
+    else:
+        try:
+            from fitq.convert.runner import available_host_ram_bytes
+
+            avail_ram = available_host_ram_bytes(fallback=None)
+        except Exception:
+            avail_ram = None
+    if avail_ram is not None and int(avail_ram) < min_fallback_b:
         return None
     tag = hashlib.sha256(str(Path(requested_dir).resolve()).encode("utf-8")).hexdigest()[:16]
     return root / f"fitq-clean-{tag}-p{os.getpid()}"

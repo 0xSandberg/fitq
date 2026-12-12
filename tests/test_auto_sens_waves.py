@@ -550,9 +550,42 @@ def test_shm_clean_cache_fast_path_selection_and_guaranteed_cleanup(tmp_path: Pa
     fake_shm.mkdir()
     req_cc = tmp_path / "sens" / "clean_cache"
 
-    # Insufficient headroom (< 1.5x) -> returns None
+    # Insufficient headroom (< 1.5x) with equal work-dir free space -> returns None
     assert subprocess_orch.select_shm_clean_cache_dir(
         req_cc, est_b, shm_root=fake_shm, free_bytes_fn=lambda _p: int(est_b * 1.4),
+    ) is None
+    # Below 1.5x, but /dev/shm has strictly more free space than work dir AND >= 1.15x AND RAM headroom -> selects /dev/shm
+    got_fb = subprocess_orch.select_shm_clean_cache_dir(
+        req_cc,
+        est_b,
+        shm_root=fake_shm,
+        free_bytes_fn=lambda p: int(est_b * 1.30) if Path(p) == fake_shm else int(est_b * 0.90),
+        avail_ram_fn=lambda: int(est_b * 1.40),
+    )
+    assert got_fb is not None and got_fb.parent == fake_shm and got_fb.name.startswith("fitq-clean-")
+    # Same /dev/shm > work-dir case, but tight cgroup/host RAM (< 1.15x) -> refuses /dev/shm
+    assert subprocess_orch.select_shm_clean_cache_dir(
+        req_cc,
+        est_b,
+        shm_root=fake_shm,
+        free_bytes_fn=lambda p: int(est_b * 1.30) if Path(p) == fake_shm else int(est_b * 0.90),
+        avail_ram_fn=lambda: int(est_b * 1.10),
+    ) is None
+    # /dev/shm below 1.15x even when strictly larger than work dir -> refuses /dev/shm
+    assert subprocess_orch.select_shm_clean_cache_dir(
+        req_cc,
+        est_b,
+        shm_root=fake_shm,
+        free_bytes_fn=lambda p: int(est_b * 1.10) if Path(p) == fake_shm else int(est_b * 0.50),
+        avail_ram_fn=lambda: int(est_b * 4.00),
+    ) is None
+    # /dev/shm >= 1.15x but work dir has MORE free space -> stays on work dir
+    assert subprocess_orch.select_shm_clean_cache_dir(
+        req_cc,
+        est_b,
+        shm_root=fake_shm,
+        free_bytes_fn=lambda p: int(est_b * 1.30) if Path(p) == fake_shm else int(est_b * 2.00),
+        avail_ram_fn=lambda: int(est_b * 4.00),
     ) is None
     # Sufficient headroom (>= 1.5x) -> returns fake_shm/fitq-clean-...
     got_shm = subprocess_orch.select_shm_clean_cache_dir(
