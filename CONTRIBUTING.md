@@ -99,17 +99,50 @@ pytest tests/test_metal_enc.py tests/test_mps_backend.py -v
 
 ---
 
+## Pull Request Evidence Bar
+
+We love community PRs — and we want your GPU hours to count! To keep `fitq` fast, reproducible, and honest across architectures, please include the matching evidence receipt for your PR track:
+
+### Track 1 — Speed, Memory & Kernel PRs
+- **0-bit exact output parity:** Prove bit-identical states and decoded weights (`torch.equal` / `max_abs == 0.0`, asserting `N > 0` compared) against the reference encoder (`pm_viterbi` / `pmfast32`) or baseline `model.fitq` SHA-256. Any intentional rounding change belongs in Track 2.
+- **Real hardware speedup (not `< 1%` noise):** Report paired, interleaved A/B wall-time measurements on real hardware (GPU model, driver/toolkit, batch size/code cells) showing a clear, reproducible win above thermal/clock jitter — not a single-run `< 1%` delta.
+- **Multi-architecture compile & safety:** Keep CUDA (`sm_80+`, including consumer `99 KiB` SMEM GPUs and Blackwell `sm_120`/`sm_121`), AMD ROCm/HIP (`Wave32`), and Apple Silicon Metal (`MPS`) paths building cleanly with zero register-spill regressions and zero unsafe warp/SMEM assumptions.
+
+### Track 2 — Quality, Algorithm & Default-Changing PRs
+- **Controlled 1-variable-at-a-time A/B:** Compare baseline vs. your change at **`<= +0 B` GPU weight size** (equal or smaller `.fitq` / GPU VRAM footprint) and **equal calibration token count** — never compare a larger file or extra calibration tokens against a smaller baseline.
+- **Explicit zero-leak check against `default_eval.jsonl.gz`:** Verify zero document, passage, or n-gram overlap between any custom calibration data and `fitq/text/default_eval.jsonl.gz` (not just file-hash inequality; `fitq eval` also automatically warns on exact/whitespace-normalized document overlap).
+- **Full paired `fitq eval` + `fitq eval-compare` receipt:** Report paired Forward KL (pooled & doc macro, `95%` bootstrap CI + Wilcoxon `p`), Reverse KL, Top-1 agreement, high-confidence flips, `ΔPPL`, per-domain breakdown, and an independent out-of-distribution check (such as WikiText-2 perplexity) alongside `fitq verify` PASS.
+- **Cross-architecture sanity check before changing defaults:** Before proposing a new default (rather than an opt-in flag), verify it helps — or at minimum does not regress — across **both dense and MoE** architectures.
+
+### Track 3 — New Model Architecture Plugins
+- **Clean 1–2 file plugin:** Implement via `fitq/format/models/<family>.json` and optional `fitq/convert/families/<family>.py` (`@register_family`, `@register_router`) with **zero hardcoded model names in core modules**.
+- **`100%` real checkpoint tensor coverage:** Verify `0` unknown/unclassified tensors against real safetensors headers (via `fitq plan --model <MODEL>`), plus unit tests covering config detection, invalid-tensor refusal, forward/carry parity on a tiny synthetic model, and planted-fault controls.
+- **Contract suites PASS:** Both `tests/test_arch_plugin_contract.py` and `tests/test_architecture_invariants.py` must pass (`<= 2,050` lines per core module, `<= 1,500` lines per family plugin).
+- **Real checkpoint receipt (when hardware allows):** Include `fitq verify` output and `fitq eval` summary numbers on a real converted checkpoint, or clearly label header-only + synthetic verification.
+
+---
+
+## Already Tested & Disproved (Save Yourself GPU Hours)
+
+The following ideas look appealing on paper, were tested in controlled equal-byte A/B runs on real checkpoints, and were **disproved** (neutral or worse KL/quality, or severe cost/benefit regression). Please don't burn GPU hours re-implementing them unless you have a fundamentally new formulation and full Track 2 evidence:
+
+- **`4K` calibration sequences at equal total tokens on hybrid MoE (Qwen4):** Splitting the same token budget into fewer, longer `4K` calibration rows instead of `2K` hurt MoE routing/Hessian diversity and regressed held-out KL.
+- **`g²` router-weighted expert Hessians:** Weighting per-expert `H_in` by squared router gate probabilities (`g²`) instead of unweighted routed activations degraded routed expert quality.
+- **MoE ActOrder (`--block-order input`):** Reordering columns by activation diagonal on Hadamard-rotated MoE projections gave no benefit over the default order after RHT flattening.
+- **Local per-layer MoE `YAQA` `H_out`:** Approximating MoE output Hessians locally per layer was consistently beaten by exact global backward `H_out` (and shared `[D, D]` `H_out` on routed `down_proj`).
+- **`SpinQuant`-style learned sign optimization:** Gradient-optimized Hadamard signs added substantial complexity and compute without beating FITQ's deterministic RHT + two-sided LDLQ at equal bytes.
+- **Diagonal `OAS` Hessian shrinkage at production coverage:** Oracle Approximating Shrinkage toward the diagonal over-regularized well-conditioned production Hessians compared to FITQ's tuned damping.
+- **`--hout-labels 4` as default:** Increasing Hutchinson/label probes from `2` to `4` doubled `H_out` cost for negligible quality delta on full conversions (kept opt-in, not default).
+- **`t2` beam `K=1024` instead of `K=2048`:** Halving the `t2` search beam visibly degraded `2`-bit weight quality; `t2` stays locked at `keep2048` under `--quality max`.
+- **Assistant-only sensitivity masking (`kl_mask` inside `auto_sensitivity`):** Masking sensitivity probes strictly to assistant tokens starved early/routing layers of signal; assistant masking stays in `hout` and `fitq eval` while sensitivity keeps full active-token coverage.
+- **Closed-loop quantized `X_q` Hessians:** Capturing `H_in` from already-quantized upstream activations (`X_q`) amplified error drift on deep/MoE trunks compared to clean teacher-forced Hessians.
+- **Simple closed-form row-scale refit:** Post-rounding analytical row-scale refitting without re-searching trellis states failed to improve (and occasionally worsened) full-model KL.
+
+---
+
 ## Pull Request Checklist
 
 - **No silent fallbacks:** Unrecognized tensors, unknown MoE router classes, NaN/Inf values, and mismatched options must fail loudly with actionable errors.
 - **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
-- **Honest verification labels:** Clearly state whether a new model plugin was tested on real safetensors headers + synthetic checkpoints or on a full-scale checkpoint run.
+- **Honest verification labels:** Clearly state what was measured on real GPU hardware vs. verified on CPU/synthetic checkpoints.
 - **Format stability:** Do not change the binary layout or decoder math in `FORMAT.md` without matching updates to the C99 reference decoder, `reader2/`, and `vectors/`.
-
-### New Model Family PRs
-
-When contributing a new FITQ model family (`fitq/format/models/<family>.json` and optional `fitq/convert/families/<family>.py`), please include:
-
-- **Unit test:** Covers config detection and disambiguation, tensor role classification (including refusing an invalid tensor), and forward-pass / carry-state parity on a tiny synthetic model.
-- **Integrity receipt:** `fitq verify` output on a real converted checkpoint.
-- **Quality evidence:** `fitq eval` summary numbers (PPL/KL vs BF16) or a link to the converted checkpoint.
