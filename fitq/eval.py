@@ -74,6 +74,7 @@ from fitq.eval_text import (
     _load_eval_tokens,
     _trim_tokens,
     build_kl_mask_summary,
+    check_calib_doc_overlap as _check_calib_doc_overlap,
     format_eval_report,
     resolve_eval_mask_modes,
 )
@@ -1186,6 +1187,7 @@ def _build_eval_report(
         row_cats_c = [*(text_info_1.get("row_categories") or []), *(text_info_2.get("row_categories") or [])]
         row_sds_c = [*(text_info_1.get("row_sub_domains") or [None] * n1), *(text_info_2.get("row_sub_domains") or [None] * int(r2["score_mask_np"].shape[0]))]
         row_sls_c = [*(text_info_1.get("row_sub_langs") or [None] * n1), *(text_info_2.get("row_sub_langs") or [None] * int(r2["score_mask_np"].shape[0]))]
+        row_dhs_c = [*(text_info_1.get("row_doc_hashes") or [None] * n1), *(text_info_2.get("row_doc_hashes") or [None] * int(r2["score_mask_np"].shape[0]))]
         scored_tot = int(text_info_1["scored_tokens"]) + int(text_info_2["scored_tokens"])
         valid_tot = int(text_info_1["total_valid_tokens"]) + int(text_info_2["total_valid_tokens"])
         fb_tot = int(text_info_1.get("fallback_unmasked_rows", 0)) + int(text_info_2.get("fallback_unmasked_rows", 0))
@@ -1214,6 +1216,7 @@ def _build_eval_report(
             "ids_sha256": combined_sha,
             "trimmed_ids_sha256": combined_sha,
             "row_lengths": row_lens,
+            "row_doc_hashes": row_dhs_c,
         }
         _attach_tag_summaries(
             text_info,
@@ -1390,7 +1393,16 @@ def _build_eval_report(
             pm["pos_start"], pm["pos_end"] = lo, hi
             by_position[label] = pm
 
-    _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary"})
+    _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary", "row_doc_hashes"})
+    doc_overlap_count, doc_overlap_domains = _check_calib_doc_overlap(
+        quant_path, text_info.get("row_doc_hashes"), row_categories=row_cats if has_row_cats else None,
+    )
+    if doc_overlap_count > 0:
+        in_sample_warning = True
+        warn_fn(
+            f"{doc_overlap_count} of {n_rows} eval documents exactly match calibration documents — "
+            "eval scores may be artificially optimistic!"
+        )
     kl_mask_mode = str(text_info.get("kl_mask_mode", "off" if text_info["score_tokens_mode"] == "all" else "auto"))
     kl_mask_summary = build_kl_mask_summary(
         int(n_tokens),
@@ -1415,6 +1427,8 @@ def _build_eval_report(
         ("preset", preset_key),
         ("teacher_noise_floor", teacher_noise_report),
         ("warnings", eval_warnings or None),
+        ("calib_doc_overlap_count", int(doc_overlap_count) if doc_overlap_count > 0 else None),
+        ("calib_doc_overlap_domains", doc_overlap_domains if (doc_overlap_count > 0 and doc_overlap_domains) else None),
         ("by_domain", by_domain), ("domain_macro", domain_macro),
         ("by_sub_domain", by_sub_domain), ("by_position", by_position),
         ("per_row", per_row or None),

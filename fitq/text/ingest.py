@@ -53,6 +53,7 @@ from fitq.text.kl_mask import (
 from fitq.text.schema import (
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
+    structured_doc_hash,
     allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
     extract_record_tags,
@@ -1802,6 +1803,9 @@ def ingest_calibration_text(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
+    calib_doc_hashes = sorted({h for d in sdocs if (h := structured_doc_hash(d))})
+    if calib_doc_hashes:
+        manifest["calib_doc_hashes"] = calib_doc_hashes
     atomic_write_json(man_path, manifest, indent=2, sort_keys=True, trailing_newline=True)
     return {"dir": str(out_path), "prebuilt": False, "resumed": False, "manifest": manifest}
 

@@ -1261,12 +1261,15 @@ def weights_sha256_of(path) -> str:
     return stored_weights_sha256(text)
 
 
-def write_stats_sidecar(folder, stats) -> dict:
+def write_stats_sidecar(folder, stats, *, extra: dict | None = None) -> dict:
     """Writes the 1.0 stats sidecar STATS_NAME (canonical JSON of {"stats": stats}) into `folder`; returns its
     meta.source_files entry. A folderless file (a bare .fitq, test files only) has no sidecar: its writer refuses
     meta.stats in a 1.0 header and the stats are not stored."""
     p = Path(folder) / STATS_NAME
-    p.write_bytes(canonical_json({"stats": stats}).encode("ascii"))
+    payload = {"stats": stats}
+    if extra:
+        payload.update(extra)
+    p.write_bytes(canonical_json(payload).encode("ascii"))
     return _file_entry(p)
 
 

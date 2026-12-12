@@ -736,7 +736,19 @@ def assemble_and_write(
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
         if a.format == "1.0":   # SPEC §4.2.1: stats leave the 1.0 header for the sidecar, listed in meta.source_files
-            meta["source_files"] = dict(src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"))})
+            stats_extra = None
+            if getattr(a, "text", None):
+                tman = Path(a.text) / "manifest.json"
+                if tman.is_file():
+                    try:
+                        dh = json.loads(tman.read_text(encoding="utf-8")).get("calib_doc_hashes")
+                        if isinstance(dh, list) and dh:
+                            stats_extra = {"calib_doc_hashes": sorted({str(x) for x in dh if isinstance(x, str) and x})}
+                    except Exception:
+                        pass
+            meta["source_files"] = dict(
+                src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
+            )
         files = [work / "layers" / f"L{l:03d}.pt" for l in todo]
         if ends_too and arch.has_mtp and mtp_choice is not None:
             files.append(work / "layers" / "MTP.pt")

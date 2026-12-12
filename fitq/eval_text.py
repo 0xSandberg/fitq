@@ -36,7 +36,7 @@ from fitq.text.kl_mask import (
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
     select_chat_window_start as _select_chat_window_start,
 )
-from fitq.text.schema import DEFAULT_HC_THRESHOLD
+from fitq.text.schema import DEFAULT_HC_THRESHOLD, structured_doc_hash
 
 SCORE_TOKEN_MODES = ("auto", "assistant", "all")
 KL_MASK_MODES = ("auto", "off")
@@ -294,13 +294,14 @@ def _load_eval_tokens(
     pad_id = _resolve_pad_token_id(tok)
     rng = random.Random(0)
 
-    # Per picked row: (doc_ids, scored_spans, is_chat, asst_masked, sub_domain, sub_lang, was_truncated, was_fallback)
-    PickedItem = tuple[list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool]
-    ExtraWin = tuple[list[list[int]], str | None, str | None]
+    # Per picked row: (doc_ids, scored_spans, is_chat, asst_masked, sub_domain, sub_lang, was_truncated, was_fallback, doc_hash)
+    PickedItem = tuple[list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool, str | None]
+    ExtraWin = tuple[list[list[int]], str | None, str | None, str | None]
     skipped_no_asst = 0
 
     def _encode_and_score_doc(d: StructuredDoc) -> tuple[PickedItem | None, ExtraWin | None]:
         nonlocal skipped_no_asst
+        d_hash = structured_doc_hash(d)
         msgs, plain, tools = d.messages, d.text, d.tools
         if msgs is not None:
             want_thinking = _has_reasoning_trace(msgs)
@@ -365,7 +366,7 @@ def _load_eval_tokens(
                 asst_masked = False
 
         item: PickedItem = (
-            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_fallback
+            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_fallback, d_hash
         )
         # For long continuous raw text documents (e.g., a single user .txt book/article), collect
         # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
@@ -377,10 +378,11 @@ def _load_eval_tokens(
                 [full_ids[k * int(seq_len) : (k + 1) * int(seq_len)] for k in range(1, n_full_w)],
                 d.sub_domain,
                 d.sub_lang,
+                d_hash,
             )
         return item, extra
 
-    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool]] = []
+    selected: list[tuple[str, list[int], list[tuple[int, int]], bool, bool, str | None, str | None, bool, bool, str | None]] = []
 
     if per_sub_domain is not None:
         if int(per_sub_domain) < 1:
@@ -409,18 +411,18 @@ def _load_eval_tokens(
                 round_idx = 0
                 while len(picked_sd) < quota_sd:
                     progressed = False
-                    for w_cat, (wins, w_sd, w_sl) in extra_raw_windows:
+                    for w_cat, (wins, w_sd, w_sl, w_dh) in extra_raw_windows:
                         if round_idx < len(wins):
                             w_ids = wins[round_idx]
-                            picked_sd.append((w_cat, (w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False)))
+                            picked_sd.append((w_cat, (w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False, w_dh)))
                             progressed = True
                             if len(picked_sd) >= quota_sd:
                                 break
                     if not progressed:
                         break
                     round_idx += 1
-            for w_cat, (doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb) in picked_sd:
-                selected.append((w_cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb))
+            for w_cat, (doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash) in picked_sd:
+                selected.append((w_cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash))
         if not selected:
             if score_mode == "assistant" or skipped_no_asst > 0:
                 raise EvalError(
@@ -521,11 +523,11 @@ def _load_eval_tokens(
             while len(picked_cat) < target_n and extra_raw:
                 progressed = False
                 while st["extra_idx"] < len(extra_raw):
-                    wins, w_sd, w_sl = extra_raw[st["extra_idx"]]
+                    wins, w_sd, w_sl, w_dh = extra_raw[st["extra_idx"]]
                     st["extra_idx"] += 1
                     if st["extra_round"] < len(wins):
                         w_ids = wins[st["extra_round"]]
-                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False))
+                        picked_cat.append((w_ids, [(0, len(w_ids) - 1)], False, False, w_sd, w_sl, False, False, w_dh))
                         progressed = True
                         if len(picked_cat) >= target_n:
                             break
@@ -594,8 +596,8 @@ def _load_eval_tokens(
             raise EvalError(str(e)) from None
 
         for cat in sorted(take):
-            for doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb in rows_by_cat[cat][: take[cat]]:
-                selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb))
+            for doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash in rows_by_cat[cat][: take[cat]]:
+                selected.append((cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash))
         rng.shuffle(selected)
 
     r = len(selected)
@@ -606,13 +608,14 @@ def _load_eval_tokens(
     row_cats: list[str] = []
     row_sub_domains: list[str | None] = []
     row_sub_langs_out: list[str | None] = []
+    row_doc_hashes: list[str | None] = []
     row_lengths: list[int] = []
     n_chat_rows = 0
     n_asst_masked_rows = 0
     n_fallback_unmasked = 0
     n_trunc_long_ctx = 0
 
-    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb) in enumerate(selected):
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash) in enumerate(selected):
         dlen = len(doc_ids)
         ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
         valid_mask[row_i, : dlen - 1] = True
@@ -622,6 +625,7 @@ def _load_eval_tokens(
         row_cats.append(eff_cat)
         row_sub_domains.append(sub_dom)
         row_sub_langs_out.append(sub_lang)
+        row_doc_hashes.append(d_hash)
         row_lengths.append(dlen)
         if is_chat:
             n_chat_rows += 1
@@ -650,6 +654,7 @@ def _load_eval_tokens(
         "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
         "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
         "sha256": sha, "ids_sha256": ids_sha, "trimmed_ids_sha256": ids_sha, "row_lengths": row_lengths,
+        "row_doc_hashes": row_doc_hashes,
     }
     _attach_tag_summaries(info, row_categories=row_cats, row_sub_domains=row_sub_domains, row_sub_langs=row_sub_langs_out)
     return ids, valid_mask, score_mask, info
@@ -725,6 +730,45 @@ def _check_calib_overlap(
             except Exception:
                 pass
     return False
+
+
+def check_calib_doc_overlap(
+    quant_path: Path,
+    eval_doc_hashes: list[str | None] | None,
+    *,
+    row_categories: list[str] | None = None,
+) -> tuple[int, dict[str, int]]:
+    """Cross-check normalized eval document hashes against ``fitq_stats.json`` ``calib_doc_hashes``.
+
+    Returns ``(overlap_count, overlap_by_domain)``. Safe no-op ``(0, {})`` when ``fitq_stats.json``
+    or ``calib_doc_hashes`` is absent (older checkpoints) or ``eval_doc_hashes`` is empty.
+    """
+    if not eval_doc_hashes:
+        return 0, {}
+    stats_path = Path(quant_path).parent / "fitq_stats.json"
+    if not stats_path.is_file():
+        return 0, {}
+    try:
+        st = json.loads(stats_path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0, {}
+    raw_hashes = st.get("calib_doc_hashes") if isinstance(st, dict) else None
+    if not isinstance(raw_hashes, list) or not raw_hashes:
+        return 0, {}
+    calib_set = {str(h) for h in raw_hashes if isinstance(h, str) and h}
+    if not calib_set:
+        return 0, {}
+
+    overlap_count = 0
+    by_dom: dict[str, int] = {}
+    has_cats = isinstance(row_categories, list) and len(row_categories) == len(eval_doc_hashes)
+    for idx, dh in enumerate(eval_doc_hashes):
+        if isinstance(dh, str) and dh in calib_set:
+            overlap_count += 1
+            if has_cats:
+                dom = str(row_categories[idx])
+                by_dom[dom] = by_dom.get(dom, 0) + 1
+    return overlap_count, dict(sorted(by_dom.items()))
 
 
 def format_eval_report(r: dict) -> str:

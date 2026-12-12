@@ -3,6 +3,7 @@
 """Canonical domain and sub-domain schema for FITQ evaluation and text ingestion."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -538,4 +539,43 @@ def detect_conv_seam_width(model_dir_or_cfg: Path | str | dict[str, Any] | None,
         if isinstance((v := tc.get(k, cfg.get(k))), int) and not isinstance(v, bool) and v > 1
     ]
     return max(ks) if ks else 4
+
+
+def normalize_doc_text(text: str) -> str:
+    """Normalize document text for duplicate/overlap detection by collapsing all whitespace."""
+    return " ".join(str(text).split())
+
+
+def doc_text_hash(text: str) -> str | None:
+    """Return a compact 16-hex-char SHA-256 digest of whitespace-normalized text (``None`` when empty)."""
+    norm = normalize_doc_text(text)
+    if not norm:
+        return None
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def structured_doc_hash(doc: Any) -> str | None:
+    """Return a compact 16-hex-char SHA-256 digest for a ``StructuredDoc`` or raw text/chat dict."""
+    msgs = getattr(doc, "messages", None)
+    if msgs is None and isinstance(doc, dict):
+        msgs = doc.get("messages")
+    if isinstance(msgs, list) and msgs:
+        parts: list[str] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).strip().lower()
+            rc = str(m.get("reasoning_content", "") or "")
+            content = str(m.get("content", "") or "")
+            tc = m.get("tool_calls") or m.get("function_call")
+            tc_s = json.dumps(tc, sort_keys=True, separators=(",", ":")) if tc else ""
+            parts.append(f"{role}:{rc}\n{content}\n{tc_s}")
+        return doc_text_hash("\n".join(parts))
+    text = getattr(doc, "text", None)
+    if text is None and isinstance(doc, dict):
+        text = doc.get("text")
+    if isinstance(text, str):
+        return doc_text_hash(text)
+    return None
+
 
