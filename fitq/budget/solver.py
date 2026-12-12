@@ -394,6 +394,22 @@ def validate_targeting_opts(
     for key, flag in (("vram_gib", "--vram"), ("target_gb", "--target-gb"), ("bpw", "--bpw")):
         if opts.get(key) is not None and opts[key] <= 0:
             raise error_cls(f"{flag} must be > 0, got {opts[key]}")
+    vram_list = opts.get("vram_per_card")
+    parallel = str(opts.get("parallel") or "tp").lower()
+    if parallel not in ("tp", "pp"):
+        raise error_cls(f"--parallel must be 'tp' or 'pp', got {parallel!r}")
+    if vram_list is not None:
+        if len(vram_list) < 1 or any(float(v) <= 0.0 for v in vram_list):
+            raise error_cls(f"--vram entries must be > 0, got {vram_list!r}")
+        if parallel == "tp" and mem.is_asymmetric_vram(vram_list):
+            raise error_cls(
+                f"asymmetric --vram {vram_list} requires --parallel pp "
+                "(cannot use --parallel tp with heterogeneous card VRAM capacities)"
+            )
+        if int(opts.get("cards", len(vram_list))) != len(vram_list):
+            raise error_cls(
+                f"--cards {opts.get('cards')} does not match {len(vram_list)} entries in --vram {vram_list}"
+            )
     for key, flag in (("cards", "--cards"), ("users", "--users")):
         if opts.get(key, 1) < 1:
             raise error_cls(f"{flag} must be >= 1, got {opts[key]}")
@@ -446,6 +462,10 @@ def build_automap_kwargs(
         kw["per_expert"] = per_expert
     if opts.get("role_widths"):
         kw["role_widths"] = opts["role_widths"]
+    if opts.get("vram_per_card") is not None:
+        kw["vram_per_card"] = list(opts["vram_per_card"])
+    if opts.get("parallel") and str(opts["parallel"]).lower() != "tp":
+        kw["parallel"] = str(opts["parallel"]).lower()
     return kw
 
 
@@ -458,6 +478,7 @@ def resolve_targeting_budget(
     fixed_disk_bytes: float, fixed_text_bytes: float, replicated_text_bytes: float,
     vis_disk_bytes: float, vis_vram_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn, error_cls: type[Exception] = ValueError,
+    vram_per_card: list[float] | None = None, parallel: str = "tp", embed_bytes: float = 0.0,
 ) -> dict[str, Any]:
     """Resolve byte budget (``bpw`` / ``target_gb`` / ``vram_gib``) and apply progressive floor relaxation."""
     vram_budget_info: dict | None = None
@@ -488,31 +509,56 @@ def resolve_targeting_budget(
         target_solve_bytes = min(max_solve_storage, target_total_bytes - fixed_disk_bytes)
         target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
     else:
-        assert vram_gib is not None
-        vram_budget_info = mem.weight_budget_bytes_for_vram(
-            vram_per_card_gib=float(vram_gib), cards=cards, kv_spec=info["kv_spec"],
-            context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, reserve_gib=reserve_gib,
-            drafter=drafter, hidden_size=info["hidden_size"],
-            replicated_text_weights_bytes=replicated_text_bytes, vision_bytes=vis_disk_bytes,
-            vision_vram_bytes=vis_vram_bytes, include_vision_vram=include_vision_vram,
-        )
-        avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
-        min_text_vram = fixed_text_bytes + min_solve_storage
-        if avail_text_bytes < min_text_vram - 1e-6:
-            sharded_min = max(0.0, min_text_vram - replicated_text_bytes)
-            need_gib = (
-                (sharded_min / float(mem.GIB)) / cards + (replicated_text_bytes / float(mem.GIB))
-                + (vis_vram_bytes / float(mem.GIB) if include_vision_vram else 0.0)
-                + vram_budget_info["kv_gib_per_card"] + vram_budget_info["state_gib_per_card"]
-                + vram_budget_info["drafter_gib_per_card"] + vram_budget_info["overhead_per_card_gib"]
+        eff_par = str(parallel or "tp").lower()
+        if eff_par == "pp":
+            pp_cards = list(vram_per_card) if vram_per_card is not None else [float(vram_gib)] * int(cards)
+            head_b = 0.0 if info.get("tied_embeddings") else float(lm_head_plain8_bytes)
+            vram_budget_info = mem.weight_budget_bytes_for_pp_vram(
+                vram_per_card=pp_cards, n_layers=n_layers, kv_spec=info["kv_spec"],
+                context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, reserve_gib=reserve_gib,
+                drafter=drafter, hidden_size=info["hidden_size"],
+                embed_bytes=float(embed_bytes), lm_head_bytes=head_b,
+                vision_bytes=vis_disk_bytes, vision_vram_bytes=vis_vram_bytes,
+                include_vision_vram=include_vision_vram,
             )
-            raise error_cls(
-                f"--vram {vram_gib:g} GiB x {cards} cannot fit {kept_total_params / 1e9:.2f}B model + "
-                f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
-                f"even 2-bit needs >= {need_gib:.2f} GiB/card"
+            avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
+            min_text_vram = fixed_text_bytes + min_solve_storage
+            if avail_text_bytes < min_text_vram - 1e-6:
+                v_spec = ",".join(f"{v:g}" for v in pp_cards)
+                raise error_cls(
+                    f"--vram {v_spec} GiB (PP) cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_total']:.2f} GiB total); "
+                    f"minimum 2-bit text weights need {min_text_vram / float(mem.GIB):.2f} GiB across stages "
+                    f"(only {max(0.0, avail_text_bytes) / float(mem.GIB):.2f} GiB available after per-stage overhead)"
+                )
+            target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
+            target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
+        else:
+            assert vram_gib is not None
+            vram_budget_info = mem.weight_budget_bytes_for_vram(
+                vram_per_card_gib=float(vram_gib), cards=cards, kv_spec=info["kv_spec"],
+                context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, reserve_gib=reserve_gib,
+                drafter=drafter, hidden_size=info["hidden_size"],
+                replicated_text_weights_bytes=replicated_text_bytes, vision_bytes=vis_disk_bytes,
+                vision_vram_bytes=vis_vram_bytes, include_vision_vram=include_vision_vram,
             )
-        target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
-        target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
+            avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
+            min_text_vram = fixed_text_bytes + min_solve_storage
+            if avail_text_bytes < min_text_vram - 1e-6:
+                sharded_min = max(0.0, min_text_vram - replicated_text_bytes)
+                need_gib = (
+                    (sharded_min / float(mem.GIB)) / cards + (replicated_text_bytes / float(mem.GIB))
+                    + (vis_vram_bytes / float(mem.GIB) if include_vision_vram else 0.0)
+                    + vram_budget_info["kv_gib_per_card"] + vram_budget_info["state_gib_per_card"]
+                    + vram_budget_info["drafter_gib_per_card"] + vram_budget_info["overhead_per_card_gib"]
+                )
+                raise error_cls(
+                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
+                    f"even 2-bit needs >= {need_gib:.2f} GiB/card"
+                )
+            target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
+            target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
 
     def _allowed_map(cap: int, fr: int, efr: int, *, min_3bit_fallback: dict | None = None) -> dict[str, tuple[str, ...]]:
         out = {
@@ -563,3 +609,52 @@ def resolve_targeting_budget(
         "target_gb_val": target_gb_val, "vram_budget_info": vram_budget_info, "allowed": allowed,
         "cap_level": cap_level, "floor_relax": floor_relax, "end_floor_relax": end_floor_relax,
     }
+
+
+def build_pp_serving_vram(
+    *,
+    serving_vram: dict[str, Any],
+    vram_per_card: list[float],
+    n_layers: int,
+    layer_weights_bytes: list[float],
+    embed_bytes: float,
+    lm_head_bytes: float,
+    vision_vram_bytes: float,
+    include_vision_vram: bool,
+    kv_spec: dict,
+    context_tokens: int,
+    users: int,
+    kv_dtype: str,
+    reserve_gib: float,
+    drafter: str | float | None,
+    hidden_size: int,
+) -> dict[str, Any]:
+    """Enrich a ``serving_vram`` dict with exact minimax Pipeline-Parallel stage assignments."""
+    dr_gib = mem.drafter_footprint_gib(drafter, users=users, hidden_size=hidden_size)
+    pp = mem.plan_pp_stages(
+        vram_per_card=vram_per_card,
+        n_layers=n_layers,
+        layer_weights_gib=[float(b) / float(mem.GIB) for b in layer_weights_bytes],
+        embed_gib=float(embed_bytes) / float(mem.GIB),
+        vision_vram_gib=(float(vision_vram_bytes) / float(mem.GIB)) if include_vision_vram else 0.0,
+        lm_head_gib=float(lm_head_bytes) / float(mem.GIB),
+        drafter_gib=dr_gib,
+        kv_spec=kv_spec,
+        context_tokens=context_tokens,
+        users=users,
+        kv_dtype=kv_dtype,
+        reserve_gib=reserve_gib,
+    )
+    out = dict(serving_vram)
+    out.update({
+        "parallel": "pp",
+        "vram_per_card_gib": pp["vram_per_card_gib"],
+        "pp_stages": pp["stages"],
+        "pp_layer_partition": pp["pp_layer_partition"],
+        "vllm_pp_layer_partition": pp["vllm_pp_layer_partition"],
+        "peak_utilization": pp["peak_utilization"],
+        "min_headroom_gib": pp["min_headroom_gib"],
+        "total_all_cards_gib": pp["total_all_cards_gib"],
+        "fits": pp["fits"],
+    })
+    return out

@@ -40,6 +40,7 @@ from fitq.budget.rules import (
 )
 from fitq.budget.solver import (
     _TO_SOLVE_W,
+    build_pp_serving_vram,
     enforce_prefer_speed_moe,
     from_solve_w as _from_solve_w,
     polish_assignment as _polish_assignment,
@@ -1464,6 +1465,7 @@ def generate(
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
     per_expert_combine: str = "max", allow_lowbit: bool = True,
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
+    vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
 ) -> dict:
     """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     try:
@@ -1479,8 +1481,19 @@ def generate(
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
     if cards < 1:
         raise AutoMapError(f"--cards {cards}: must be >= 1")
+    eff_parallel = str(parallel or "tp").lower()
+    if eff_parallel not in ("tp", "pp"):
+        raise AutoMapError(f"--parallel must be 'tp' or 'pp', got {parallel!r}")
+    eff_vram_cards: list[float] | None = [float(v) for v in vram_per_card] if vram_per_card is not None else None
+    if eff_vram_cards is not None:
+        if len(eff_vram_cards) != cards:
+            raise AutoMapError(f"--cards {cards} does not match {len(eff_vram_cards)} entries in --vram")
+        if eff_parallel == "tp" and mem.is_asymmetric_vram(eff_vram_cards):
+            raise AutoMapError("asymmetric --vram requires --parallel pp")
+    elif eff_parallel == "pp" and vram_gib is not None:
+        eff_vram_cards = [float(vram_gib)] * cards
 
-    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else cards)
+    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else (1 if eff_parallel == "pp" else cards))
     norm_uniform_bits: int | float | None = parse_bits(uniform_bits) if uniform_bits is not None else None
     if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (2.0 <= float(bpw) <= 8.0)):
         raise AutoMapError(f"--bpw {bpw}: must be a finite number in [2.0, 8.0]")
@@ -1654,6 +1667,7 @@ def generate(
             min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
             lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
             allowed_fn=_allowed_for_unit_bound, error_cls=AutoMapError,
+            vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
         )
         target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
@@ -1778,6 +1792,8 @@ def generate(
     head_default_kind = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = head_default_kind
     per_expert_applied = False
+    layer_w_bytes: list[float] = [max(0.0, fixed_text_non_head - emb_selected_bytes) / float(max(1, n_layers))] * max(1, n_layers)
+    lm_head_actual_bytes: float = 0.0 if info["tied_embeddings"] else lm_head_fixed_bytes
 
     for u in solve_units:
         w = allowed[u.uid][pos[u.uid]]
@@ -1788,7 +1804,8 @@ def generate(
             role_widths.setdefault(u.role, Counter())[cname] += 1
             read_1u += _active_read_bytes(u, w, 1, topk, n_experts)
             read_8u += _active_read_bytes(u, w, 8, topk, n_experts)
-            actual_solve_bytes += u.storage_bytes(w)
+            lm_head_actual_bytes = u.storage_bytes(w)
+            actual_solve_bytes += lm_head_actual_bytes
             continue
 
         pe_opt = pe_cache.get((u.uid, w)) if (use_per_expert and u.is_expert) else None
@@ -1810,6 +1827,8 @@ def generate(
             mapped_payload += unit_payload
             unit_storage = unit_payload + u.scale_bytes
             actual_solve_bytes += unit_storage
+            if 0 <= u.layer < len(layer_w_bytes):
+                layer_w_bytes[u.layer] += unit_storage
             # H4: True routing-weighted serving reads (hot experts are wider -> read_1u > uniform!)
             read_1u += float(pe_opt["read_1u"])
             read_8u += float(pe_opt["read_8u"])
@@ -1820,7 +1839,10 @@ def generate(
             read_8u += _active_read_bytes(u, w, 8, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
             code_params[cname] += u.numel
             mapped_payload += u.payload_bytes(w)
-            actual_solve_bytes += u.storage_bytes(w)
+            u_sb = u.storage_bytes(w)
+            actual_solve_bytes += u_sb
+            if 0 <= u.layer < len(layer_w_bytes):
+                layer_w_bytes[u.layer] += u_sb
             if WIDTH_BITS[w] < 3.0:
                 lowbit_params += u.numel
             for k in u.keys:
@@ -1852,6 +1874,15 @@ def generate(
         kv_spec=info["kv_spec"], context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
         cards=cards, vram_per_card_gib=vram_gib, reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
     )
+    if eff_parallel == "pp" and eff_vram_cards is not None:
+        serving_vram = build_pp_serving_vram(
+            serving_vram=serving_vram, vram_per_card=eff_vram_cards, n_layers=n_layers,
+            layer_weights_bytes=layer_w_bytes, embed_bytes=emb_selected_bytes,
+            lm_head_bytes=lm_head_actual_bytes, vision_vram_bytes=vis_vram_bytes,
+            include_vision_vram=include_vision_vram, kv_spec=info["kv_spec"],
+            context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+            reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
+        )
 
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
@@ -1906,6 +1937,13 @@ def generate(
         "predicted_damage_proxy": round(total_damage, 6),
         "code_shares": code_shares, "role_widths": role_summary,
         **({"role_width_constraints": {k: list(v) for k, v in sorted(eff_role_widths.items())}} if eff_role_widths else {}),
+        **({
+            "parallel": "pp",
+            "vram_per_card_gib": serving_vram["vram_per_card_gib"],
+            "pp_stages": serving_vram["pp_stages"],
+            "pp_layer_partition": serving_vram["pp_layer_partition"],
+            "vllm_pp_layer_partition": serving_vram["vllm_pp_layer_partition"],
+        } if eff_parallel == "pp" and "pp_stages" in serving_vram else {}),
         "tp_safe": eff_tp_safe, "native_tp": native_tp,
         "serving_vram": serving_vram, "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
