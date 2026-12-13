@@ -175,11 +175,16 @@ def arch_uses_eager_or_history(arch) -> bool:
     return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
 
 
-def _model_dir_uses_eager_or_history(orig_dir: Path | None) -> bool:
-    """Detect models using eager attention or carried attention-residual history from ``config.json``."""
+def _model_dir_uses_eager_or_history(
+    orig_dir: Path | None,
+    *,
+    model_settings: str | Path | None = None,
+) -> bool:
+    """Detect models using eager attention or carried attention-residual history via ``ModelSettings``."""
     if orig_dir is None:
         return False
-    cfg_p = Path(orig_dir) / "config.json"
+    orig_p = Path(orig_dir)
+    cfg_p = orig_p / "config.json"
     if not cfg_p.is_file():
         return False
     try:
@@ -188,15 +193,25 @@ def _model_dir_uses_eager_or_history(orig_dir: Path | None) -> bool:
         return False
     if not isinstance(cfg, dict):
         return False
-    mt = str(cfg.get("model_type") or "").lower()
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-    tmt = str(tc.get("model_type") or "").lower()
-    if mt.startswith("inkling2") or tmt.startswith("inkling2"):
-        return True
-    if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
-        return True
     attn_impl = str(tc.get("_attn_implementation") or cfg.get("_attn_implementation") or "").lower()
-    return attn_impl == "eager"
+    if attn_impl == "eager":
+        return True
+    try:
+        from fitq.convert import settings as fq_settings
+
+        st = fq_settings.for_model(orig_p, file=model_settings)
+        cs_kind = str((st.arch.get("carry_stream") or {}).get("kind") or "standard").lower()
+        if cs_kind in ("attn_res", "attn_res_loop"):
+            return True
+        raw_nl = st.config_int(cfg, "layers") if hasattr(st, "config_int") else None
+        n_layers = int(raw_nl) if raw_nl else int(tc.get("num_hidden_layers") or tc.get("n_layers") or 1)
+        if fq_settings.compute_carry_spec(cfg, st, n_layers).has_history:
+            return True
+    except Exception:
+        if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
+            return True
+    return False
 
 
 def batch_size_from_free_bytes(
@@ -1006,7 +1021,7 @@ def run_sharded_eval(
     stagger_s = parse_stagger_seconds()
     vram_fn = query_min_free_vram_bytes if query_free_vram_fn is None else query_free_vram_fn
     min_free_b = 0 if batch_size is not None else int(vram_fn(gpu_ids))
-    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir)
+    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir, model_settings=model_settings)
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])

@@ -16,8 +16,10 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import inspect
+import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -98,6 +100,47 @@ def _proc_self_cgroup_headrooms(
     return out
 
 
+_BYTE_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+_BYTE_SIZE_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1 << 10,
+    "kb": 1 << 10,
+    "kib": 1 << 10,
+    "m": 1 << 20,
+    "mb": 1 << 20,
+    "mib": 1 << 20,
+    "g": 1 << 30,
+    "gb": 1 << 30,
+    "gib": 1 << 30,
+    "t": 1 << 40,
+    "tb": 1 << 40,
+    "tib": 1 << 40,
+}
+
+
+def parse_byte_size(spec: str | int) -> int:
+    """Parse a positive byte size string (e.g. ``'64G'``, ``'48.5GiB'``, ``'512M'``, or integer bytes)."""
+    if isinstance(spec, bool):
+        raise ValueError(f"invalid byte size {spec!r}: expected positive size like '64G'")
+    if isinstance(spec, int):
+        if spec <= 0:
+            raise ValueError(f"byte size must be > 0, got {spec}")
+        return int(spec)
+    raw = str(spec).strip()
+    m = _BYTE_SIZE_RE.match(raw)
+    if not m:
+        raise ValueError(f"invalid byte size {spec!r}: expected positive number with optional B/K/M/G/T suffix (e.g. '64G')")
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if not math.isfinite(val) or val <= 0.0 or unit not in _BYTE_SIZE_UNITS:
+        raise ValueError(f"invalid byte size {spec!r}: unsupported unit or non-positive value")
+    out = int(val * _BYTE_SIZE_UNITS[unit])
+    if out <= 0:
+        raise ValueError(f"byte size must be > 0, got {spec!r}")
+    return out
+
+
 def available_host_ram_bytes(
     *, meminfo_path: Path | None = None, cgroup_v2_max: Path | None = None,
     cgroup_v2_cur: Path | None = None, cgroup_v1_lim: Path | None = None,
@@ -105,8 +148,9 @@ def available_host_ram_bytes(
     cgroup_v2_root: Path | None = None, cgroup_v1_mem_root: Path | None = None,
     fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
+    max_host_ram_bytes: int | None = None,
 ) -> int | None:
-    """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom)."""
+    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap)."""
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     candidates: list[int] = []
     try:
@@ -141,7 +185,48 @@ def available_host_ram_bytes(
                 candidates.append(avail)
         except (AttributeError, OSError, ValueError):
             pass
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        candidates.append(int(max_host_ram_bytes))
+    raw_env_max = os.environ.get("FITQ_MAX_HOST_RAM_BYTES")
+    if raw_env_max is not None and raw_env_max.strip() != "":
+        try:
+            env_cap = parse_byte_size(raw_env_max.strip())
+            if env_cap > 0:
+                candidates.append(env_cap)
+        except ValueError:
+            pass
     return min(candidates) if candidates else fallback
+
+
+def resolve_sens_stream_ram_cap_bytes(
+    avail_host_ram: int,
+    eff_ram_shards: int,
+    *,
+    extra_per_shard_bytes: int,
+    shm_cache_bytes: int,
+    default_cap_fn,
+    raw_env_cap: str | None = None,
+    max_host_ram_bytes: int | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> int:
+    """Resolve per-shard sensitivity stream RAM cap honoring ``FITQ_SENS_STREAM_RAM_CAP_BYTES`` and ``--max-host-ram``."""
+    eff_avail = int(avail_host_ram)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        eff_avail = min(eff_avail, int(max_host_ram_bytes)) if eff_avail > 0 else int(max_host_ram_bytes)
+    if raw_env_cap is not None and raw_env_cap.strip() != "":
+        try:
+            env_cap = max(0, int(raw_env_cap.strip()))
+        except ValueError as e:
+            raise error_cls(
+                f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes"
+            ) from e
+        if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+            per_shard_max = max(0, int(max_host_ram_bytes) // max(1, int(eff_ram_shards)))
+            return min(env_cap, per_shard_max)
+        return env_cap
+    return int(default_cap_fn(
+        eff_avail, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_bytes, shm_cache_bytes=shm_cache_bytes,
+    ))
 
 
 def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:

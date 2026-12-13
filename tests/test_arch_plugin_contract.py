@@ -60,17 +60,33 @@ SHARED_FAMILY_INFRA_FILES = (
     "fitq/convert/families/registry.py",
 )
 
+_FAMILY_PLUGIN_DIR = ROOT / "fitq" / "convert" / "families"
+_SHARED_FAMILY_BASENAMES = frozenset({"base.py", "decoder.py", "_common.py", "registry.py"})
+
 FORBIDDEN_FAMILY_TOKENS = frozenset({
     "qwen", "qwen2", "qwen3", "qwen35", "qwen4", "qwen4x", "qwen3_5", "qwen3_8", "qwen2_moe", "qwen3_moe",
+    "qwen4_exp", "qwen4_moe", "qwen3_5_moe", "qwen3_8_27b",
     "inkling", "inkling2", "inkling2_loop", "inkling2_small",
     "glm", "glm5", "glm5n", "glm5_next",
     "deepseek", "deepseek_v3", "deepseek_v41",
     "ergo", "glimmer", "muse_glimmer",
     "gemma", "gemma2", "gemma3", "gemma3_text",
     "llama", "mistral", "mixtral", "phi3", "olmoe", "kolibri", "kolibri1", "nanbeige", "dflash",
+    "hy_v4_flash", "hunyuan", "minimax", "kimi", "hy4", "dfly", "dspark",
 })
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_IDENT_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _all_core_python_files() -> list[str]:
+    """Return every ``fitq/**/*.py`` file except per-family plugins under ``fitq/convert/families/<family>.py``."""
+    out: list[str] = []
+    for p in sorted((ROOT / "fitq").rglob("*.py")):
+        if p.parent == _FAMILY_PLUGIN_DIR and p.name not in _SHARED_FAMILY_BASENAMES:
+            continue
+        out.append(str(p.relative_to(ROOT)))
+    return out
 
 
 def _scan_forbidden_family_literals(
@@ -102,7 +118,8 @@ def _scan_forbidden_family_literals(
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip_ids:
             low = node.value.lower()
-            found = sorted({tok for tok in _TOKEN_RE.findall(low) if tok in forbidden})
+            toks = set(_TOKEN_RE.findall(low)) | set(_IDENT_RE.findall(low))
+            found = sorted(tok for tok in toks if tok in forbidden)
             if found:
                 violations.append((node.lineno, found, node.value[:80]))
     return violations
@@ -110,31 +127,25 @@ def _scan_forbidden_family_literals(
 
 # ---------------------------------------------------------------------------------------------------- 1. AST Invariant
 def test_zero_hardcoded_family_names_in_core():
-    """All 17 core files have 0 hardcoded model/family literals; shared family infra has 0 ergo/gemma branches."""
-    all_violations: list[str] = []
+    """ALL fitq/**/*.py core files (excluding fitq/convert/families/<family>.py) have 0 hardcoded model/family literals."""
+    core_files = _all_core_python_files()
+    assert len(core_files) >= 50, f"expected >= 50 core python files, got {len(core_files)}"
     for rel in CORE_FILES:
+        assert rel in core_files, f"missing core file: {rel}"
+    for rel in SHARED_FAMILY_INFRA_FILES:
+        assert rel in core_files, f"missing family infra file: {rel}"
+
+    all_violations: list[str] = []
+    for rel in core_files:
         p = ROOT / rel
-        assert p.is_file(), f"missing core file: {rel}"
         for lineno, tokens, snippet in _scan_forbidden_family_literals(p.read_text(encoding="utf-8"), filename=rel):
             all_violations.append(f"{rel}:{lineno}: {tokens} -> {snippet!r}")
     assert not all_violations, "Hardcoded family/model literals found in core files:\n" + "\n".join(all_violations)
 
-    infra_forbidden = frozenset({"ergo", "gemma", "gemma2", "gemma3", "gemma3_text"})
-    infra_violations: list[str] = []
-    for rel in SHARED_FAMILY_INFRA_FILES:
-        p = ROOT / rel
-        assert p.is_file(), f"missing family infra file: {rel}"
-        for lineno, tokens, snippet in _scan_forbidden_family_literals(
-            p.read_text(encoding="utf-8"), filename=rel, forbidden=infra_forbidden
-        ):
-            infra_violations.append(f"{rel}:{lineno}: {tokens} -> {snippet!r}")
-    assert not infra_violations, "Hardcoded family branches in shared family infra:\n" + "\n".join(infra_violations)
-
-    # Planted-fault RED controls: hardcoded "ergo" and "qwen4" MUST trip the AST guard
-    v_ergo = _scan_forbidden_family_literals('if st.arch.get("code_path") == "ergo":\n    pass\n')
-    assert v_ergo and "ergo" in v_ergo[0][1], "planted 'ergo' fault failed to trigger AST guard"
-    v_qwen = _scan_forbidden_family_literals('if model_type == "qwen4":\n    pass\n')
-    assert v_qwen and "qwen4" in v_qwen[0][1], "planted 'qwen4' fault failed to trigger AST guard"
+    # Planted-fault RED controls: hardcoded family names (including underscore tokens!) MUST trip the AST guard
+    for planted_tok in ("ergo", "qwen4", "inkling2", "hy_v4_flash", "hunyuan", "minimax", "kimi"):
+        v = _scan_forbidden_family_literals(f'if model_type == "{planted_tok}":\n    pass\n')
+        assert v and planted_tok in v[0][1], f"planted {planted_tok!r} fault failed to trigger AST guard"
 
 
 # ---------------------------------------------------------------------------------------------------- 2. Matrix A (All JSONs)

@@ -600,6 +600,14 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if len(gpus) > 1:
             raise QuantizeError("--clean-shard I/N cannot be combined with multi-GPU --gpus (use --clean-shard auto|off)")
         clean_shard = f"{cs_i}/{cs_n}"
+    raw_max_host_ram = getattr(a, "max_host_ram", None)
+    max_host_ram_bytes: int | None = None
+    if raw_max_host_ram is not None and str(raw_max_host_ram).strip() != "":
+        from fitq.convert.runner import parse_byte_size
+        try:
+            max_host_ram_bytes = parse_byte_size(raw_max_host_ram)
+        except ValueError as e:
+            raise QuantizeError(f"--max-host-ram: {e}") from None
     offload_argv: list[str] = []
     if offload_mode != "auto":
         offload_argv += ["--offload-experts", offload_mode]
@@ -861,6 +869,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 cmd += ["--max-tokens", sens_max_tokens_arg]
             if stream_wave_size != "auto":
                 cmd += ["--stream-wave-size", stream_wave_size]
+            if max_host_ram_bytes is not None:
+                cmd += ["--max-host-ram", str(max_host_ram_bytes)]
             cmd += [*(extra or ()), "--route-rows", "auto"]
             if opts["model_settings"]:
                 cmd += ["--model-settings", opts["model_settings"]]
@@ -1078,6 +1088,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
+        **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
         "stages": stages,
     }
     if auto_map_summary is not None:
@@ -1188,6 +1199,8 @@ def parser() -> argparse.ArgumentParser:
                        help="Max concurrent propagated streams per sensitivity wave: auto (default) or positive integer")
     g_adv.add_argument("--clean-shard", default="auto", metavar="auto|off|I/N",
                        help="Sensitivity clean-cache sharding: auto (default — row-sharded across multi-GPU), off, or explicit I/N")
+    g_adv.add_argument("--max-host-ram", default=None, metavar="SIZE",
+                       help="Optional host RAM ceiling for this run (e.g. 64G, 48GiB), capping sensitivity stream RAM budget on shared servers")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
@@ -1433,17 +1446,24 @@ def _argv_with_budget(argv: list[str], flag: str, minutes: float) -> list[str]:
     return _rewrite_flag(argv, flag, f"{max(minutes, 0.01):.2f}")
 
 
-def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, init_timeout_s: float = 3600.0,
-                          budget_min: float | None = None) -> int:
+def _run_moe_lead_workers(
+    stage: dict,
+    plan_map_result_path: Path | None,
+    *,
+    init_timeout_s: float = 3600.0,
+    extra_env: dict[str, str] | None = None,
+    budget_min: float | None = None,
+) -> int:
     """Run MoE lead (`--expert-workers --pipeline 2`) on gpus[0] + N-1 workers (`--worker`) on gpus[1:]."""
     mg, mod = stage["multi_gpu"], stage["module"]
     effort_auto = bool(stage.get("effort_auto", False))
+    base_env = dict(extra_env) if extra_env else {}
     def _maybe_patch(av: list[str]) -> list[str]:
         av = (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto)
               if plan_map_result_path is not None else list(av))
         return _argv_with_budget(av, "--budget-min", budget_min) if budget_min is not None else av
     lead_ready = Path(mg["work_dir"]) / "lead.ready"
-    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env=_gpu_env(mg["lead"]["gpu"]))
+    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env={**base_env, **_gpu_env(mg["lead"]["gpu"])})
     worker_procs: list[subprocess.Popen] = []
 
     def _is_lead_ready() -> bool:
@@ -1468,7 +1488,7 @@ def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, ini
             _terminate_procs([lead_proc])
             return 1
         for wspec in mg["workers"]:
-            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env=_gpu_env(wspec["gpu"])))
+            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env={**base_env, **_gpu_env(wspec["gpu"])}))
         while lead_proc.poll() is None:
             for wp in worker_procs:
                 wrc = wp.poll()
@@ -1528,7 +1548,8 @@ def main(argv: list[str] | None = None) -> int:
         automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
 
     stages, plan_map_result_path = plan["stages"], work_dir / "plan_map_result.json"
-    single_gpu_env = _gpu_env(gpus[0]) if gpus else {}
+    ram_env = {"FITQ_MAX_HOST_RAM_BYTES": str(int(plan["max_host_ram_bytes"]))} if plan.get("max_host_ram_bytes") else {}
+    single_gpu_env = {**ram_env, **(_gpu_env(gpus[0]) if gpus else {})}
 
     def _fail_stage(sn: str, msg: str) -> int:
         state["stages"][sn] = {"state": StageState.FAILED.value, "rc": 2}
@@ -1565,7 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
             elif sname == "plan_map":
                 rc = _run_plan_map_stage(stage)
             elif sname == "sensitivity" and "multi_gpu" in stage:
-                rc = _run_parallel_shard_merge(stage)
+                rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
             elif sname == "hout":
                 saved_hout = state.get("hout_exec_plan")
                 try:
@@ -1581,7 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
                         eff_stage = _hout_stage_with_segment(eff_stage, str(a.hout_segment))
                     if "multi_gpu" in eff_stage:
                         rc = _run_parallel_shard_merge(
-                            eff_stage, extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                            eff_stage, extra_env={**ram_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
                             keep_work=bool(plan.get("keep_work", False)),
                             deadline=None if left is None else time.time() + left * 60.0,
                         )
@@ -1610,7 +1631,10 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     mg = stage.get("multi_gpu")
                     if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                        rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None, budget_min=left)
+                        rc = _run_moe_lead_workers(
+                            stage, plan_map_result_path if has_plan_map else None,
+                            extra_env=ram_env or None, budget_min=left,
+                        )
                     else:
                         if mg:
                             kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
@@ -1621,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
                                                               effort_auto=bool(stage.get("effort_auto", False)))
                             if has_plan_map else stage["argv"]
                         )
-                        env_c = _gpu_env(mg["gpus"][0]) if mg else (dict(single_gpu_env) or None)
+                        env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
                         if left is not None:
                             stage_argv = _argv_with_budget(stage_argv, "--budget-min", left)
                         rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
@@ -1629,7 +1653,7 @@ def main(argv: list[str] | None = None) -> int:
                     return _fail_stage(sname, str(e))
             else:
                 rc = _run_stage_subprocess(stage["module"], stage["argv"],
-                                           extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else None)
+                                           extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else (ram_env or None))
 
             if rc == 0:
                 state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}

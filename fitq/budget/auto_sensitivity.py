@@ -121,8 +121,10 @@ from fitq.convert.runner import (
     extract_experts_inputs as _extract_experts_inputs,
     free_cuda_mem as _runner_free_cuda_mem,
     looped_vram_reserve_gib as _looped_vram_reserve_gib,
+    parse_byte_size as _parse_byte_size,
     ple_ctx as _runner_ple_ctx,
     proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
+    resolve_sens_stream_ram_cap_bytes as _resolve_sens_stream_ram_cap_bytes,
     resolve_unit_params,
     run_app as _run_app,
     same_device as _same_device,
@@ -662,7 +664,7 @@ def run_auto_sensitivity(
     clean_shard: str | None = None, route_only_slice: str | None = None,
     clean_merge: int | None = None, stream_wave_size: int | str = "auto",
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
-    expert_source: str = "auto",
+    expert_source: str = "auto", max_host_ram_bytes: int | None = None,
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
@@ -753,7 +755,7 @@ def run_auto_sensitivity(
             arch.read_pool = own_read_pool
         sched_info = arch_schedule_info(arch, n_layers=n_layers)
         sched, is_looped, has_history, apps_of = sched_info.sched, sched_info.is_looped, sched_info.has_history, sched_info.apps_of
-        avail_host_ram = _available_host_ram_bytes()
+        avail_host_ram = _available_host_ram_bytes(max_host_ram_bytes=max_host_ram_bytes)
         raw_cache_cap = (
             min(32 << 30, max(1 << 30, int(max(0, avail_host_ram) * 0.20) // max(1, num_shards)))
             if is_looped else 0
@@ -832,18 +834,14 @@ def run_auto_sensitivity(
                     extra_per_shard_ram += 8 << 30
         if is_moe and offload_experts != "never":
             extra_per_shard_ram += min(4 << 30, max(0, int(getattr(arch, "moe_layer_bytes", 0)) or (3 << 30)))
-        raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
-        if raw_env_cap is not None and raw_env_cap.strip() != "":
-            try:
-                stream_ram_cap_bytes = max(0, int(raw_env_cap.strip()))
-            except ValueError as e:
-                raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
-        else:
-            est_shm = ((len(sched) + 1) * B * S * int(getattr(arch, "D", 0) or 0) * 4) if write_clean_cache else 0
-            shm_cache_b = _shm_dir_bytes(cache_path, fallback_bytes=est_shm)
-            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(
-                avail_host_ram, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_ram, shm_cache_bytes=shm_cache_b,
-            )
+        est_shm = ((len(sched) + 1) * B * S * int(getattr(arch, "D", 0) or 0) * 4) if write_clean_cache else 0
+        shm_cache_b = _shm_dir_bytes(cache_path, fallback_bytes=est_shm)
+        stream_ram_cap_bytes = _resolve_sens_stream_ram_cap_bytes(
+            avail_host_ram, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_ram,
+            shm_cache_bytes=shm_cache_b, default_cap_fn=_default_stream_ram_cap_bytes,
+            raw_env_cap=os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES"),
+            max_host_ram_bytes=max_host_ram_bytes, error_cls=AutoSensitivityError,
+        )
 
         def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):
             return _runner_ple_ctx(arch, layers_seq, *(tok_ids_list if tok_ids_list else (ids,)), max_bytes=ple_cache_cap)
@@ -2000,6 +1998,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="Within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="Experts per GPU transfer chunk")
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"], help="How offloaded routed experts are backed on host (default: auto)")
+    p.add_argument("--max-host-ram", default=None, metavar="SIZE", help="Optional host RAM ceiling (e.g. 64G) capping stream RAM budget")
     return p
 
 
@@ -2028,6 +2027,7 @@ def main(argv: list[str] | None = None) -> int:
             stream_wave_size=a.stream_wave_size,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source,
+            max_host_ram_bytes=(_parse_byte_size(a.max_host_ram) if a.max_host_ram else None),
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
