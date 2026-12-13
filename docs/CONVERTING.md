@@ -162,6 +162,7 @@ fitq quantize \
 ```
 
 - **Multi-card serving (`--cards 2` or `--cards 4`):** Automatically sets `--tp-safe N` so column-sharded Hadamard blocks (`o_proj`, `down_proj`, etc.) never cross a tensor-parallel split boundary. You can also set `--tp-safe 2` (or `4`, `8`) manually when sizing by `--bpw` or `--target-gb`.
+- **Mixed-GPU & Pipeline-Parallel planning (`--vram 32G,24G` / `--parallel pp`):** Pass comma-separated per-card capacities (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) to automatically plan an exact Pipeline-Parallel (`--parallel pp`, `tp_safe=1`) stage split accounting for Stage 0 embeddings/vision, final-stage `lm_head`/drafter, and per-card KV/scratch/reserve headroom, outputting the exact `VLLM_PP_LAYER_PARTITION` split. You can also pass `--parallel pp` explicitly with symmetric cards (`--vram 24G --cards 2 --parallel pp`).
 - **Optional drafter reservation:** Pass `--drafter t6` (or `--drafter 1.2GiB`) to reserve VRAM for a speculative drafter when computing your budget.
 - **Prompt / prefix caches (`--reserve`):** `--vram` budgets the active KV cache (`--context` × `--users`), runtime scratch, and a default `2.0 GiB` safety reserve per card (assuming any secondary prompt/prefix cache lives in host RAM or spills there cleanly). If you want extra GPU VRAM kept open for an on-GPU prompt or prefix cache, raise `--reserve` (for example, `--reserve 6GiB`).
 
@@ -438,7 +439,7 @@ FITQ Held-Out Evaluation Report
 - **Top-1 / Top-5 agreement:** How often the quantized model's #1 next-token choice matches the original model's #1 choice (and how often the original's #1 stays in the quantized top-5).
 - **High-confidence flips (`p ≥ 0.90`):** The most practical "sanity check" metric. When the original model is `≥ 90%` confident about the next token (syntax, variable names, facts, JSON punctuation), how often does the quantized model disagree? Strong quants stay very low relative to the model's BF16 floor (often `< 0.05%–0.15%`, and `0.00%–0.03%` on code/math/structured domains).
 - **Perplexity (`orig` vs. `quant`):** Lower is better; check relative delta (`+0.2%` to `+2%` is typical for strong quants; a sudden `+10%+` jump signals a broken calibration or overly aggressive bit budget).
-- **In-sample overlap warning:** If you accidentally pass the exact same packed calibration file to `fitq eval`, FITQ detects the matching SHA-256 in `fitq_stats.json` and prints a loud warning.
+- **In-sample overlap warning:** FITQ automatically records compact hashes of whitespace-normalized calibration documents in `manifest.json` and `fitq_stats.json` (zero binary format change). If any evaluated document overlaps the calibration corpus — or if the exact same packed calibration file SHA-256 is passed to `fitq eval` — FITQ sets `in_sample_warning: true`, reports the overlap count and domains, and prints a loud warning.
 
 ---
 
@@ -450,7 +451,8 @@ FITQ Held-Out Evaluation Report
 |---|---|---|
 | `--model` | *(required)* | Local HF model dir or Hub repo ID |
 | `--out` | *(required)* | Output FITQ model folder |
-| `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`) |
+| `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`; supports comma-separated per-card capacities such as `--vram 32G,24G`) |
+| `--parallel` | auto (`tp` scalar, `pp` comma-list) | Multi-card serving layout for `--vram` planning: `tp` (tensor parallel) \| `pp` (pipeline parallel, prints `VLLM_PP_LAYER_PARTITION`) |
 | `--text` | Bundled 7-domain corpus (offline) | Calibration source (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
 | `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, asymmetric `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
 | `--effort` | `2x` (`max`), `1x` (`standard`/`fast`) | Trellis search effort override: `1x`, `2x` (asymmetric per-code max effort: `t2=2048`, `t2p5=1024`, `t3=512` constrained, `t3p5`–`t6=1024` dense / `512` routed), or `keep<N>` |
@@ -497,6 +499,7 @@ FITQ Held-Out Evaluation Report
 | `--teacher-noise-rows` | `12` | Domain-stratified row count used for the Teacher BF16 noise-floor check (`+4` long rows when the `16K` pass runs with `bs >= 2`) |
 | `--batch-size` | auto | Explicit batch size for exact cross-GPU A/B reproducibility |
 | `--domain-weights` | equal | Domain sampling weights (e.g. `chat=1,code=1,math=1,...`) |
+| `--dump-flips` | *(optional)* | Write per-flip JSONL diagnostics (`doc_id`, `domain`, `sub_domain`, `pos`, margins, KL, top-1 IDs) for every high-confidence flip |
 | `--out` | *(optional)* | Save full machine-readable `fitq-eval/1` JSON report to a file |
 | `--json` | off | Print the JSON report to stdout instead of the formatted table |
 
