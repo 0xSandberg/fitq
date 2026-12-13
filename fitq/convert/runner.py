@@ -500,6 +500,11 @@ def run_app(arch, layer, phys_l: int, x: torch.Tensor, ids: torch.Tensor, app_id
     return arch.run_layer(layer, phys_l, x, ids)
 
 
+def arch_has_ple_cache(arch) -> bool:
+    """Return True iff ``arch`` declares host-side PLE/Engram lookup tables via ``st.caps.has_ple``."""
+    return bool(getattr(getattr(getattr(arch, "st", None), "caps", None), "has_ple", False))
+
+
 def ple_ctx(arch, layers: list[int], *ids: torch.Tensor, max_bytes: int | None = None):
     """Return ``arch.ple_cache(layers, *ids[, max_bytes=...])`` context manager when supported, else ``nullcontext()``."""
     if hasattr(arch, "ple_cache"):

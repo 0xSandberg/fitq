@@ -55,6 +55,8 @@ from fitq.format.container import HxFile, resolve_weights_path
 from fitq.format.hadamard import RHT
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
+    arch_has_history as _arch_has_history,
+    arch_uses_eager_or_history as _arch_uses_eager_or_history,
     batch_size_from_free_bytes as _batch_size_from_free_bytes,
     extract_flip_records as _extract_flip_records,
     parse_eval_gpus,
@@ -80,11 +82,14 @@ from fitq.eval_text import (
 )
 from fitq.eval_weights import (
     _apply_hx_layer,
+    _collect_hx_embed_norm_overrides,
+    _collect_hx_final_overrides,
     _decode_packed_batch,
     _decode_packed_batch_tensors,
     _input_rht,
     _unrotate_weight_batch,
     _weight_in_rotated,
+    _with_module_overrides,
 )
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -184,16 +189,6 @@ def _kish_eff_n(weights: np.ndarray) -> float:
     return (s * s) / sq if sq > 0.0 else 0.0
 
 
-def _arch_uses_eager_or_history(arch) -> bool:
-    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
-    if arch is None:
-        return False
-    if hasattr(arch, "history_refs") or hasattr(arch, "final_blocks"):
-        return True
-    tc = getattr(arch, "tc", None)
-    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
-
-
 def _effective_batch_size(
     batch_size: int | None,
     seq_len: int,
@@ -215,8 +210,7 @@ def _effective_batch_size(
 def _run_final(arch, h_slice: torch.Tensor, *, chunk_tokens: int = 4096) -> torch.Tensor:
     """Run ``arch.final(h_slice)``, chunking along tokens for long sequences on history-carrying models."""
     s = int(h_slice.shape[1])
-    has_hist = hasattr(arch, "history_refs") or hasattr(arch, "final_blocks")
-    if has_hist and s >= 8192 and chunk_tokens > 0:
+    if _arch_has_history(arch) and s >= 8192 and chunk_tokens > 0:
         parts = [arch.final(h_slice[:, t0 : min(s, t0 + chunk_tokens)]) for t0 in range(0, s, chunk_tokens)]
         return torch.cat(parts, dim=1)
     return arch.final(h_slice)
@@ -569,6 +563,7 @@ def _score_logit_pair(
     dev: torch.device,
     row_lens: list[int] | None = None,
     cmp_head_u: RHT | None = None,
+    cmp_final_overrides: list[tuple[nn.Module, str, torch.Tensor]] | None = None,
     return_top1_prob: bool = False,
     flips_out: list[dict[str, Any]] | None = None,
     err_label: str = "logit evaluation",
@@ -597,7 +592,8 @@ def _score_logit_pair(
         if active_idx.numel() == 0:
             continue
         ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
-        cmp_f = _run_final(arch, h_cmp[r0:r1, :b_len])[:, :b_pred, :]
+        with _with_module_overrides(cmp_final_overrides):
+            cmp_f = _run_final(arch, h_cmp[r0:r1, :b_len])[:, :b_pred, :]
         ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
         cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
         tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
@@ -760,17 +756,28 @@ def _run_eval_passes(
     tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
     orig_head = quant_head = q_embed_w = None
+    embed_norm_overrides: list[tuple[nn.Module, str, torch.Tensor]] = []
+    final_overrides: list[tuple[nn.Module, str, torch.Tensor]] = []
     quant_cache: dict[int, nn.Module] = {}
     prefetcher: LayerPrefetcher | None = None
 
     try:
-        # 1. Embeddings (original vs. quantized) — load q_embed_w ONCE across all passes
+        # 1. Embeddings (original vs. quantized, including exact embeddings) — load q_embed_w ONCE across all passes
         embed_tname = lin_names.get((-1, "embed_tokens"))
-        if embed_tname is None and arch.st.embedding_name in hx.tensors and hx.entry(arch.st.embedding_name)["kind"] != "exact":
-            embed_tname = arch.st.embedding_name
+        if embed_tname is None:
+            for cand_emb in (
+                getattr(getattr(arch, "st", None), "embedding_name", None),
+                getattr(arch, "embed_name", None),
+                getattr(getattr(hx, "names", None), "embedding", None),
+            ):
+                if cand_emb and cand_emb in hx.tensors and cand_emb not in getattr(hx, "skipped", ()):
+                    embed_tname = cand_emb
+                    break
         if embed_tname is not None:
             q_embed_w = hx.weight(embed_tname).to(device=arch.dev, dtype=arch.dtype)
-            tensors_applied += 1
+            if hx.entry(embed_tname)["kind"] != "exact":
+                tensors_applied += 1
+        embed_norm_overrides = _collect_hx_embed_norm_overrides(arch, hx)
 
         # Pin hidden states directly on GPU during embedding when they fit in pin_budget,
         # avoiding a transient 2x CPU RAM spike before moving them to GPU.
@@ -798,13 +805,15 @@ def _run_eval_passes(
                     ps["orig_h"] = _run_batched_embed(
                         arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
                     )
-                    if q_embed_w is not None:
+                    if q_embed_w is not None or embed_norm_overrides:
                         orig_embed_w = arch.embed_w
                         try:
-                            arch.embed_w = q_embed_w
-                            ps["quant_h"] = _run_batched_embed(
-                                arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
-                            )
+                            if q_embed_w is not None:
+                                arch.embed_w = q_embed_w
+                            with _with_module_overrides(embed_norm_overrides):
+                                ps["quant_h"] = _run_batched_embed(
+                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
+                                )
                         finally:
                             arch.embed_w = orig_embed_w
                     else:
@@ -818,13 +827,15 @@ def _run_eval_passes(
                     ps["orig_h"] = _run_batched_embed(
                         arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
                     )
-                    if q_embed_w is not None:
+                    if q_embed_w is not None or embed_norm_overrides:
                         orig_embed_w = arch.embed_w
                         try:
-                            arch.embed_w = q_embed_w
-                            ps["quant_h"] = _run_batched_embed(
-                                arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
-                            )
+                            if q_embed_w is not None:
+                                arch.embed_w = q_embed_w
+                            with _with_module_overrides(embed_norm_overrides):
+                                ps["quant_h"] = _run_batched_embed(
+                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
+                                )
                         finally:
                             arch.embed_w = orig_embed_w
                     else:
@@ -985,7 +996,8 @@ def _run_eval_passes(
                     del layer
                 _maybe_clear_cuda(dev)
 
-        # 3. Final norm + output head + chunked fp32 logit metrics (head loaded ONCE for all passes)
+        # 3. Final norm + output head + chunked fp32 logit metrics (head & final overrides loaded ONCE for all passes)
+        final_overrides = _collect_hx_final_overrides(arch, hx)
         orig_head = arch.head_weight().to(device=dev, dtype=dt)
         head_tname = lin_names.get((-1, "lm_head"))
         if head_tname is None and hasattr(arch, "st") and arch.st.head_name in hx.tensors:
@@ -1029,7 +1041,8 @@ def _run_eval_passes(
                     arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
-                    cmp_head_u=head_u, return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
+                    cmp_head_u=head_u, cmp_final_overrides=final_overrides,
+                    return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
                 )
                 tn_scored: dict[str, np.ndarray] | None = None
                 tn_mask_np: np.ndarray | None = None
@@ -1075,7 +1088,7 @@ def _run_eval_passes(
         quant_cache.clear()
         for ps in states:
             ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
-        del orig_head, quant_head, q_embed_w
+        del orig_head, quant_head, q_embed_w, embed_norm_overrides, final_overrides
         if dev.type == "cuda":
             free_cuda_mem(dev)
 

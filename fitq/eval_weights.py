@@ -3,6 +3,10 @@
 """FITQ weight decoding, batched GPU unrotation, and layer weight/A8 hook binding for ``fitq.eval``."""
 from __future__ import annotations
 
+import contextlib
+import re
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -128,6 +132,117 @@ def _unrotate_weight_batch(
     return X.to(Wr_batch.dtype)
 
 
+_EXACT_SKIP_ROLES = frozenset({"table", "table_const", "vision", "mtp", "embedding", "head"})
+
+
+def _assign_param_tensor(p: torch.Tensor, val: torch.Tensor) -> None:
+    """Assign ``val`` onto ``p``, detaching CPU storage so read-only PROT_READ mmaps never SIGSEGV."""
+    dst = val.to(device=p.device, dtype=p.dtype)
+    if p.device.type == "cpu":
+        p.data = dst.contiguous()
+    else:
+        p.data.copy_(dst)
+
+
+@contextlib.contextmanager
+def _with_module_overrides(overrides: list[tuple[nn.Module, str, torch.Tensor]] | None):
+    """Temporarily replace module parameters/buffers (e.g. quantized final norm / hc_head) without modifying originals."""
+    if not overrides:
+        yield
+        return
+    saved: list[tuple[nn.Module, str, bool, Any]] = []
+    try:
+        for mod, pname, val in overrides:
+            sub = mod
+            parts = pname.split(".")
+            for part in parts[:-1]:
+                sub = getattr(sub, part)
+            leaf = parts[-1]
+            if leaf in sub._parameters:
+                saved.append((sub, leaf, True, sub._parameters[leaf]))
+                sub._parameters[leaf] = nn.Parameter(val, requires_grad=False)
+            elif leaf in sub._buffers:
+                saved.append((sub, leaf, False, sub._buffers[leaf]))
+                sub._buffers[leaf] = val
+        yield
+    finally:
+        for sub, leaf, is_param, orig in reversed(saved):
+            if is_param:
+                sub._parameters[leaf] = orig
+            else:
+                sub._buffers[leaf] = orig
+
+
+def _collect_module_hx_overrides(
+    mod: nn.Module | None,
+    hx: HxFile,
+    *,
+    name_candidates_fn,
+    label: str,
+) -> list[tuple[nn.Module, str, torch.Tensor]]:
+    """Collect ``(mod, param_name, tensor)`` overrides from ``hx`` for every matching tensor on ``mod``."""
+    if not isinstance(mod, nn.Module):
+        return []
+    skipped = getattr(hx, "skipped", ())
+    all_t = {**dict(mod.named_buffers()), **dict(mod.named_parameters())}
+    overrides: list[tuple[nn.Module, str, torch.Tensor]] = []
+    for pname, p in all_t.items():
+        tname = next((c for c in name_candidates_fn(pname) if c in hx.tensors and c not in skipped), None)
+        if tname is None:
+            continue
+        w = hx.weight(tname)
+        if tuple(w.shape) != tuple(p.shape):
+            raise EvalError(
+                f"{label}: shape mismatch for {tname!r}: FITQ {tuple(w.shape)} != model {tuple(p.shape)}"
+            )
+        overrides.append((mod, pname, w.to(device=p.device, dtype=p.dtype)))
+    return overrides
+
+
+def _collect_hx_final_overrides(arch, hx: HxFile) -> list[tuple[nn.Module, str, torch.Tensor]]:
+    """Collect ``exact`` (or stored) overrides for ``arch.norm`` and ``arch.hc_head`` from ``hx``."""
+    st_obj = getattr(arch, "st", None)
+    st_prefix = str(getattr(st_obj, "prefix", "") or "")
+    final_norm_name = str(getattr(st_obj, "final_norm_name", "") or f"{st_prefix}norm.weight")
+    norm_stem = final_norm_name[: -len(".weight")] if final_norm_name.endswith(".weight") else final_norm_name
+
+    def _norm_cands(pname: str) -> list[str]:
+        if pname == "weight":
+            cands = [final_norm_name, f"{st_prefix}norm.weight", "model.norm.weight", "norm.weight"]
+        else:
+            cands = [f"{norm_stem}.{pname}", f"{st_prefix}norm.{pname}", f"model.norm.{pname}", f"norm.{pname}"]
+        return list(dict.fromkeys(cands))
+
+    overrides = _collect_module_hx_overrides(
+        getattr(arch, "norm", None), hx, name_candidates_fn=_norm_cands, label="Final norm",
+    )
+
+    hc_head = getattr(arch, "hc_head", None)
+    if isinstance(hc_head, nn.Module):
+        def _hc_cands(pname: str) -> list[str]:
+            cands = [f"{st_prefix}hc_head.{pname}", f"hc_head.{pname}"]
+            return list(dict.fromkeys(cands))
+
+        overrides.extend(
+            _collect_module_hx_overrides(hc_head, hx, name_candidates_fn=_hc_cands, label="Final hc_head")
+        )
+    return overrides
+
+
+def _collect_hx_embed_norm_overrides(arch, hx: HxFile) -> list[tuple[nn.Module, str, torch.Tensor]]:
+    """Collect ``exact`` overrides for ``arch.embed_norm`` (when present) from ``hx``."""
+    embed_norm = getattr(arch, "embed_norm", None)
+    if not isinstance(embed_norm, nn.Module):
+        return []
+    st_obj = getattr(arch, "st", None)
+    st_prefix = str(getattr(st_obj, "prefix", "") or "")
+
+    def _en_cands(pname: str) -> list[str]:
+        return list(dict.fromkeys([f"{st_prefix}embed_norm.{pname}", f"embed_norm.{pname}"]))
+
+    return _collect_module_hx_overrides(embed_norm, hx, name_candidates_fn=_en_cands, label="Embed norm")
+
+
 def _apply_hx_layer(
     arch,
     layer,
@@ -139,16 +254,20 @@ def _apply_hx_layer(
     sim_tp: int = 1,
     skipped_tables: list[str] | None = None,
 ) -> tuple[int, int]:
-    """Overwrite quantized weights in decoder ``layer`` from ``hx``.
+    """Overwrite quantized AND exact weights in decoder ``layer`` from ``hx``.
 
     Under ``activation="a8"`` (FORMAT.md §9.2), rotated packed/plain8 matrices (``rot_in > 1``)
     are loaded in their input-rotated basis ``W_c`` (with exact BF16 ``hi/lo`` split when running
     in BF16) and paired with per-token rotated INT8 activation quantization.
+    All ``kind == "exact"`` layer tensors (norms, MoE routers, biases, SSM parameters, protected
+    linears) are also copied from ``hx`` so evaluation matches serving weights bit-for-bit.
     When ``sim_tp > 1``, K-sharded (row-parallel) linears and MoE ``down`` projections simulate
     per-rank TP=N activation amax/quantization and BF16 partial-sum reduction.
-    Returns ``(tensors_applied, a8_matrices_bound)``.
+    Returns ``(quantized_tensors_applied, a8_matrices_bound)``.
     """
     params = dict(layer.named_parameters())
+    buffers = dict(layer.named_buffers())
+    all_tensors = {**buffers, **params}
     modules = dict(layer.named_modules())
     st_obj = arch.st if hasattr(arch, "st") else None
     inv_local, renames = build_ckpt_local_inv(st_obj)
@@ -158,6 +277,7 @@ def _apply_hx_layer(
     applied = 0
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
+    applied_tnames: set[str] = set()
 
     for (li, short_name), tname in sorted(lin_names.items()):
         if li != layer_idx:
@@ -168,13 +288,13 @@ def _apply_hx_layer(
                 skipped_tables.append(tname)
             continue
         candidates = candidate_param_keys(short_name, inv_local, renames)
-        target_key = next((c for c in candidates if c in params), None)
+        target_key = next((c for c in candidates if c in all_tensors), None)
         if target_key is None:
             raise EvalError(
                 f"Layer {layer_idx}: quantized tensor {tname!r} (short={short_name!r}) "
                 f"does not match any parameter on {type(layer).__name__}"
             )
-        p = params[target_key]
+        p = all_tensors[target_key]
         mod_path = target_key[: -len(".weight")] if target_key.endswith(".weight") else target_key
         mod = modules.get(mod_path)
         u_in: RHT | None = None
@@ -196,7 +316,7 @@ def _apply_hx_layer(
                     f"(K={k_lin}, rot_in={u_in.b}; checkpoint requires --tp-safe {eff_sim_tp})"
                 )
             lin_tp = eff_sim_tp
-        if u_in is not None and type(mod) is nn.Linear:
+        if u_in is not None and isinstance(mod, nn.Linear) and type(mod).forward is nn.Linear.forward:
             w = _weight_in_rotated(hx, tname)
             if tuple(w.shape) != tuple(p.shape):
                 raise EvalError(
@@ -204,11 +324,7 @@ def _apply_hx_layer(
                 )
             w_hi = w.to(device=p.device, dtype=p.dtype)
             w_lo = (w.to(device=p.device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16) if p.dtype == torch.bfloat16 else None
-            if p.device.type == "cpu":
-                # Detach CPU parameters instead of writing in place in case they alias read-only checkpoint mmap pages.
-                p.data = w_hi.contiguous()
-            else:
-                p.data.copy_(w_hi)
+            _assign_param_tensor(p, w_hi)
             _bind_a8_linear(mod, u_in, w_lo=w_lo, tp_ranks=lin_tp)
             a8_bound += 1
         else:
@@ -217,15 +333,71 @@ def _apply_hx_layer(
                 raise EvalError(
                     f"Layer {layer_idx}: shape mismatch for {tname!r}: FITQ {tuple(w.shape)} != model {tuple(p.shape)}"
                 )
-            w_dst = w.to(device=p.device, dtype=p.dtype)
-            if p.device.type == "cpu":
-                p.data = w_dst.contiguous()
-            else:
-                p.data.copy_(w_dst)
+            _assign_param_tensor(p, w)
             if u_in is not None and isinstance(mod, nn.Module):
                 _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp)
                 a8_bound += 1
+        applied_tnames.add(tname)
         applied += 1
+
+    # Load ALL kind == "exact" layer tensors from model.fitq (norms, routers, biases, SSM params, protected linears)
+    layer_pfx = (
+        arch.layer_prefix(layer_idx)
+        if hasattr(arch, "layer_prefix")
+        else (st_obj.layer_prefix(layer_idx) if (st_obj is not None and hasattr(st_obj, "layer_prefix")) else None)
+    )
+    skipped_set = getattr(hx, "skipped", ())
+    tx_rules = getattr(getattr(st_obj, "caps", None), "checkpoint_transposes", ()) or ()
+    tx_names = {str(m) for m, _ in tx_rules}
+    layer_re = re.compile(rf"(?:^|\.)layers\.{int(layer_idx)}\.(.+)$") if layer_pfx is None else None
+    for tname in sorted(hx.tensors):
+        if tname in applied_tnames or tname in skipped_set:
+            continue
+        ent_ex = hx.tensors[tname]
+        if ent_ex.get("kind") != "exact":
+            continue
+        role_ex = str(ent_ex.get("role", ""))
+        if role_ex == "table":
+            if (layer_pfx is not None and tname.startswith(layer_pfx)) or (
+                layer_pfx is None and ent_ex.get("layer") == layer_idx
+            ):
+                if skipped_tables is not None and tname not in skipped_tables:
+                    skipped_tables.append(tname)
+            continue
+        if role_ex in _EXACT_SKIP_ROLES:
+            continue
+        if layer_pfx is not None:
+            if not tname.startswith(layer_pfx):
+                continue
+            short_ex = tname[len(layer_pfx) :]
+        else:
+            if ent_ex.get("layer") != layer_idx:
+                continue
+            assert layer_re is not None
+            m_ex = layer_re.search(tname)
+            if not m_ex:
+                continue
+            short_ex = m_ex.group(1)
+        cands_ex = [short_ex] + [c for c in candidate_param_keys(short_ex, inv_local, renames) if c != short_ex]
+        target_key = next((c for c in cands_ex if c in all_tensors), None)
+        if target_key is None:
+            continue
+        p_ex = all_tensors[target_key]
+        w_ex = hx.weight(tname)
+        if tuple(w_ex.shape) != tuple(p_ex.shape):
+            if (
+                w_ex.dim() >= 2
+                and (short_ex in tx_names or target_key in tx_names)
+                and tuple(w_ex.transpose(-2, -1).shape) == tuple(p_ex.shape)
+            ):
+                w_ex = w_ex.transpose(-2, -1).contiguous()
+            else:
+                raise EvalError(
+                    f"Layer {layer_idx}: exact tensor shape mismatch for {tname!r}: "
+                    f"FITQ {tuple(w_ex.shape)} != model {tuple(p_ex.shape)}"
+                )
+        _assign_param_tensor(p_ex, w_ex)
+        applied_tnames.add(tname)
 
     ex_map = hx._experts.get(layer_idx)
     if ex_map is not None:

@@ -158,6 +158,23 @@ def write_flips_jsonl(
     return len(lines)
 
 
+def arch_has_history(arch) -> bool:
+    """Return True iff ``arch`` carries attention-residual or cross-layer history."""
+    if arch is None:
+        return False
+    return bool(getattr(arch, "has_history", False)) or hasattr(arch, "final_blocks")
+
+
+def arch_uses_eager_or_history(arch) -> bool:
+    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
+    if arch is None:
+        return False
+    if arch_has_history(arch):
+        return True
+    tc = getattr(arch, "tc", None)
+    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
+
+
 def _model_dir_uses_eager_or_history(orig_dir: Path | None) -> bool:
     """Detect models using eager attention or carried attention-residual history from ``config.json``."""
     if orig_dir is None:

@@ -114,6 +114,7 @@ from fitq.convert.runner import (
     LayerPrefetcher as _LayerPrefetcher,
     RoutingTap,
     apply_expert_gate as _apply_expert_gate,
+    arch_has_ple_cache as _arch_has_ple_cache,
     arch_schedule_info,
     available_host_ram_bytes as _available_host_ram_bytes,
     check_cold_expert_coverage as _check_cold_expert_coverage,
@@ -818,7 +819,7 @@ def run_auto_sensitivity(
         routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
         re_counts_done_layers: set[int] = set()
         eff_ram_shards = cs_num if clean_shard else num_shards
-        has_ple_cache = hasattr(arch, "ple_cache")
+        has_ple_cache = _arch_has_ple_cache(arch)
         ple_cache_cap = _default_ple_cache_bytes(avail_host_ram, eff_ram_shards) if has_ple_cache else None
         extra_per_shard_ram = 0
         if has_ple_cache:
