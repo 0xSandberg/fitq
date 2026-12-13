@@ -3,6 +3,34 @@
 All notable changes to the `fitq` converter and tooling are documented here.
 The **FITQ binary format (`FORMAT.md` v1.0)** remains frozen and 100% backward-compatible across all `1.0.x` releases.
 
+## [1.0.5] — 2026-12-13
+
+> **Binary format unchanged:** Every `.fitq` checkpoint created by `1.0.5` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines.
+
+### Performance & Memory Fixes
+- **Sensitivity sweep `_AttnMemo` VRAM release (`fitq/budget/auto_sensitivity.py`, PR `#31`, thanks [`@0xSandberg`](https://github.com/0xSandberg)):**
+  - Clears `attn_memo = None` right after `del layer_mod` in all five sensitivity sweep loops so previous-layer attention/MLP/MoE weights are released before the next layer is built (eliminating ~27 GiB of redundant retained VRAM on large MoE sweeps and preventing spurious `--offload-experts auto` host-RAM OOMs). Zero numerical change.
+- **Blackwell `sm_120` / `sm_121` accelerated fused SyAv `t2` & `t3` encoding (`fitq/convert/enc/syav_fused.cu`, PR `#32`, supersedes `#29`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds a 320-thread 3-block/SM zero-ring `t2 keep=2048` states-only kernel on `sm_120`/`sm_121` with a conservative `dp4a` integer-bound pre-filter, exact FP32 scoring, exact tie-break fixup, and automatic retry fallback (plus the 5120-entry hit buffer for other `t2 keep=2048` calls), alongside warp-distributed small parent groups for `t3 keep=128`.
+  - Dispatch on `sm_80` and other architectures is unchanged; `0`-bit exact parity verified against `pmfast32` on both unmodified `sm_80` and forced-`sm12x` paths, with `0` warnings across `sm_80`/`sm_120`/`sm_121` and `0 B` spills across all `syav_fused_kern`/`syav_retry_kern` kernels and every hot `t2` fast-path stage (`prepare`, `eval_hits`, `dedup_smem`, `select_beam`, `flush_err4m_2x`) on `sm_120`/`sm_121`.
+- **Batched FP64 Cholesky inverse across lockstep jobs (`fitq/convert/rounding.py`, `fitq/convert/twosided.py`, PR `#33`, thanks [`@MiaAI-Lab`](https://github.com/MiaAI-Lab)):**
+  - Adds memory-chunked `hinv_chol_batch()`, `precompute_ldlq_batch()`, and `precompute_twosided_in_batch()` to batch same-shape CUDA FP64 Hessian factorizations across lockstep jobs in `ldlq_multi()` and `ldlq2_multi()` (covering one-sided `H_in`, two-sided `H_in`, dense 2D `Hop`, and 3D block-diagonal `Hob` output factors).
+  - Preserves scalar-identical dead-column zeroing (`masked_fill_`), per-matrix live-diagonal damping, column-major inner strides `(1, n)`, exact per-tensor `HessianError` reporting (no silent retry), wide-Hessian host-`Hop` placement, and logged OOM fallback to per-item `hinv_chol`.
+
+### New Model Family & Heterogeneous Pipeline-Parallel Planning
+- **Tencent Hy4-Flash model family (`hy_v4_flash`, PR `#15`, thanks [`@needmorevram`](https://github.com/needmorevram)):**
+  - Ported Tencent Hy4-Flash (`fitq/format/models/hy_v4_flash.json`, `fitq/convert/families/hy_v4_flash.py`) onto the declarative `FamilyAdapter` contract (`RMSNormFP32`, `ThreadLocalSlot`, bounded `HostTableCache`, `--offload-experts`, `--expert-source mmap`, `shared_down_hout_from_dense` fix, `1,964 / 1,964` real HF checkpoint tensors classified cleanly).
+  - Carried over generic bit-identical wide-Hessian memory guards (`expert_hidden_size` resume metadata, optional `build_dense_rounding_layer` hook, chunked FP64 `rotate_hessian` for `n >= 8192`, host-RAM `prepare_hout` for `m >= 24576`, and `wide_fp64_to_host` offload).
+- **Asymmetric per-card `--vram` & Pipeline-Parallel (`PP`) stage planner (`fitq/budget/memory.py`, `fitq/plan.py`, `fitq/quantize.py`, Issue `#5`, idea by [`@caseylamm`](https://github.com/caseylamm)):**
+  - Added comma-separated per-card `--vram` (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) and `--parallel {tp,pp}` to `fitq plan` and `fitq quantize` (auto-selecting `pp` with `tp_safe=1` for comma-separated lists while keeping scalar `--vram` TP behavior 100% unchanged).
+  - Added exact minimax DP `plan_pp_stages()` modeling Stage 0 embeddings/vision, final-stage `lm_head`/drafter, layer-proportional KV/state splits, per-card scratch + reserve, and `VLLM_PP_LAYER_PARTITION` output, refusing mismatched `--cards` or asymmetric `--parallel tp` loudly.
+
+### Evaluation Diagnostics, Runtime Polish & Contributor Governance
+- **Per-flip JSONL diagnostics (`fitq eval --dump-flips PATH`):** Opt-in flag emitting deterministic `(doc_id, pos)`-ordered JSONL records (`doc_id`, `domain`, `sub_domain`, `pos`, `teacher_p1`, `teacher_margin`, `quant_margin`, `kl`, `top1_id`, `quant_top1_id`) across single-GPU, dual-pass, and multi-GPU sharded evaluation (`0`-bit identical and zero overhead when omitted).
+- **Automatic document-level calibration/eval overlap warning (`fitq/text/schema.py`, `fitq/text/ingest.py`, `fitq/convert/assembly.py`, `fitq/eval.py`):** Records compact 16-hex SHA-256 hashes of whitespace-normalized calibration documents (`calib_doc_hashes`) in `manifest.json` and `fitq_stats.json` (zero binary format change); `fitq eval` automatically cross-checks evaluated docs, sets `in_sample_warning=True`, records `calib_doc_overlap_count` / `calib_doc_overlap_domains`, and emits a loud stderr `WARNING` on any match.
+- **Smarter `/dev/shm` vs. work-disk `clean_cache` selector (`fitq/convert/runtime/subprocess_orch.py`):** Prefers `/dev/shm` when `/dev/shm` has strictly more free space than the work filesystem and `>= 1.15×` estimated `clean_cache` bytes (respecting host/cgroup RAM headroom) instead of rejecting below `1.5×` and spilling onto a smaller SSD.
+- **Contributor Evidence Bar, PR Template & CPU-only CI fix (`CONTRIBUTING.md`, `.github/pull_request_template.md`, `tests/_enc_guard.py`):** Documented clear 3-track PR evidence standards (Speed/Kernel, Quality/Algorithm, New Model Plugins) plus an *Already Tested & Disproved* guide, and guarded the 10 encoder-compilation tests so CPU-only CI runners without `nvcc` pass cleanly while GPU hosts still execute 100% of CUDA tests.
+
 ## [1.0.4] — 2026-12-12
 
 > **Binary format unchanged:** Every `.fitq` checkpoint created by `1.0.4` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines.
