@@ -20,7 +20,17 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
-from fitq.convert.rounding import HessianError, hinv_chol, ldlq, ldlq_multi, prepare_hessian
+from fitq.convert.rounding import (
+    HessianError,
+    _cuda_batch_chunk_size,
+    _prepare_hessians_batch_fp64,
+    hinv_chol,
+    hinv_chol_batch,
+    is_oom_error,
+    ldlq,
+    ldlq_multi,
+    prepare_hessian,
+)
 
 
 def _diag_block_inv(U: torch.Tensor, b: int) -> torch.Tensor:
@@ -143,10 +153,92 @@ def precompute_twosided_in(
     return dead, Ui, Uibinv_rev, Ui3_rev
 
 
+def _precompute_twosided_in_chunk_try(
+    Hs: list[torch.Tensor], damp: float, d: int, labels: list[str]
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Run batched two-sided input prep + Cholesky + block inversion for one memory-bounded chunk."""
+    B = len(Hs)
+    Hc, dead = _prepare_hessians_batch_fp64(Hs, damp, labels)
+    Us = hinv_chol_batch(Hc, [f"{w}: input Hessian" for w in labels], out_dtype=torch.float32)
+    del Hc
+    n = int(Us.shape[1])
+    if n % d != 0:
+        raise ValueError(f"{labels[0]}: input width {n} is not divisible by block_cols {d}")
+    nb = n // d
+    Ub = Us.view(B, nb, d, nb, d).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2).contiguous()
+    eye_d = torch.eye(d, device=Us.device, dtype=Us.dtype).expand(B, nb, d, d).contiguous()
+    Uibinv_all = torch.linalg.solve_triangular(Ub, eye_d, upper=True)
+    del Ub, eye_d
+    if not (bool(torch.isfinite(Us).all()) and bool(torch.isfinite(Uibinv_all).all())):
+        for i in range(B):
+            if not (bool(torch.isfinite(Us[i]).all()) and bool(torch.isfinite(Uibinv_all[i]).all())):
+                raise ValueError(f"{labels[i]}: non-finite two-sided input Hessian factor")
+    out = []
+    for i in range(B):
+        Ui = Us[i].clone()
+        Uibinv_rev = Uibinv_all[i].flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+        Ui3_rev = Ui.view(nb, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+        out.append((dead[i].clone(), Ui, Uibinv_rev, Ui3_rev))
+    del Uibinv_all, Us
+    return out
+
+
+def precompute_twosided_in_batch(
+    Hs: list[torch.Tensor], damp: float, d: int = 16, whats: list[str] | None = None
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Memory-chunked batched equivalent of ``precompute_twosided_in`` for same-shape CUDA input Hessians."""
+    B = len(Hs)
+    if whats is None:
+        labels = [f"Hessian[{i}]" for i in range(B)]
+    else:
+        if len(whats) != B:
+            raise ValueError(f"precompute_twosided_in_batch: len(whats)={len(whats)} != batch size {B}")
+        labels = list(whats)
+    if B == 0:
+        return []
+    if B == 1 or Hs[0].device.type != "cuda":
+        return [precompute_twosided_in(H, damp, d=d, what=w) for H, w in zip(Hs, labels)]
+    dev = Hs[0].device
+    n = int(Hs[0].shape[0])
+    # Persistent FP32 outputs per matrix: Ui + Ui3_rev (~2 * n^2 * 4 bytes)
+    out_bytes = B * n * n * 8
+    chunk_b = _cuda_batch_chunk_size(dev, B, n, extra_mult=5.5, out_bytes_total=out_bytes)
+    results: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for s0 in range(0, B, chunk_b):
+        s1 = min(B, s0 + chunk_b)
+        sub_h = Hs[s0:s1]
+        sub_l = labels[s0:s1]
+        if s1 - s0 == 1:
+            results.append(precompute_twosided_in(sub_h[0], damp, d=d, what=sub_l[0]))
+            continue
+        oom = False
+        chunk_res = None
+        try:
+            chunk_res = _precompute_twosided_in_chunk_try(sub_h, damp, d, sub_l)
+        except BaseException as e:
+            if is_oom_error(e):
+                oom = True
+            else:
+                raise
+        if oom:
+            print(
+                f"  [precompute_twosided_in_batch] GPU OOM on chunk {s1 - s0}x({n},{n}); "
+                f"falling back to per-item precompute_twosided_in",
+                flush=True,
+            )
+            torch.cuda.empty_cache()
+            for H_i, w_i in zip(sub_h, sub_l):
+                results.append(precompute_twosided_in(H_i, damp, d=d, what=w_i))
+        else:
+            assert chunk_res is not None
+            results.extend(chunk_res)
+    return results
+
+
 class _Job:
     """One matrix of a two-sided LDLQ run: precomputation, per-wavefront targets (prepare) and feedback (finish)."""
 
-    def __init__(self, W, H, Hop, q, damp, tr, what, precomputed_in=None):
+    def __init__(self, W, H, Hop, q, damp, tr, what, precomputed_in=None, precomputed_out=None):
         W = W.float()
         m, n = W.shape
         q.fit(W, H)
@@ -177,7 +269,11 @@ class _Job:
             nb, blk, blk2 = Hop.shape
             if nb * blk != m or blk != blk2:
                 raise ValueError(f"{what}: block-diagonal output factor shape {tuple(Hop.shape)} != {m}x{m}")
-            Uo_blk = hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
+            Uo_blk = (
+                precomputed_out.to(device=W.device, dtype=torch.float32)
+                if precomputed_out is not None
+                else hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
+            )
             if blk % tr == 0:
                 self.blk_size = blk
                 self.b_r = blk // tr
@@ -188,7 +284,11 @@ class _Job:
                 Uo = blockdiag(Uo_blk)
                 del Uo_blk
         else:
-            Uo = hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
+            Uo = (
+                precomputed_out.to(device=W.device, dtype=torch.float32)
+                if precomputed_out is not None
+                else hinv_chol(Hop, f"{what}: output factor", out_dtype=torch.float32)
+            )
             if Uo.device != W.device:
                 Uo = Uo.to(W.device)
         d = q.block_cols
@@ -735,6 +835,152 @@ def _partition_pipe_groups(jobs: list[_Job], ng: int, shared_in_keys: list[int |
     return [b for b in bins if b]
 
 
+def _batch_hinv_out2_chunk_try(entries: list[tuple[int, torch.Tensor, str]]) -> list[tuple[int, torch.Tensor]]:
+    stacked = torch.stack([e[1] for e in entries], dim=0)
+    Uos = hinv_chol_batch(stacked, [e[2] for e in entries], out_dtype=torch.float32)
+    del stacked
+    # Preserve column-major inner stride (1, m) on each detached output slice
+    res = []
+    for i, (oid, _, _) in enumerate(entries):
+        u_i = torch.empty(Uos.shape[1:], dtype=Uos.dtype, device=Uos.device).transpose(-1, -2)
+        u_i.copy_(Uos[i])
+        res.append((oid, u_i))
+    del Uos
+    return res
+
+
+def _batch_hinv_out3_chunk_try(
+    entries: list[tuple[int, torch.Tensor, str]], nb_o: int, blk_o: int
+) -> list[tuple[int, torch.Tensor]]:
+    stacked = torch.cat([e[1] for e in entries], dim=0)
+    labels = [e[2] for e in entries for _ in range(nb_o)]
+    Uos = hinv_chol_batch(stacked, labels, out_dtype=torch.float32).view(len(entries), nb_o, blk_o, blk_o)
+    del stacked
+    res = [(oid, Uos[i].clone()) for i, (oid, _, _) in enumerate(entries)]
+    del Uos
+    return res
+
+
+def _batch_precompute_ldlq2_multi(
+    specs_list: list, damp: float
+) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]], dict[int, torch.Tensor]]:
+    """Batch same-shape CUDA input/output Cholesky factors in an isolated frame so temporaries release immediately."""
+    batched_in: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    batched_out: dict[int, torch.Tensor] = {}
+    if len(specs_list) <= 1:
+        return batched_in, batched_out
+    in_groups: dict[tuple, list[tuple[int, torch.Tensor, str]]] = {}
+    seen_in: set[int] = set()
+    out2_groups: dict[tuple, list[tuple[int, torch.Tensor, str]]] = {}
+    out3_groups: dict[tuple, list[tuple[int, torch.Tensor, str]]] = {}
+    seen_out: set[int] = set()
+    for sp in specs_list:
+        W_sp, H_sp, Hop_sp, q_sp, what_sp = sp[0], sp[1], sp[2], sp[3], sp[4]
+        pin = sp[5] if len(sp) > 5 else None
+        d_sp = getattr(q_sp, "block_cols", 16)
+        if pin is None and id(H_sp) not in seen_in:
+            seen_in.add(id(H_sp))
+            if (
+                H_sp.device.type == "cuda"
+                and H_sp.dim() == 2
+                and H_sp.shape[0] == H_sp.shape[1]
+                and H_sp.shape[0] == W_sp.shape[1]
+                and H_sp.shape[0] % d_sp == 0
+            ):
+                in_groups.setdefault((H_sp.device, int(H_sp.shape[0]), d_sp), []).append((id(H_sp), H_sp, what_sp))
+        if id(Hop_sp) not in seen_out:
+            seen_out.add(id(Hop_sp))
+            if Hop_sp.device.type == "cuda":
+                if Hop_sp.dim() == 2 and Hop_sp.shape[0] == Hop_sp.shape[1] == W_sp.shape[0]:
+                    out2_groups.setdefault((Hop_sp.device, int(Hop_sp.shape[0])), []).append(
+                        (id(Hop_sp), Hop_sp, f"{what_sp}: output factor")
+                    )
+                elif (
+                    Hop_sp.dim() == 3
+                    and Hop_sp.shape[1] == Hop_sp.shape[2]
+                    and Hop_sp.shape[0] * Hop_sp.shape[1] == W_sp.shape[0]
+                ):
+                    out3_groups.setdefault(
+                        (Hop_sp.device, int(Hop_sp.shape[0]), int(Hop_sp.shape[1])), []
+                    ).append((id(Hop_sp), Hop_sp, f"{what_sp}: output factor"))
+    for (_, _, d_sp), entries in in_groups.items():
+        if len(entries) >= 2:
+            pres = precompute_twosided_in_batch(
+                [e[1] for e in entries], damp, d=d_sp, whats=[e[2] for e in entries]
+            )
+            for (hid, _, _), pre in zip(entries, pres):
+                batched_in[hid] = pre
+    for (dev_o, m_o), entries in out2_groups.items():
+        if len(entries) >= 2:
+            out_bytes = len(entries) * m_o * m_o * 4
+            chunk_b = _cuda_batch_chunk_size(dev_o, len(entries), m_o, extra_mult=4.5, out_bytes_total=out_bytes)
+            for s0 in range(0, len(entries), chunk_b):
+                sub = entries[s0:s0 + chunk_b]
+                if len(sub) == 1:
+                    oid, hop_i, lbl_i = sub[0]
+                    batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
+                    continue
+                oom = False
+                chunk_res = None
+                try:
+                    chunk_res = _batch_hinv_out2_chunk_try(sub)
+                except BaseException as e:
+                    if is_oom_error(e):
+                        oom = True
+                    else:
+                        raise
+                if oom:
+                    print(
+                        f"  [ldlq2_multi] GPU OOM batching {len(sub)}x({m_o},{m_o}) output factors; "
+                        f"falling back to per-item hinv_chol",
+                        flush=True,
+                    )
+                    torch.cuda.empty_cache()
+                    for oid, hop_i, lbl_i in sub:
+                        batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
+                else:
+                    assert chunk_res is not None
+                    for oid, u_i in chunk_res:
+                        batched_out[oid] = u_i
+    for (dev_o, nb_o, blk_o), entries in out3_groups.items():
+        if len(entries) >= 2:
+            out_bytes = len(entries) * nb_o * blk_o * blk_o * 4
+            # Effective per-entry FP64 budget is nb_o blocks of size blk_o x blk_o
+            mat_b = max(1, nb_o * blk_o * blk_o * 8)
+            avail_b = torch.cuda.mem_get_info(dev_o)[0]
+            usable = max(0, int(0.65 * avail_b) - out_bytes)
+            chunk_b = max(1, min(len(entries), usable // max(1, int(4.5 * mat_b))))
+            for s0 in range(0, len(entries), chunk_b):
+                sub = entries[s0:s0 + chunk_b]
+                if len(sub) == 1:
+                    oid, hop_i, lbl_i = sub[0]
+                    batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
+                    continue
+                oom = False
+                chunk_res = None
+                try:
+                    chunk_res = _batch_hinv_out3_chunk_try(sub, nb_o, blk_o)
+                except BaseException as e:
+                    if is_oom_error(e):
+                        oom = True
+                    else:
+                        raise
+                if oom:
+                    print(
+                        f"  [ldlq2_multi] GPU OOM batching {len(sub)}x({nb_o},{blk_o},{blk_o}) block output factors; "
+                        f"falling back to per-item hinv_chol",
+                        flush=True,
+                    )
+                    torch.cuda.empty_cache()
+                    for oid, hop_i, lbl_i in sub:
+                        batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
+                else:
+                    assert chunk_res is not None
+                    for oid, u_i in chunk_res:
+                        batched_out[oid] = u_i
+    return batched_in, batched_out
+
+
 def ldlq2_multi(specs, damp: float, tr: int = 16):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
@@ -757,13 +1003,18 @@ def ldlq2_multi(specs, damp: float, tr: int = 16):
         else:
             shared_in_keys.append(None)
 
+    batched_in, batched_out = _batch_precompute_ldlq2_multi(specs_list, damp)
+
     jobs = []
     for i in range(len(specs_list)):
         sp = specs_list[i]
         specs_list[i] = None
-        pin = sp[5] if len(sp) > 5 else None
-        jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin))
-        del sp, pin
+        pin = sp[5] if (len(sp) > 5 and sp[5] is not None) else batched_in.get(id(sp[1]))
+        pout = batched_out.get(id(sp[2]))
+        jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin, precomputed_out=pout))
+        del sp, pin, pout
+    batched_in.clear()
+    batched_out.clear()
     del specs_list
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
