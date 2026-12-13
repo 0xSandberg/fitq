@@ -8,8 +8,8 @@ dispatch gating).
 CUDA tests (run when an sm_80+ GPU is visible) prove:
   - 100% bit-exact equality (`torch.equal` on states, tail-biting rings, decoded fp32 `max_abs == 0.0`,
     exact N > 0 asserted) vs stock `pmfast32.cu` across FITQ 1.0 low-bit SyAv codes (`t2`, `t2p5`, `t3`),
-    production keeps (`K in (512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), mid-batch
-    (`B in (128, 256)`) and persistent (`B=512`) paths, and stress distributions.
+    stress batches at K=512, 1024 and 2048 and tile lengths n in (8, 16, 32, 48, 64).
+  - State and tail-biting parity at mid and large batch sizes, including t3 K=128 at B=4*SM+1.
   - Optional fused `out_dec` buffer matches `pm.decode(st)` with `max_abs == 0.0` on both fast and retry paths.
   - Bit-exact agreement with float64 `beam_ref` on small `K` (`t3 K=64`).
   - Clean on-stream retry handling on `|x| > 1e15` inputs and non-standard `fv` status reporting.
@@ -87,6 +87,9 @@ def test_syav_fused_source_and_registration_invariants():
         s_1k = _syav_fused_smem_bytes(kS, 1024, 2048, 512, 96, 2048)
         assert s_2k <= smem_99k and (s_2k + 1024) * 2 <= smem_164k
         assert (s_1k + 1024) * 2 <= smem_99k and (s_1k + 1024) * 3 <= smem_164k
+    # SM120/121 specializations, including the 2048-hit t3 retry threshold.
+    assert _syav_fused_smem_bytes(8, 2048, 5120, 1024, 64, 4096) <= smem_99k
+    assert _syav_fused_smem_bytes(12, 128, 2048, 256, 64, 512) <= smem_99k
     s_t3_512 = _syav_fused_smem_bytes(12, 512, 2048, 256, 96, 1024)
     assert (s_t3_512 + 1024) * 2 <= smem_99k and (s_t3_512 + 1024) * 4 <= smem_164k
     s_t3_1024 = _syav_fused_smem_bytes(12, 512, 2048, 1024, 96, 2048)
@@ -171,16 +174,41 @@ def test_cuda_syav_fused_bit_exact_parity_all_codes_and_lengths():
             dec_r = pm.decode(st_r)
             assert float((dec_f - dec_r).abs().max().item()) == 0.0
             n_compared += int(X.shape[0])
-    # Exercise mid-batch (B=128, 256, closing t3 mid-batch hole) and large-B persistent paths (B=512)
-    for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512)):
+    # Exceed the resident block count for persistent t3 keep128 on SM120/121.
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512), ("t3", 128)):
         pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
-        for B in (128, 256, 512):
+        for B in (128, 256, 4 * sm + 1 if K == 128 else 512):
             Xb = torch.randn(B, 64, 4, generator=torch.Generator().manual_seed(9000 + K + B), dtype=torch.float32).cuda()
             st_f, st_r = _encode_pair(pm, Xb)
             assert torch.equal(st_f, st_r), f"B={B} mismatch for {code_name} K={K}"
             assert pm.check_tailbiting(st_f)
             n_compared += B
     assert n_compared > 0
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+@pytest.mark.parametrize("name,keep", [("t2", 2048), ("t3", 128)])
+def test_cuda_syav_fused_beam_boundary(name, keep):
+    """Compare the same tiles at B=SM and SM+1, where t3 switches on SM120/121."""
+    pm = CodeChoice(name, effort=f"keep{keep}", kernel="auto", snapshot="1.0").pm
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    X = _fwht_tiles(sm + 1, 64, seed=keep)
+    # Exercise both sides of the FP32 rounding boundary between adjacent levels.
+    mid = ((torch.arange(256, dtype=torch.float64).clamp_max(254) + 0.5 - pm.centre)
+           * pm.unit).float().view(64, 4)
+    X[0] = mid
+    X[1] = torch.nextafter(mid, mid - 1)
+    X[2] = torch.nextafter(mid, mid + 1)
+    # Pass one starts at 32. At step two every symbol rounds to the same
+    # cost, overflowing the hit buffer even at the smaller beam width.
+    X[3, 33] = 2**28
+    X = X.cuda()
+    large, reference = _encode_pair(pm, X)
+    assert torch.equal(large, reference)
+    assert pm.check_tailbiting(large)
+    small, _ = _encode_pair(pm, X[:sm])
+    assert torch.equal(small, reference[:sm])
 
 
 @pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
@@ -252,3 +280,86 @@ def test_cuda_syav_fused_fallback_and_planted_controls_red():
     st_flip = st_clean.clone()
     st_flip[0, 0] ^= 1
     assert not torch.equal(st_flip, st_ref)
+
+
+def _t2_tie_and_retry_tiles(pm):
+    """Keep the mixtures deterministic across devices and batch sizes."""
+    g = torch.Generator().manual_seed(20261212)
+    q = torch.randperm(256, generator=g).reshape(64, 4)
+    mid = ((q.double() + 0.5 - pm.centre) * pm.unit).float()
+    tail = _fwht_tiles(1, 64, seed=20261213)[0]
+    tail[32:] = 0.0
+    hits = _fwht_tiles(1, 64, seed=20261214)[0]
+    hits[33] = 2**28  # Step two of pass one rounds every candidate to the same cost.
+    return torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.zeros(64, 4),
+        torch.full((64, 4), -0.0),
+        torch.full((64, 4), -2.5),
+        torch.full((64, 4), 19.5),
+        mid,
+        torch.nextafter(mid, mid + 1.0),
+        torch.nextafter(mid, mid - 1.0),
+        ((q.double() - pm.centre) * pm.unit).float(),
+        torch.randn(64, 4, generator=g) * 1e-6,
+        torch.randn(64, 4, generator=g) * 1e4,
+        torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25,
+        torch.randn(1, 4, generator=g).expand(64, 4),
+        torch.randn(2, 4, generator=g).repeat(32, 1),
+        torch.full((64, 4), (126.5 - pm.centre) * pm.unit),
+        torch.randint(-1, 2, (64, 4), generator=g).float() * pm.unit,
+        tail,
+        hits,
+        torch.randn(64, 4, generator=g) * 1e16,  # Exceeds X_LIMIT without overflowing FP32 costs.
+    ])
+
+
+def test_t2_stress_boundaries():
+    pm = CodeChoice("t2", effort="keep2048", kernel="auto", snapshot="1.0").pm
+    x = _t2_tie_and_retry_tiles(pm)
+    assert x.shape[0] % 2 and x.shape[1:] == (64, 4)
+    assert x[:-1].abs().max() < 1e15 < x[-1].abs().max()
+    assert torch.isfinite(x.square().sum((1, 2))).all()
+    assert (x[7] < x[5]).all() and (x[5] < x[6]).all()
+    assert torch.equal(x[12, 1:], x[12, :-1]) and torch.equal(x[13, 2:], x[13, :-2])
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+def test_cuda_t2_keep2048_mixed_retries_and_ties():
+    """Check states-only encoding against pmfast32, including persistent tile reuse."""
+    pm = CodeChoice("t2", effort="keep2048", kernel="auto", snapshot="1.0").pm
+    x = _t2_tie_and_retry_tiles(pm).cuda()
+    assert pm.pass_kernel(device=x.device) == "pmfast32"
+    fast, ref = _encode_pair(pm, x)
+    assert torch.equal(fast, ref) and pm.check_tailbiting(fast)
+    ext = build.load("hx_syav_fused")
+    args = (pm.kS, pm.keep, pm.C0, pm.C1, pm.fv, pm.centre, pm.unit)
+    sm = torch.cuda.get_device_properties(x.device).multi_processor_count
+    # Make the final tile a retry even beyond three resident blocks per SM.
+    waves = 2 * (3 * sm // (2 * len(x)) + 1) + 1
+    for batch, expected in ((x[:1], ref[:1]), (x[:7], ref[:7]),
+                            (x.repeat(waves, 1, 1), ref.repeat(waves, 1))):
+        states, status = ext.encode_tiles(batch, *args)
+        assert status.tolist() == [0] * len(batch)
+        assert torch.equal(states, expected) and pm.check_tailbiting(states)
+    for n in (8, 32):
+        short, expected = _encode_pair(pm, x[:, :n].contiguous())
+        assert torch.equal(short, expected) and pm.check_tailbiting(short)
+    for keep in (1025, 1536, 2047):
+        other = CodeChoice("t2", effort=f"keep{keep}", kernel="auto", snapshot="1.0").pm
+        general, expected = _encode_pair(other, x[:3])
+        assert torch.equal(general, expected) and other.check_tailbiting(general)
+
+    # Nonfinite input and finite cost overflow have distinct per-tile and
+    # accumulated error codes. Neither may contaminate neighboring retry tiles.
+    bad = x.clone()
+    bad[1:5, 5, 1] = x.new_tensor([math.nan, math.inf, -math.inf, 1e25])
+    states, status = ext.encode_tiles(bad, *args)
+    assert status[1:4].tolist() == [-999999] * 3
+    assert -64 <= status[4].item() < 0
+    valid = [0, *range(5, len(x))]
+    assert status[valid].tolist() == [0] * len(valid)
+    assert torch.equal(states[valid], ref[valid])
+    acc = x.new_zeros(1, dtype=torch.int32)
+    states, _ = ext.encode_tiles(bad, *args, None, acc)
+    assert acc.item() == 3 and torch.equal(states[valid], ref[valid])
