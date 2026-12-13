@@ -1353,56 +1353,32 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
     if "multi_gpu" in stage and stage["multi_gpu"].get("mode") == "row_range_merge":
         mg = dict(stage["multi_gpu"])
         wpp = mg.get("wave_plan_params")
-        if isinstance(wpp, dict):
-            rebuilt = _build_hout_waves_plan(
-                work_dir=Path(wpp["work_dir"]), hout_dir=Path(wpp["hout_dir"]),
-                model_dir=Path(wpp["model_dir"]), effective_text_dir=Path(wpp["effective_text_dir"]),
-                gpus=list(wpp.get("all_gpus") or []), stage_device=str(wpp["stage_device"]),
-                threads=int(wpp["threads"]), hout_row_chunk=str(wpp["hout_row_chunk"]),
-                hout_rows=actual_base, n_est_rows=actual_base, n_apps=int(wpp["n_apps"]),
-                seq_len=int(wpp["seq_len"]), hidden_size=int(wpp["hidden_size"]),
-                hc_mult=int(wpp["hc_mult"]), is_looped=bool(wpp["is_looped"]),
-                model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
-                carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
-                offload_argv=list(wpp.get("offload_argv") or ()),
-                width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"),
-            )
-            if rebuilt is None:
-                st.pop("multi_gpu", None)
-            else:
-                old_ma = list(mg.get("merge_argv") or [])
-                if "--merge" in old_ma:
-                    oend = old_ma.index("--merge") + 1
-                    while oend < len(old_ma) and not str(old_ma[oend]).startswith("-"):
-                        oend += 1
-                    if oend < len(old_ma):
-                        rebuilt["merge_argv"] = list(rebuilt["merge_argv"]) + old_ma[oend:]
-                st["multi_gpu"] = rebuilt
-            return st
-        all_gpus = list(mg["gpus"])
-        ranges = compute_row_ranges(actual_base, len(all_gpus))
-        new_shards, shard_dirs = [], []
-        for idx_g, (r0, r1) in enumerate(ranges):
-            sh, sa = dict(mg["shards"][idx_g]), list(mg["shards"][idx_g]["argv"])
-            if "--rows" in sa:
-                sa[sa.index("--rows") + 1] = str(actual_base)
-            if "--row-range" in sa:
-                sa[sa.index("--row-range") + 1] = f"{r0}:{r1}"
-            sh["row_range"], sh["argv"] = f"{r0}:{r1}", sa
-            new_shards.append(sh)
-            if "--out" in sa:
-                shard_dirs.append(sa[sa.index("--out") + 1])
-        ma = list(mg["merge_argv"])
-        if "--rows" in ma:
-            ma[ma.index("--rows") + 1] = str(actual_base)
-        if "--merge" in ma:
-            mi = ma.index("--merge")
-            end = mi + 1
-            while end < len(ma) and not str(ma[end]).startswith("-"):
-                end += 1
-            ma = ma[: mi + 1] + shard_dirs + ma[end:]
-        mg.update(gpus=all_gpus[: len(ranges)], shards=new_shards, merge_argv=ma)
-        st["multi_gpu"] = mg
+        if not isinstance(wpp, dict):
+            raise QuantizeError("hout row_range_merge plan missing wave_plan_params")
+        rebuilt = _build_hout_waves_plan(
+            work_dir=Path(wpp["work_dir"]), hout_dir=Path(wpp["hout_dir"]),
+            model_dir=Path(wpp["model_dir"]), effective_text_dir=Path(wpp["effective_text_dir"]),
+            gpus=list(wpp.get("all_gpus") or []), stage_device=str(wpp["stage_device"]),
+            threads=int(wpp["threads"]), hout_row_chunk=str(wpp["hout_row_chunk"]),
+            hout_rows=actual_base, n_est_rows=actual_base, n_apps=int(wpp["n_apps"]),
+            seq_len=int(wpp["seq_len"]), hidden_size=int(wpp["hidden_size"]),
+            hc_mult=int(wpp["hc_mult"]), is_looped=bool(wpp["is_looped"]),
+            model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
+            carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
+            offload_argv=list(wpp.get("offload_argv") or ()),
+            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"),
+        )
+        if rebuilt is None:
+            st.pop("multi_gpu", None)
+        else:
+            old_ma = list(mg.get("merge_argv") or [])
+            if "--merge" in old_ma:
+                oend = old_ma.index("--merge") + 1
+                while oend < len(old_ma) and not str(old_ma[oend]).startswith("-"):
+                    oend += 1
+                if oend < len(old_ma):
+                    rebuilt["merge_argv"] = list(rebuilt["merge_argv"]) + old_ma[oend:]
+            st["multi_gpu"] = rebuilt
     return st
 
 
