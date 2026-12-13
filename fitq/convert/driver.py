@@ -1029,8 +1029,9 @@ def main(argv=None):
             (capd / f"{name}.dense.pt").unlink(missing_ok=True)
             shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)
         if a.save_orig:
-            (work / "orig").mkdir(exist_ok=True)
-            torch.save({"dense": orig, "experts": orig_experts}, work / "orig" / f"{name}.pt")
+            from fitq.convert.runtime.atomic import atomic_torch_save
+
+            atomic_torch_save({"dense": orig, "experts": orig_experts}, work / "orig" / f"{name}.pt")
         if a.fingerprint and name != "MTP":
             from fitq.convert.runtime.fingerprint import layer_fingerprint
             fp = layer_fingerprint(orig, orig_experts, arch.dtype)
@@ -1454,7 +1455,9 @@ def main(argv=None):
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
         atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
-    from fitq.convert.runtime.ux import RollingProgress, shm_signal_guard
+    from fitq.convert.runtime.ux import RollingProgress, reap_stale_fitq_shm, shm_signal_guard
+    if not a.worker:
+        reap_stale_fitq_shm()
     layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
     if auto_shm_dir is not None and not a.worker:
         _shm_cm = shm_signal_guard(

@@ -521,10 +521,12 @@ class SpilledCalls:
         return self._shards
 
     def _write(self, name: str, call: tuple) -> None:
+        from fitq.convert.runtime.atomic import atomic_write_bytes
+
         buf = io.BytesIO()
         torch.save(call, buf)
         data = buf.getbuffer()
-        (self.dir / name).write_bytes(data)
+        atomic_write_bytes(self.dir / name, data)
         alg = _default_shard_digest_algo()
         self._shards.append({"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg),
                              "parts": _parts(call)})

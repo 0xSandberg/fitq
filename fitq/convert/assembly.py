@@ -99,9 +99,11 @@ def resolve_auto_stream_roots(
     avail_ram = int(avail_ram_override) if avail_ram_override is not None else available_host_ram_bytes()
     if avail_ram is not None and avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES:
         return stream_roots(None, tdir), None
+    from fitq.convert.runtime.ux import make_fitq_shm_dir, write_shm_owner_meta
+
     tag = hashlib.sha256(f"{Path(work).resolve()}:{sig}".encode()).hexdigest()[:16]
-    shm_dir = shm_base / f"{SHM_STREAMS_PREFIX}{tag}"
-    shm_dir.mkdir(parents=True, exist_ok=True)
+    shm_dir = make_fitq_shm_dir("streams", tag, shm_root=shm_base)
+    write_shm_owner_meta(shm_dir, kind="streams")
     log(
         f"streams: auto-routing 2-parity hidden states ({two_par / (1 << 30):.2f} GiB) to {shm_dir} "
         f"(/dev/shm free {shm_free / (1 << 30):.1f} GiB)"

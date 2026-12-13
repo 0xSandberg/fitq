@@ -154,7 +154,9 @@ def write_flips_jsonl(
             "quant_top1_id": int(rec["quant_top1_id"]),
         }
         lines.append(json.dumps(payload, separators=(",", ":")))
-    dst.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    from fitq.convert.runtime.atomic import atomic_write_text
+
+    atomic_write_text(dst, ("\n".join(lines) + "\n") if lines else "")
     return len(lines)
 
 
@@ -955,11 +957,13 @@ def save_shard_plan(
     if ids_2 is not None and score_mask_2 is not None:
         tensor_dict["ids_2"] = ids_2.detach().cpu().contiguous()
         tensor_dict["score_mask_2"] = score_mask_2.detach().cpu().contiguous()
-    torch.save(tensor_dict, tensors_path)
+    from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
+
+    atomic_torch_save(tensor_dict, tensors_path)
 
     meta_path = plan_dir / "plan_meta.json"
     meta_out = {**plan_meta, "tensors_file": tensors_path.name}
-    meta_path.write_text(json.dumps(meta_out, sort_keys=True), encoding="utf-8")
+    atomic_write_json(meta_path, meta_out, sort_keys=True)
     return meta_path
 
 

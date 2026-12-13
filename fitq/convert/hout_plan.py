@@ -567,8 +567,11 @@ def _resolve_chunk_dir(a) -> Path | None:
     if a.chunk_dir is not None:
         return Path(a.chunk_dir)
     if Path("/dev/shm").is_dir():
+        from fitq.convert.runtime.ux import make_fitq_shm_dir
+
         wk = Path(a.work) if a.work is not None else Path(a.out) / "work"
-        return Path("/dev/shm") / f"hout-{hashlib.sha256(str(wk.resolve()).encode()).hexdigest()[:12]}"
+        tag = hashlib.sha256(str(wk.resolve()).encode()).hexdigest()[:12]
+        return make_fitq_shm_dir("hout", tag)
     return None
 
 

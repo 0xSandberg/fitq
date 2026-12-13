@@ -6,8 +6,10 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 import importlib.util
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -15,11 +17,15 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
+from fitq.convert.runtime.atomic import atomic_write_json
+
 RESUME_HINT = "Interrupted cleanly — re-run the same command to resume from your saved checkpoint."
 
 _SHM_LOCK = threading.Lock()
 _SHM_ENTRIES: dict[Path, Callable[[], None] | None] = {}
 _SHM_BASE_PREFIX = "fitq-"
+FITQ_SHM_OWNER_FILE = ".fitq_owner.json"
+_SHM_DIR_RE = re.compile(r"^fitq-([a-z0-9_]+)-(\d+)-([a-zA-Z0-9_-]+)$")
 
 _LINEAR_ATTN_KEYS: tuple[str, ...] = (
     "linear_num_value_heads",
@@ -335,6 +341,189 @@ def format_preflight_summary(
 
 def _is_fitq_shm_dir(p: Path) -> bool:
     return p.name.startswith(_SHM_BASE_PREFIX)
+
+
+def _proc_stat_info(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[str | None, int | None]:
+    """Return ``(state_char, start_ticks)`` from ``/proc/<pid>/stat``, or ``(None, None)`` if unavailable."""
+    stat_p = Path(proc_root) / str(int(pid)) / "stat"
+    try:
+        raw = stat_p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None, None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 20:
+        return None, None
+    state = fields[0]
+    try:
+        start_ticks = int(fields[19])
+    except ValueError:
+        start_ticks = None
+    return state, start_ticks
+
+
+def _proc_cmdline(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    """Return NUL-joined command line from ``/proc/<pid>/cmdline``, or ``None`` if unavailable."""
+    cmd_p = Path(proc_root) / str(int(pid)) / "cmdline"
+    try:
+        raw = cmd_p.read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return " ".join(part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part)
+
+
+def make_fitq_shm_dir(
+    kind: str,
+    tag: str,
+    *,
+    shm_root: Path = Path("/dev/shm"),
+    pid: int | None = None,
+) -> Path:
+    """Return standardized ``<shm_root>/fitq-<kind>-<pid>-<hash>`` directory path."""
+    eff_kind = re.sub(r"[^a-z0-9_]", "", str(kind).lower()) or "tmp"
+    eff_tag = re.sub(r"[^a-zA-Z0-9_-]", "", str(tag))[:32] or "default"
+    eff_pid = os.getpid() if pid is None else int(pid)
+    return Path(shm_root) / f"fitq-{eff_kind}-{eff_pid}-{eff_tag}"
+
+
+def write_shm_owner_meta(
+    shm_dir: Path | str,
+    *,
+    kind: str = "",
+    pid: int | None = None,
+    proc_root: Path = Path("/proc"),
+    overwrite: bool = False,
+) -> Path:
+    """Record owner PID, start time, and cmdline metadata inside a ``/dev/shm/fitq-*`` directory."""
+    d = Path(shm_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    meta_p = d / FITQ_SHM_OWNER_FILE
+    if not overwrite and meta_p.is_file():
+        return meta_p
+    eff_pid = os.getpid() if pid is None else int(pid)
+    _, start_ticks = _proc_stat_info(eff_pid, proc_root=proc_root)
+    cmdline = _proc_cmdline(eff_pid, proc_root=proc_root) or " ".join(sys.argv)
+    payload = {
+        "pid": eff_pid,
+        "uid": os.getuid() if hasattr(os, "getuid") else None,
+        "kind": str(kind),
+        "start_ticks": start_ticks,
+        "cmdline": cmdline,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    return atomic_write_json(meta_p, payload, sort_keys=True)
+
+
+def _is_pid_live_owner(
+    pid: int,
+    expected_start_ticks: int | None = None,
+    expected_cmdline: str | None = None,
+    *,
+    proc_root: Path = Path("/proc"),
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> bool:
+    """Return True if ``pid`` is alive and still matches the recorded FITQ owner (never reaping live sibling jobs)."""
+    pid_i = int(pid)
+    if pid_i <= 0:
+        return False
+    if pid_i == os.getpid():
+        return True
+    _kill = os.kill if kill_fn is None else kill_fn
+    try:
+        _kill(pid_i, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+    state, live_ticks = _proc_stat_info(pid_i, proc_root=proc_root)
+    if state == "Z":
+        return False
+    if expected_start_ticks is not None and live_ticks is not None and int(live_ticks) != int(expected_start_ticks):
+        return False
+    live_cmd = _proc_cmdline(pid_i, proc_root=proc_root)
+    if expected_cmdline and live_cmd:
+        if live_cmd != expected_cmdline and "fitq" not in live_cmd.lower():
+            return False
+    return True
+
+
+def reap_stale_fitq_shm(
+    shm_root: Path = Path("/dev/shm"),
+    *,
+    proc_root: Path = Path("/proc"),
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> list[Path]:
+    """Safely remove orphaned ``fitq-<kind>-<pid>-<hash>`` dirs whose owner PID is dead or recycled.
+
+    Never touches live sibling FITQ jobs, other users' directories, or non-``fitq-*`` paths.
+    """
+    root = Path(shm_root)
+    if not root.is_dir():
+        return []
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    reaped: list[Path] = []
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not child.is_dir() or child.is_symlink():
+            continue
+        m = _SHM_DIR_RE.match(child.name)
+        if not m:
+            continue
+        if my_uid is not None:
+            try:
+                if child.stat().st_uid != my_uid:
+                    continue
+            except OSError:
+                continue
+        dir_pid = int(m.group(2))
+        owner_pid = dir_pid
+        start_ticks: int | None = None
+        cmdline: str | None = None
+        meta_p = child / FITQ_SHM_OWNER_FILE
+        if meta_p.is_file():
+            try:
+                doc = json.loads(meta_p.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    if isinstance(doc.get("pid"), int) and not isinstance(doc.get("pid"), bool):
+                        owner_pid = int(doc["pid"])
+                    if isinstance(doc.get("start_ticks"), int) and not isinstance(doc.get("start_ticks"), bool):
+                        start_ticks = int(doc["start_ticks"])
+                    if isinstance(doc.get("cmdline"), str):
+                        cmdline = doc["cmdline"]
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        if not _is_pid_live_owner(owner_pid, start_ticks, cmdline, proc_root=proc_root, kill_fn=kill_fn):
+            shutil.rmtree(child, ignore_errors=True)
+            reaped.append(child)
+    return reaped
+
+
+@contextmanager
+def guard_fitq_shm_cache(
+    cache_path: Path | str | None,
+    *,
+    kind: str = "clean",
+    reap: bool = True,
+):
+    """Reap stale ``/dev/shm/fitq-*`` dirs and guard ``cache_path`` if it is a ``fitq-*`` tmpfs directory."""
+    if reap:
+        reap_stale_fitq_shm()
+    p = Path(cache_path) if cache_path is not None else None
+    is_shm_fitq = bool(p is not None and _is_fitq_shm_dir(p) and str(p).startswith("/dev/shm/"))
+    if is_shm_fitq and p is not None:
+        write_shm_owner_meta(p, kind=kind)
+    with shm_signal_guard((p,) if is_shm_fitq else ()):
+        yield p
 
 
 def register_shm_cleanup_path(path: Path, cleanup_cb: Callable[[], None] | None = None) -> None:

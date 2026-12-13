@@ -1688,28 +1688,29 @@ def merge_clean_shards(cache_dir: Path | str, num_shards: int) -> dict[str, Any]
     n_steps = len(ref_sig.get("schedule") or []) + 1
     clean_entries: dict[str, dict[str, Any]] = {}
     renames: list[tuple[Path, Path]] = []
+    def _queue_idempotent_rename(tmp_p: Path, dst_p: Path, exp_nbytes: int, label: str) -> None:
+        if tmp_p.is_file():
+            if tmp_p.stat().st_size != exp_nbytes:
+                raise AutoSensitivityError(f"--clean-merge: {tmp_p.name} size {tmp_p.stat().st_size} != expected {exp_nbytes}")
+            renames.append((tmp_p, dst_p))
+        elif dst_p.is_file():
+            if dst_p.stat().st_size != exp_nbytes:
+                raise AutoSensitivityError(f"--clean-merge: {dst_p.name} size {dst_p.stat().st_size} != expected {exp_nbytes}")
+        else:
+            raise AutoSensitivityError(f"--clean-merge: missing temp {label} file {tmp_p.name}")
+
     for idx in range(n_steps):
         ent = entries_ref.get(str(idx))
         if not isinstance(ent, dict):
             raise AutoSensitivityError(f"--clean-merge: missing activation entry {idx}")
-        tmp_p = cdir / str(ent.get("tmp_file") or f".tmp_{ent['file']}")
-        dst_p = cdir / str(ent["file"])
-        if not tmp_p.is_file():
-            raise AutoSensitivityError(f"--clean-merge: missing temp activation file {tmp_p.name}")
-        if tmp_p.stat().st_size != int(ent["nbytes"]):
-            raise AutoSensitivityError(
-                f"--clean-merge: {tmp_p.name} size {tmp_p.stat().st_size} != expected {ent['nbytes']}"
-            )
-        renames.append((tmp_p, dst_p))
+        _queue_idempotent_rename(
+            cdir / str(ent.get("tmp_file") or f".tmp_{ent['file']}"), cdir / str(ent["file"]), int(ent["nbytes"]), "activation",
+        )
         clean_entries[str(idx)] = {k: v for k, v in ent.items() if k != "tmp_file"}
 
-    fn_tmp = cdir / str(fn_ref.get("tmp_file") or f".tmp_{fn_ref['file']}")
-    fn_dst = cdir / str(fn_ref["file"])
-    if not fn_tmp.is_file():
-        raise AutoSensitivityError(f"--clean-merge: missing temp final_norm file {fn_tmp.name}")
-    if fn_tmp.stat().st_size != int(fn_ref["nbytes"]):
-        raise AutoSensitivityError(f"--clean-merge: {fn_tmp.name} size {fn_tmp.stat().st_size} != expected {fn_ref['nbytes']}")
-    renames.append((fn_tmp, fn_dst))
+    _queue_idempotent_rename(
+        cdir / str(fn_ref.get("tmp_file") or f".tmp_{fn_ref['file']}"), cdir / str(fn_ref["file"]), int(fn_ref["nbytes"]), "final_norm",
+    )
     fn_meta = {k: v for k, v in fn_ref.items() if k != "tmp_file"}
 
     if is_moe and n_experts > 0:

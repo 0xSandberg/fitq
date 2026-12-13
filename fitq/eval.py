@@ -1990,9 +1990,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if a.out:
-        out_path = Path(a.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        from fitq.convert.runtime.atomic import atomic_write_json
+
+        atomic_write_json(a.out, report, indent=2, trailing_newline=True)
 
     if a.json:
         print(json.dumps(report, indent=2))

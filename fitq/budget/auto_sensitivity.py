@@ -131,6 +131,7 @@ from fitq.convert.runner import (
     vram_budget_bytes as _vram_budget_bytes,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.ux import guard_fitq_shm_cache
 from fitq.convert.sources import load_valid_mask as _load_valid_mask
 from fitq.text.kl_mask import (
     effective_window_thresholds as _effective_window_thresholds,
@@ -746,6 +747,8 @@ def run_auto_sensitivity(
 
     from fitq.convert.arch import load_arch
     arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
+    _shm_cm = guard_fitq_shm_cache(cache_path, kind="clean", reap=(shard is None and clean_shard is None and route_only_slice is None))
+    _shm_cm.__enter__()
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
@@ -1914,6 +1917,7 @@ def run_auto_sensitivity(
         if dev.type == "cuda" and prev_fp32_state is not None:
             restore_fp32_state(prev_fp32_state)
         _free_mem(dev, force=True)
+        _shm_cm.__exit__(None, None, None)
 
     if shard_idx == 0 and route_counts:
         _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)

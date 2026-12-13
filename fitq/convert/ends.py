@@ -344,8 +344,9 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                     store.save(key, got)
             parts.append(got)
     if getattr(a, "save_orig", False):   # the in-memory original basis (A3 read-back check)
-        (Path(a.work_dir) / "orig").mkdir(exist_ok=True)
-        torch.save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
+        from fitq.convert.runtime.atomic import atomic_torch_save
+
+        atomic_torch_save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
     codes, s_row = torch.cat([p["codes"] for p in parts]), torch.cat([p["s"] for p in parts])
     err_num, err_den = sum(p["err_num"] for p in parts), sum(p["err_den"] for p in parts)
     kind = "plain8" if head_choice is None else "plain6" if head_choice == "plain6" else "packed"

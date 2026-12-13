@@ -372,8 +372,10 @@ def select_shm_clean_cache_dir(
             avail_ram = None
     if avail_ram is not None and int(avail_ram) < min_fallback_b:
         return None
+    from fitq.convert.runtime.ux import make_fitq_shm_dir
+
     tag = hashlib.sha256(str(Path(requested_dir).resolve()).encode("utf-8")).hexdigest()[:16]
-    return root / f"fitq-clean-{tag}-p{os.getpid()}"
+    return make_fitq_shm_dir("clean", tag, shm_root=root)
 
 
 def _wait_parallel_procs(
@@ -589,7 +591,9 @@ def run_parallel_shard_merge(
     else:
         clean_argv_eff = list(mg.get("clean_argv") or [])
 
-    from fitq.convert.runtime.ux import shm_signal_guard
+    from fitq.convert.runtime.ux import shm_signal_guard, write_shm_owner_meta
+    if shm_clean_dir is not None:
+        write_shm_owner_meta(shm_clean_dir, kind="clean")
     _shm_cm = shm_signal_guard((shm_clean_dir,) if shm_clean_dir is not None else ())
     _shm_cm.__enter__()
     try:

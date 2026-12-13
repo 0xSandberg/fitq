@@ -997,6 +997,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     nchunks = -(-N // C)
     wdir = Path(st.setdefault("chunk_dir", str(chunk_dir) if chunk_dir is not None else None) or work)
     wdir.mkdir(parents=True, exist_ok=True)
+    if wdir != work and wdir.name.startswith("fitq-"):
+        from fitq.convert.runtime.ux import register_shm_cleanup_path, write_shm_owner_meta
+
+        write_shm_owner_meta(wdir, kind="hout")
+        register_shm_cleanup_path(wdir)
     if st_p.exists() and "grad_dir" not in st:
         grad_dir = None
     gdir = Path(st.setdefault("grad_dir", str(grad_dir) if grad_dir is not None else None) or wdir)
@@ -1811,13 +1816,17 @@ def _main_impl(argv=None) -> int:
         f"{f', kl_mask={kl_src}' if kl_mask is not None else ''}"
         f"{f', valid_mask={100.0 * float(valid_mask.float().mean().item()):.1f}%' if valid_mask is not None else ''} -> {a.out}")
     budget = None if max_min is None else max_min - (_clock() - t0) / 60.0
+    from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
+
+    reap_stale_fitq_shm()
     try:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
-        build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
-              row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
-              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask,
-              width_map=a.width_map, valid_mask=valid_mask)
+        with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
+            build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
+                  row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
+                  segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask,
+                  width_map=a.width_map, valid_mask=valid_mask)
     except Budget as e:
         log(str(e))
         return 3

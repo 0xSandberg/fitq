@@ -1523,7 +1523,8 @@ def main(argv: list[str] | None = None) -> int:
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
-    from fitq.convert.runtime.ux import format_preflight_summary, shm_signal_guard
+    from fitq.convert.runtime.ux import format_preflight_summary, reap_stale_fitq_shm, shm_signal_guard
+    reap_stale_fitq_shm()
     try:
         pf_info = automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
     except Exception:

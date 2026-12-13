@@ -490,17 +490,20 @@ def _fetch_hf_headers_only(repo_id: str) -> Path:
         if not tensors:
             raise ValueError("safetensors metadata returned 0 tensors")
 
+        from fitq.convert.runtime.atomic import atomic_write_bytes, atomic_write_json
+
         cfg_src = Path(hf_hub_download(repo_id=repo_id, filename="config.json"))
-        (out_dir / "config.json").write_bytes(cfg_src.read_bytes())
+        atomic_write_bytes(out_dir / "config.json", cfg_src.read_bytes())
         for opt_name in ("hf_quant_config.json", "quantize_config.json", "tokenizer_config.json"):
             try:
                 opt_src = Path(hf_hub_download(repo_id=repo_id, filename=opt_name))
-                (out_dir / opt_name).write_bytes(opt_src.read_bytes())
+                atomic_write_bytes(out_dir / opt_name, opt_src.read_bytes())
             except Exception:
                 pass
-        (out_dir / ".fitq_safetensors_headers.json").write_text(
-            json.dumps({"repo_id": repo_id, "tensors": tensors}, sort_keys=True),
-            encoding="utf-8",
+        atomic_write_json(
+            out_dir / ".fitq_safetensors_headers.json",
+            {"repo_id": repo_id, "tensors": tensors},
+            sort_keys=True,
         )
         return out_dir
     except Exception as e:

@@ -135,7 +135,10 @@ def _shm_accum_dir(d: Path, plan: dict, est_bytes: int) -> Path:
         try:
             free_b = shutil.disk_usage(shm).free
             if free_b >= est_bytes + (4 << 30):
-                return shm / f"fitq_capshard_{os.getuid()}_{plan['sig'][:12]}_L{plan['layer']:03d}_{plan_id(plan)[:8]}"
+                from fitq.convert.runtime.ux import make_fitq_shm_dir
+
+                tag = f"{plan['sig'][:8]}_L{plan['layer']:03d}_{plan_id(plan)[:8]}"
+                return make_fitq_shm_dir("capshard", tag, shm_root=shm)
         except OSError:
             pass
     return Path(d) / "accum"
@@ -197,6 +200,11 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
             else:
                 adir = _shm_accum_dir(d, plan, est_bytes)
                 adir.mkdir(parents=True, exist_ok=True)
+                if adir.name.startswith("fitq-"):
+                    from fitq.convert.runtime.ux import register_shm_cleanup_path, write_shm_owner_meta
+
+                    write_shm_owner_meta(adir, kind="capshard")
+                    register_shm_cleanup_path(adir)
                 ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
                 ltmp.write_text(str(adir))
                 os.replace(ltmp, loc_p)
@@ -322,6 +330,10 @@ def cleanup_accum(d: Path) -> None:
     if loc_p.exists():
         try:
             adir = Path(loc_p.read_text().strip())
+            if adir.name.startswith("fitq-"):
+                from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+
+                unregister_shm_cleanup_path(adir)
             if adir.exists():
                 shutil.rmtree(adir, ignore_errors=True)
         except OSError:
