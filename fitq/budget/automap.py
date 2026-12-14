@@ -51,12 +51,15 @@ from fitq.budget.solver import (
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import LOWBIT_GATE_WEIGHTS, VALID_BITS, parse_bits
 from fitq.format.hadamard import (
+    DEFAULT_SHARDED_ROT_IN_MAX,
     TP_COL_SHARDED_SUFFIXES,
     TP_ROW_SHARDED_SUFFIXES,
     is_tp_col_sharded,
     is_tp_row_sharded,
     native_tp_compatibility,
+    sharded_rot_in_cap,
     tp_safe_block,
+    validate_rot_in_sharded_max,
     validate_tp_safe,
 )
 
@@ -782,6 +785,7 @@ def generate(
     per_expert_combine: str = "max", allow_lowbit: bool = True,
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
     vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
+    rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     try:
@@ -810,6 +814,7 @@ def generate(
         eff_vram_cards = [float(vram_gib)] * cards
 
     eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else (1 if eff_parallel == "pp" else cards))
+    eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
     norm_uniform_bits: int | float | None = parse_bits(uniform_bits) if uniform_bits is not None else None
     if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (2.0 <= float(bpw) <= 8.0)):
         raise AutoMapError(f"--bpw {bpw}: must be a finite number in [2.0, 8.0]")
@@ -1203,8 +1208,9 @@ def generate(
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
     rot_in_max_cfg, rot_out_max_cfg = rec_cfg.get("rot_in_max"), rec_cfg.get("rot_out_max", 128)
+    col_in_cap = sharded_rot_in_cap(rot_in_max_cfg, eff_rot_in_sharded_max)
     native_tp = native_tp_compatibility(
-        [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=rot_in_max_cfg)) for k in info["col_sharded_dims"]],
+        [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=col_in_cap)) for k in info["col_sharded_dims"]],
         row_sharded=[(n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n_out in info.get("row_sharded_dims", [])],
     )
 
@@ -1260,7 +1266,7 @@ def generate(
             "pp_layer_partition": serving_vram["pp_layer_partition"],
             "vllm_pp_layer_partition": serving_vram["vllm_pp_layer_partition"],
         } if eff_parallel == "pp" and "pp_stages" in serving_vram else {}),
-        "tp_safe": eff_tp_safe, "native_tp": native_tp,
+        "tp_safe": eff_tp_safe, "rot_in_sharded_max": eff_rot_in_sharded_max, "native_tp": native_tp,
         "serving_vram": serving_vram, "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         "warnings": warnings,

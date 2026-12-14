@@ -452,6 +452,7 @@ def build_automap_kwargs(
         "embedding": opts.get("embedding", "int8row"), "table": opts.get("table", rules.TABLE_DEFAULT),
         "prefer_speed": opts["prefer_speed"],
         "tp_safe": opts["tp_safe"], "alloc": opts["alloc"] if alloc is None else alloc,
+        "rot_in_sharded_max": opts.get("rot_in_sharded_max", 128),
         "sensitivity_dir": opts["sensitivity"] if sensitivity_dir is None else sensitivity_dir,
         "model_settings": opts["model_settings"], "quality": opts["quality"],
         "allow_lowbit": bool(opts.get("allow_lowbit", False)) if allow_lowbit is None else bool(allow_lowbit),

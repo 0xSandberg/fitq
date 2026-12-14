@@ -31,7 +31,7 @@ from fitq.budget.solver import (
     validate_targeting_opts,
 )
 from fitq.format.codes import parse_bits
-from fitq.format.hadamard import validate_tp_safe
+from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max, validate_tp_safe
 
 
 class PlanError(ValueError):
@@ -68,7 +68,7 @@ def add_targeting_arguments(
     g_hw.add_argument("--vram", default=None, metavar="SIZE",
                       help="Target GPU VRAM per card (scalar e.g. 24GB, 64GiB, or comma-separated per-card PP list e.g. 32G,24G or 96G,64G,64G,64G,64G)")
     g_hw.add_argument("--cards", type=_positive_int_arg, default=None, metavar="N",
-                      help="Number of GPUs to serve on / TP ranks (default: 1, or inferred from comma-separated --vram; sets --tp-safe N for TP or 1 for PP)")
+                      help="Number of GPUs to serve on / TP ranks (default: 1, or inferred from comma-separated --vram)")
     g_hw.add_argument("--parallel", choices=["tp", "pp"], default=None,
                       help="Multi-GPU parallelism mode: tp (tensor parallel, default for scalar --vram) or pp (pipeline parallel, auto-selected for comma-separated --vram)")
     g_hw.add_argument("--context", default=None, metavar="TOKENS",
@@ -108,8 +108,9 @@ def add_targeting_arguments(
                        help="Token embedding storage: int8row (default, per-row int8) | exact (as shipped)")
     g_adv.add_argument("--table", choices=list(automap.VALID_TABLE), default=automap.rules.TABLE_DEFAULT,
                        help="Host-side lookup table storage (e.g. PLE n-gram tables): int8row (default, recommended for quality) | t4 | t6 | exact")
-    g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
-                       help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
+    g_adv.add_argument("--single-node", action="store_true",
+                       help="Opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
+                            "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
     g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
@@ -170,7 +171,9 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         vram_per_card = [float(vram_gib)] * cards
 
     users = int(a.users)
-    tp_safe = int(a.tp_safe) if a.tp_safe is not None else (1 if parallel == "pp" else cards)
+    single_node = bool(getattr(a, "single_node", False))
+    rot_in_sharded_max = None if single_node else DEFAULT_SHARDED_ROT_IN_MAX
+    tp_safe = 1
     quality_explicit = a.quality is not None
     eff_quality = str(a.quality) if quality_explicit else "max"
 
@@ -204,6 +207,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
         "table": str(getattr(a, "table", automap.rules.TABLE_DEFAULT) or automap.rules.TABLE_DEFAULT),
         "tp_safe": tp_safe,
+        "rot_in_sharded_max": rot_in_sharded_max,
+        "single_node": single_node,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
         "sensitivity_mode": str(getattr(a, "sensitivity_mode", DEFAULT_SENSITIVITY_MODE) or DEFAULT_SENSITIVITY_MODE),
@@ -412,9 +417,10 @@ def format_plan_table(plan: dict) -> str:
                 f"{st_r['weights_gib']:6.2f}Gi | {kv_st_s:5.2f}Gi | {st_r['total_gib']:6.2f}Gi | {st_r['headroom_gib']:5.2f}Gi"
             )
         lines.append(f"  VLLM_PP_LAYER_PARTITION={s['vllm_pp_layer_partition']}")
+    tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
     lines.extend([
         "-" * 74,
-        f"  {'Native TP compatibility:':30s} {tp_str}  (--tp-safe {s['tp_safe']})",
+        f"  {'Native TP compatibility:':30s} {tp_str}  ({tp_mode})",
         f"  {'Active read / token (1u / 8u):':30s} {s['active_read_gb_1u']:.2f} GB / {s['active_read_gb_8u']:.2f} GB",
         "-" * 74,
         "  Estimated conversion-time resources (calculated):",

@@ -140,14 +140,14 @@ def test_fitq_plan_asymmetric_vram_32g_24g_and_refusal_controls(tmp_path: Path):
     assert p_5["summary"]["pp_layer_partition"][0] > p_5["summary"]["pp_layer_partition"][1]
     assert p_5["summary"]["serving_vram"]["fits"] is True
 
-    # 3. Scalar --vram remains 100% unchanged (parallel=tp, no pp_stages, tp_safe=cards)
+    # 3. Scalar --vram remains 100% unchanged (parallel=tp, no pp_stages, universal multi-node cap=128)
     a_sc = fq_plan.parser().parse_args([
         "--model", str(mdir), "--vram", "24GB", "--cards", "2", "--context", "32k", "--quality", "standard",
     ])
     opts_sc = fq_plan.parse_targeting_options(a_sc)
     assert opts_sc["parallel"] == "tp"
     assert opts_sc["cards"] == 2
-    assert opts_sc["tp_safe"] == 2
+    assert opts_sc["rot_in_sharded_max"] == 128
     assert opts_sc["vram_per_card"] is None
     p_sc = fq_plan.compute_plan(mdir, opts_sc)
     assert "pp_stages" not in p_sc["summary"]

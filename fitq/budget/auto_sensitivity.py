@@ -201,8 +201,12 @@ def run_auto_sensitivity(
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
     expert_source: str = "auto", max_host_ram_bytes: int | None = None,
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
+    rot_in_sharded_max: int | None = 128, tp_safe: int = 1,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
+    from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
+    eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
+    eff_tp_safe = validate_tp_safe(int(tp_safe))
     cache_path = Path(clean_cache_dir) if clean_cache_dir is not None else None
     if clean_merge is not None:
         if cache_path is None:
@@ -561,20 +565,29 @@ def run_auto_sensitivity(
         def _qcache_key(pid: int, pt: str) -> int:
             return (pid << 1) | (1 if pt == "hi" else 0)
 
+        def _unit_rot_in_max(W: torch.Tensor, u: automap.AllocUnit) -> int | None:
+            if not getattr(u, "is_col_sharded", False) or W.ndim < 2:
+                return None
+            if eff_tp_safe <= 1 and eff_rot_in_sharded_max is None:
+                return None
+            return tp_safe_block(int(W.shape[-1]), tp_div=eff_tp_safe, max_block=eff_rot_in_sharded_max)
+
         def _standin_param(W: torch.Tensor, u: automap.AllocUnit, u_seed: int, idx_p: int, pt: str):
+            rim = _unit_rot_in_max(W, u)
             if pt == "legacy":
-                return _rotated_standin_detail(W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev)
+                return _rotated_standin_detail(W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev)
             _sname, qmax, clip_sigma = _probe_spec_for_unit(u.role, pt, probe_pair)
             return _rotated_standin_detail(
-                W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev,
                 qmax=qmax, clip_sigma=clip_sigma,
             )
 
         def _standin_param_pair(W: torch.Tensor, u: automap.AllocUnit, u_seed: int, idx_p: int):
+            rim = _unit_rot_in_max(W, u)
             _, qm_lo, cs_lo = _probe_spec_for_unit(u.role, "lo", probe_pair)
             _, qm_hi, cs_hi = _probe_spec_for_unit(u.role, "hi", probe_pair)
             return _rotated_standin_multi_detail(
-                W, [(qm_lo, cs_lo), (qm_hi, cs_hi)], seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                W, [(qm_lo, cs_lo), (qm_hi, cs_hi)], seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev,
             )
 
         def _apply_whole_layer_quant_inplace(
@@ -1425,6 +1438,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="Experts per GPU transfer chunk")
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"], help="How offloaded routed experts are backed on host (default: auto)")
     p.add_argument("--max-host-ram", default=None, metavar="SIZE", help="Optional host RAM ceiling (e.g. 64G) capping stream RAM budget")
+    p.add_argument("--single-node", action="store_true",
+                   help="Probe row-parallel inputs with uncapped wide Hadamard blocks (default caps cut inputs at 128)")
     return p
 
 
@@ -1455,6 +1470,7 @@ def main(argv: list[str] | None = None) -> int:
             expert_source=a.expert_source,
             max_host_ram_bytes=(_parse_byte_size(a.max_host_ram) if a.max_host_ram else None),
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
+            rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)

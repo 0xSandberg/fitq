@@ -871,6 +871,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 cmd += ["--stream-wave-size", stream_wave_size]
             if max_host_ram_bytes is not None:
                 cmd += ["--max-host-ram", str(max_host_ram_bytes)]
+            if opts.get("single_node"):
+                cmd.append("--single-node")
             cmd += [*(extra or ()), "--route-rows", "auto"]
             if opts["model_settings"]:
                 cmd += ["--model-settings", opts["model_settings"]]
@@ -1022,8 +1024,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv.append("--allow-split-groups")
     if a.allow_lowbit or needs_lowbit:
         conv_argv.append("--allow-lowbit")
-    if opts["tp_safe"] > 1:
-        conv_argv += ["--tp-safe", str(opts["tp_safe"])]
+    if opts.get("single_node"):
+        conv_argv.append("--single-node")
     applied_effort: str | None = None
     if eff_effort is not None:
         base_code = default_code(sizing["bits"])

@@ -82,6 +82,7 @@ def _load_registered_tp_sharding() -> tuple[tuple[str, ...], tuple[str, ...], tu
 
 TP_COL_SHARDED_SUFFIXES, TP_ROW_SHARDED_SUFFIXES, _REGISTERED_STRIP_SUFFIXES = _load_registered_tp_sharding()
 DEFAULT_TP_CANDIDATES = (1, 2, 3, 4, 6, 8, 12, 16)
+DEFAULT_SHARDED_ROT_IN_MAX = 128
 
 
 def validate_tp_safe(tp_div: int) -> int:
@@ -89,6 +90,26 @@ def validate_tp_safe(tp_div: int) -> int:
     if isinstance(tp_div, bool) or not isinstance(tp_div, int) or tp_div < 1:
         raise ValueError(f"tp_div must be a positive integer >= 1, got {tp_div!r}")
     return int(tp_div)
+
+
+def validate_rot_in_sharded_max(max_block: int | None) -> int | None:
+    """Validate --rot-in-sharded-max: ``None`` or ``0`` disables the cap; otherwise a power of two >= 16."""
+    if max_block is None:
+        return None
+    if isinstance(max_block, bool) or not isinstance(max_block, int):
+        raise ValueError(f"rot_in_sharded_max must be None, 0, or a power of two >= 16, got {max_block!r}")
+    if max_block == 0:
+        return None
+    if max_block < 16 or (max_block & (max_block - 1)) != 0:
+        raise ValueError(f"rot_in_sharded_max must be 0 or a power of two >= 16, got {max_block!r}")
+    return int(max_block)
+
+
+def sharded_rot_in_cap(max_block_in: int | None, max_block_in_sharded: int | None) -> int | None:
+    """Effective input-rotation cap for column-sharded (row-parallel) projections."""
+    s_cap = validate_rot_in_sharded_max(max_block_in_sharded)
+    caps = [int(c) for c in (max_block_in, s_cap) if c is not None]
+    return min(caps) if caps else None
 
 
 def pow2_block(n: int, max_block: int | None = None) -> int:
@@ -270,18 +291,20 @@ class Rotations:
     --tp N shards never split a Hadamard block."""
 
     def __init__(self, seed: int, device, max_block_in: int | None = None, max_block_out: int | None = None,
-                 tp_div: int = 1, tp_spec=None):
+                 tp_div: int = 1, tp_spec=None, max_block_in_sharded: int | None = None):
         self.tp_div = validate_tp_safe(tp_div)
         self.tp_spec = tp_spec
         self.seed, self.device = seed, device
         self.max_in, self.max_out = max_block_in, max_block_out
+        self.max_in_sharded = validate_rot_in_sharded_max(max_block_in_sharded)
         self.cache = {}
 
     def get(self, key: str, n: int) -> RHT:
         if key not in self.cache:
             if ".in." in key:
-                if self.tp_div > 1 and is_tp_col_sharded(key, tp_spec=self.tp_spec):
-                    mb = tp_safe_block(n, self.tp_div, self.max_in)
+                if is_tp_col_sharded(key, tp_spec=self.tp_spec):
+                    cap = sharded_rot_in_cap(self.max_in, self.max_in_sharded)
+                    mb = tp_safe_block(n, self.tp_div, cap) if self.tp_div > 1 else cap
                 else:
                     mb = self.max_in
             elif ".out." in key:

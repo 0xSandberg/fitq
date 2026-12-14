@@ -161,8 +161,8 @@ fitq quantize \
   --out ./Qwen3-30B-A3B-FITQ-24G-64K
 ```
 
-- **Multi-card serving (`--cards 2` or `--cards 4`):** Automatically sets `--tp-safe N` so column-sharded Hadamard blocks (`o_proj`, `down_proj`, etc.) never cross a tensor-parallel split boundary. You can also set `--tp-safe 2` (or `4`, `8`) manually when sizing by `--bpw` or `--target-gb`.
-- **Mixed-GPU & Pipeline-Parallel planning (`--vram 32G,24G` / `--parallel pp`):** Pass comma-separated per-card capacities (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) to automatically plan an exact Pipeline-Parallel (`--parallel pp`, `tp_safe=1`) stage split accounting for Stage 0 embeddings/vision, final-stage `lm_head`/drafter, and per-card KV/scratch/reserve headroom, outputting the exact `VLLM_PP_LAYER_PARTITION` split. You can also pass `--parallel pp` explicitly with symmetric cards (`--vram 24G --cards 2 --parallel pp`).
+- **Multi-card & multi-node serving (default out of the box):** Cut/row-parallel input Hadamard blocks (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap at `128` by default while replicated inputs stay wide (`2048`/`4096`), so every checkpoint supports multi-node tensor parallelism (`TP=1, 2, 3, 4, 8` and `384`-wide slices) with zero flags. Pass `--single-node` if you only deploy on `1–2` nodes and want uncapped wide blocks on cut inputs.
+- **Mixed-GPU & Pipeline-Parallel planning (`--vram 32G,24G` / `--parallel pp`):** Pass comma-separated per-card capacities (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) to automatically plan an exact Pipeline-Parallel (`--parallel pp`) stage split accounting for Stage 0 embeddings/vision, final-stage `lm_head`/drafter, and per-card KV/scratch/reserve headroom, outputting the exact `VLLM_PP_LAYER_PARTITION` split. You can also pass `--parallel pp` explicitly with symmetric cards (`--vram 24G --cards 2 --parallel pp`).
 - **Optional drafter reservation:** Pass `--drafter t6` (or `--drafter 1.2GiB`) to reserve VRAM for a speculative drafter when computing your budget.
 - **Prompt / prefix caches (`--reserve`):** `--vram` budgets the active KV cache (`--context` × `--users`), runtime scratch, and a default `2.0 GiB` safety reserve per card (assuming any secondary prompt/prefix cache lives in host RAM or spills there cleanly). If you want extra GPU VRAM kept open for an on-GPU prompt or prefix cache, raise `--reserve` (for example, `--reserve 6GiB`).
 
@@ -178,7 +178,7 @@ fitq quantize \
 - `fitq quantize` also enables an **automatic coverage pool** (`--coverage auto`): because rare MoE experts barely see any tokens in a short calibration batch, FITQ automatically streams extra calibration rows through each layer until every expert has seen enough tokens for stable statistics.
 
 ```bash
-# 1. Plan for 2x 64 GB GPUs (auto-enables --tp-safe 2)
+# 1. Plan for 2x 64 GB GPUs (multi-node TP compatible out of the box)
 fitq plan \
   --model /models/My-Large-MoE \
   --target-gb 114 \
@@ -457,7 +457,8 @@ FITQ Held-Out Evaluation Report
 | `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, asymmetric `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
 | `--effort` | `2x` (`max`), `1x` (`standard`/`fast`) | Trellis search effort override: `1x`, `2x` (asymmetric per-code max effort: `t2=2048`, `t2p5=1024`, `t3=512` constrained, `t3p5`–`t6=1024` dense / `512` routed), or `keep<N>` |
 | `--gpus` | single `cuda` | `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`) |
-| `--cards` / `--tp-safe` | `1` | Serving GPU count / multi-GPU tensor-parallel Hadamard block alignment |
+| `--cards` | `1` | Serving GPU count (for VRAM planning; checkpoints are multi-node TP safe by default) |
+| `--single-node` | off | Opt-in uncapped wide input Hadamard blocks on row-parallel inputs for 1–2 node deployments |
 | `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
 | `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
 | `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
@@ -528,7 +529,7 @@ FITQ Held-Out Evaluation Report
 | **Trellis codes (`t2`–`t6`)** | FITQ's seven packed matrix formats (`2.0`, `2.5`, `3.0`, `3.5`, `4.0`, `5.0`, `6.0` bits/weight) that decode 4 `INT8` weights per step with pure 32-bit integer arithmetic and zero lookup tables. |
 | **`plain8` / `int8row` / `exact`** | Higher-precision storage kinds used for sensitive tensors: `plain8` (rotated 8-bit matrices like `lm_head`), `int8row` (8-bit per-row tables like token embeddings and vision projections), and `exact` (unmodified norms, routers, and tiny gates). |
 | **Coverage pool (`--coverage auto`)** | Extra calibration rows streamed automatically on MoE models so rarely-routed experts see enough tokens to get reliable statistics. |
-| **TP-safe (`--tp-safe N`)** | Caps Hadamard rotation block sizes on column-sharded projections so splitting a model across `N` GPUs with tensor parallelism (`--tp N`) never cuts through a rotation block. |
+| **Universal multi-node TP (default) / `--single-node`** | By default, row-parallel inputs (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap Hadamard blocks at `128` so checkpoints split cleanly across multi-node tensor parallelism out of the box; pass `--single-node` to opt into uncapped wide blocks on cut inputs. |
 | **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--mtp keep` quantizes and includes it by default; `--mtp omit` optionally drops it when using a standalone drafter). |
 | **PLE / Engram tables** | Large n-gram embedding lookup tables used by certain architectures (such as Qwen3.8-Flash-Next and DeepSeek-V4.1) that live in host RAM rather than GPU VRAM. |
 | **High-confidence token flips** | In `fitq eval`, how often the quantized model picks a different top token when the original BF16 model was `≥ 90%` confident. |

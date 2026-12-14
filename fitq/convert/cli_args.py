@@ -14,13 +14,15 @@ import torch
 from fitq import __version__ as fitq_version
 from fitq.convert.runtime.compat import set_ieee_fp32
 from fitq.format.codes import canonical_value
+from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
 
 
 # ----------------------------------------------------------------------------------------------------------------------
 # options
 # ----------------------------------------------------------------------------------------------------------------------
 DEFAULTS = dict(effort=None, end=None, kernel="auto", seed=0, damp=0.01, damp_out=1.0, lazy=128, calib_bs=8,
-                calib_n=None, moe_cover_cap=2.0, moe_cover_n=None, moe_eps=0.01, rot_in_max=None, rot_out_max=128,
+                calib_n=None, moe_cover_cap=2.0, moe_cover_n=None, moe_eps=0.01, rot_in_max=None,
+                rot_in_sharded_max=DEFAULT_SHARDED_ROT_IN_MAX, rot_out_max=128,
                 rounding="twosided", onesided=None, attn="packed", sign_groups="pinned", hout_seed=0,
                 hout_labels=1, vision="exact", moe_dense="onesided", mtp="packed4", head="plain8", table="exact",
                 head_chunk=8192, expert_chunk=16, tap_chunk=64)
@@ -190,10 +192,10 @@ def parser():
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
     p.add_argument("--cover-policy", default=None, metavar="POLICY.json", help=argparse.SUPPRESS)
     p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"],
-                   help="cap of the input Hadamard block size (default: largest power-of-2 divisor of K)")
-    p.add_argument("--tp-safe", type=_positive_int_arg, default=1, metavar="N",
-                   help="cap column-sharded input Hadamard blocks (o_proj, down_proj, out_proj, down) so --tp N "
-                        "shards never cross a Hadamard block boundary (any integer N >= 1, default 1)")
+                   help="cap of the input Hadamard block size for all inputs (default: largest power-of-2 divisor of K)")
+    p.add_argument("--single-node", action="store_true",
+                   help="opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
+                        "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     p.add_argument("--rot-out-max", type=int, default=DEFAULTS["rot_out_max"],
                    help="cap of the output Hadamard block size (default: 128; MoE experts require 128)")
     p.add_argument("--rounding", default=DEFAULTS["rounding"], choices=["twosided", "onesided"],
@@ -529,11 +531,15 @@ def recipe_of(a, choice, st=None) -> dict:
     defaults = model_defaults(st)
     if a.onesided is None:
         a.onesided = defaults["onesided"]
-    r = {k: canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k) for k in DEFAULTS}   # names: new only
+    if getattr(a, "single_node", False):
+        a.rot_in_sharded_max = None
+    else:
+        a.rot_in_sharded_max = validate_rot_in_sharded_max(getattr(a, "rot_in_sharded_max", DEFAULTS["rot_in_sharded_max"]))
+    r = {k: canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k, DEFAULTS[k]) for k in DEFAULTS}   # names: new only
     r.update(effort=choice.effort, end=choice.end, code=choice.name, bits=a.bits)
     dev = {}
-    if getattr(a, "tp_safe", 1) != 1:
-        r["tp_safe"] = dev["tp_safe"] = int(a.tp_safe)
+    if getattr(a, "single_node", False):
+        dev["single_node"] = True
     if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0 files (0.1 files keep their recipe keys)
         r["format"] = dev["format"] = a.format
     for k, v in defaults.items():
