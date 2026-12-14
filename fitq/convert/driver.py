@@ -1029,8 +1029,6 @@ def main(argv=None):
             (capd / f"{name}.dense.pt").unlink(missing_ok=True)
             shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)
         if a.save_orig:
-            from fitq.convert.runtime.atomic import atomic_torch_save
-
             atomic_torch_save({"dense": orig, "experts": orig_experts}, work / "orig" / f"{name}.pt")
         if a.fingerprint and name != "MTP":
             from fitq.convert.runtime.fingerprint import layer_fingerprint

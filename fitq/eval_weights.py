@@ -350,7 +350,7 @@ def _apply_hx_layer(
     tx_rules = getattr(getattr(st_obj, "caps", None), "checkpoint_transposes", ()) or ()
     tx_names = {str(m) for m, _ in tx_rules}
     layer_re = re.compile(rf"(?:^|\.)layers\.{int(layer_idx)}\.(.+)$") if layer_pfx is None else None
-    for tname in sorted(hx.tensors):
+    for tname in sorted(getattr(hx, "tensors", ()) or ()):
         if tname in applied_tnames or tname in skipped_set:
             continue
         ent_ex = hx.tensors[tname]
