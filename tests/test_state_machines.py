@@ -247,6 +247,52 @@ def test_sm_capshard_epoch_accum_state_and_task_status(tmp_path):
     assert is_claimable(cpath, dpath) is False
 
 
+def test_sm_capshard_concurrent_dir_removal_race(tmp_path):
+    """Multi-GPU race: lead removes a completed capshard/L### dir while a worker polls _take_shard_slice."""
+    import contextlib
+    import shutil
+    from fitq.convert.driver_workers import CaptureShardCoordinator
+    from fitq.convert.runtime import capshard
+    from fitq.convert.runtime.workers import claim_file
+
+    # 1. claim_file returns False cleanly when task dir was removed concurrently
+    gone = tmp_path / "L021"
+    assert claim_file(gone / "s000.claim") is False
+    assert not gone.exists()
+
+    # 2. _take_shard_slice skips without crashing or running when dir disappears between open_ scan and lock
+    d = tmp_path / "capshard" / "L021"
+    plan = capshard.make_plan(21, 0, 2, 2, 4, 0, True, True, False, None, "sig_race", epoch=0)
+    capshard.open_plan(d, plan)
+
+    coord = CaptureShardCoordinator.__new__(CaptureShardCoordinator)
+    coord.dev = "cpu"
+    coord.shard_root = tmp_path / "capshard"
+    coord.worker_active = lambda: None
+    ran = []
+
+    def _racy_card_lock():
+        shutil.rmtree(d)
+        return contextlib.nullcontext()
+
+    coord.card_lock = _racy_card_lock
+    assert coord._take_shard_slice(d, plan["k"], capshard.part_path, ran.append, plan=plan) is False
+    assert ran == []
+
+    # 3. Half-removed dir (plan.json and s000.pt already unlinked, dir still present) must NOT be claimed
+    capshard.open_plan(d, plan)
+    (d / "plan.json").unlink()
+    coord.card_lock = lambda: contextlib.nullcontext()
+    assert coord._take_shard_slice(d, plan["k"], capshard.part_path, ran.append, plan=plan) is False
+    assert ran == []
+    assert not (d / "s000.claim").exists()
+
+    # 4. Control: healthy active plan dir IS claimed and runs normally
+    capshard.open_plan(d, plan)
+    assert coord._take_shard_slice(d, plan["k"], capshard.part_path, ran.append, plan=plan) is True
+    assert ran == [0]
+
+
 # ====================================================================================================
 # Tier 1 #1: RunRole, RunPhase, LayerStatus, MTP stats restore
 # ====================================================================================================

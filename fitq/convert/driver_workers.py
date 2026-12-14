@@ -384,7 +384,10 @@ class CaptureShardCoordinator:
             return None
         return f
 
-    def _take_shard_slice(self, d: Path, k: int, done_fn: Callable[[Path, int], Path], run: Callable[[int], None]) -> bool:
+    def _take_shard_slice(self, d: Path, k: int, done_fn: Callable[[Path, int], Path], run: Callable[[int], None],
+                          plan: dict | None = None) -> bool:
+        if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
+            return False
         open_ = [j for j in range(k) if is_claimable(d / f"s{j:03d}.claim", done_fn(d, j))]
         if not open_:
             return False
@@ -393,7 +396,10 @@ class CaptureShardCoordinator:
             return False
         with lk:
             for j in open_:
-                if claim_file(d / f"s{j:03d}.claim") and not done_fn(d, j).exists():
+                if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
+                    return False
+                if (claim_file(d / f"s{j:03d}.claim") and not done_fn(d, j).exists()
+                        and (plan is None or capshard.read_plan(d) == plan)):
                     self.worker_active()
                     run(j)
                     return True
@@ -508,8 +514,16 @@ class CaptureShardCoordinator:
                 shutil.rmtree(sp, ignore_errors=True)
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan epoch changed during reduction, dropped")
             return
-        capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who,
-                                                     host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
+        try:
+            capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who,
+                                                         host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
+        except FileNotFoundError:
+            if capshard.read_plan(d) != plan:
+                if sp is not None:
+                    shutil.rmtree(sp, ignore_errors=True)
+                self.log(f"{who}: L{l:03d} capture slice {j}: the plan directory was removed during save, dropped")
+                return
+            raise
         self.log(f"{who}: L{l:03d} capture slice {j}/{plan['k']}: base rows {plan['base'][j]}, pool rows "
                  f"{plan['pool'][j]} ({len(clog.ntok['pool'])} of {clog.batches['pool']} pool calls recorded) in "
                  f"{time.time() - t0:.0f}s")
@@ -548,7 +562,7 @@ class CaptureShardCoordinator:
                     break
                 try:
                     if self._take_shard_slice(d, plan["k"], capshard.part_path,
-                                              lambda j: self.capture_slice(l, layer, ex, plan, j, "lead")):
+                                              lambda j: self.capture_slice(l, layer, ex, plan, j, "lead"), plan=plan):
                         continue
                 except capshard.AccumCorruptError as e:
                     corrupt_err = str(e)
@@ -634,8 +648,13 @@ class CaptureShardCoordinator:
             self.emb_q.clear()
         if capshard.read_plan(cd) != cplan:
             return
-        capshard.save_comp_done(cd, j, {"by": who, "host": platform.node(), "pid": os.getpid(),
-                                        "slice": j, "sec": round(time.time() - t0, 1)})
+        try:
+            capshard.save_comp_done(cd, j, {"by": who, "host": platform.node(), "pid": os.getpid(),
+                                            "slice": j, "sec": round(time.time() - t0, 1)})
+        except FileNotFoundError:
+            if capshard.read_plan(cd) != cplan:
+                return
+            raise
         self.log(f"{who}: L{l:03d} comp_advance slice {j}/{cplan['k']}: rows {[r0, r1]} in {time.time() - t0:.1f}s")
 
     def sharded_comp_advance(self, l: int, layer, par: int) -> None:
@@ -646,7 +665,7 @@ class CaptureShardCoordinator:
         capshard.open_plan(cd, cplan)
         while not all(capshard.comp_done_path(cd, j).exists() for j in range(cplan["k"])):
             if self._take_shard_slice(cd, cplan["k"], capshard.comp_done_path,
-                                      lambda j: self.comp_advance_slice(l, layer, cplan, j, "lead")):
+                                      lambda j: self.comp_advance_slice(l, layer, cplan, j, "lead"), plan=cplan):
                 continue
             if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
                 self.log("budget: stopping while waiting for comp_advance slices (rerun to resume)")
@@ -672,7 +691,7 @@ class CaptureShardCoordinator:
                         self.apply_layer_dense_records(l, box["layer"])
                     with clock.phase("capture"):
                         self.comp_advance_slice(l, box["layer"], plan, j, who)
-                got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c)
+                got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c, plan=plan)
             elif fmt == capshard.FORMAT:
                 def run_s(j):
                     lyr = get_worker_layer(l) if self.a.worker else self.arch.build_layer(l)
@@ -680,7 +699,7 @@ class CaptureShardCoordinator:
                         box["layer"] = lyr
                     with clock.phase("capture"):
                         self.capture_slice(l, lyr, self.arch.experts(lyr), plan, j, who)
-                got = self._take_shard_slice(d, plan["k"], capshard.part_path, run_s)
+                got = self._take_shard_slice(d, plan["k"], capshard.part_path, run_s, plan=plan)
             else:
                 continue
             if box:
