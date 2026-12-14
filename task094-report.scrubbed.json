@@ -1,0 +1,95 @@
+{
+  "arms": {
+    "A0-clean": {
+      "rc": 0,
+      "sha256": "4b17218fdecf53c6e7e8a9b2fd5f1295931ba16cf5cd3412bb3768056d9b96e8",
+      "tap_line": false,
+      "tail": "[fitq auto_sensitivity] measured 11 units -> <scratch>/out/A0-clean/sensitivity.json\n"
+    },
+    "A1-auto": {
+      "rc": 0,
+      "sha256": "4b17218fdecf53c6e7e8a9b2fd5f1295931ba16cf5cd3412bb3768056d9b96e8",
+      "tap_line": true,
+      "tail": "verting it to a tensor. This type of warning will be suppressed for the rest of this program. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:208.)\n  return torch.from_numpy(a).to(device=dev, non_blocking=non_blocking)\n[fitq auto_sensitivity] sens-expert-src: layer=1 rssanon_kib=180456 rssfile_kib=96924 src_tensors=2 src_anon_bytes=0 src_file_bytes=34816\n[fitq auto_sensitivity] sens-expert-src last layer: qcache_copy_into=4, registered=2, restore=6, save_handle=6\n"
+    },
+    "A2-force": {
+      "rc": 0,
+      "sha256": "4b17218fdecf53c6e7e8a9b2fd5f1295931ba16cf5cd3412bb3768056d9b96e8",
+      "tap_line": true,
+      "tail": "g will be suppressed for the rest of this program. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:208.)\n  return torch.from_numpy(a).to(device=dev, non_blocking=non_blocking)\n[fitq auto_sensitivity] sens-expert-src: layer=1 rssanon_kib=176840 rssfile_kib=96684 src_tensors=2 src_anon_bytes=0 src_file_bytes=34816\n[fitq auto_sensitivity] sens-expert-src last layer: qcache_copy_into=4, qcache_spill_chunked=4, registered=2, restore=6, save_handle=6, standin_inplace=4\n"
+    },
+    "A3-off": {
+      "rc": 0,
+      "sha256": "4b17218fdecf53c6e7e8a9b2fd5f1295931ba16cf5cd3412bb3768056d9b96e8",
+      "tap_line": false,
+      "tail": "[fitq auto_sensitivity] measured 11 units -> <scratch>/out/A3-off/sensitivity.json\n"
+    }
+  },
+  "gates": {
+    "G4_pinned_hashes": "PASS",
+    "G4_version": "PASS",
+    "G1_all_rc0": "PASS",
+    "G2_byte_identical": "PASS sha=4b17218fdecf53c6e7e8a9b2fd5f1295931ba16cf5cd3412bb3768056d9b96e8",
+    "G3_tap_lines": "PASS",
+    "G5_filebacked_inventory": "PASS"
+  },
+  "patch": {
+    "file": "<scratch>/repo/patches/sens-expert-src-v105-fb.diff",
+    "sha256": "37c966044c06393ee851b29ffbffb050ee1d60e0bd377c635bb047572984aa30",
+    "applied": true,
+    "expected_sha256": "37c966044c06393ee851b29ffbffb050ee1d60e0bd377c635bb047572984aa30",
+    "tree_eol": "LF"
+  },
+  "trees": {
+    "clean": "<scratch>/fitq-v105",
+    "patched": "<scratch>/fitq-v105-patched"
+  },
+  "tokenizer": {
+    "regenerated": true,
+    "vocab": 60,
+    "vocab_size_cfg": 128
+  },
+  "packed": {
+    "dir": "<scratch>/out/packed",
+    "rows": 32,
+    "seq_len": 128
+  },
+  "layers": {
+    "A1-auto": [
+      {
+        "layer": 0,
+        "rssanon_kib": 163632,
+        "rssfile_kib": 87776,
+        "src_tensors": 0,
+        "src_anon_bytes": 0,
+        "src_file_bytes": 0
+      },
+      {
+        "layer": 1,
+        "rssanon_kib": 180456,
+        "rssfile_kib": 96924,
+        "src_tensors": 2,
+        "src_anon_bytes": 0,
+        "src_file_bytes": 34816
+      }
+    ],
+    "A2-force": [
+      {
+        "layer": 0,
+        "rssanon_kib": 158344,
+        "rssfile_kib": 87856,
+        "src_tensors": 0,
+        "src_anon_bytes": 0,
+        "src_file_bytes": 0
+      },
+      {
+        "layer": 1,
+        "rssanon_kib": 176840,
+        "rssfile_kib": 96684,
+        "src_tensors": 2,
+        "src_anon_bytes": 0,
+        "src_file_bytes": 34816
+      }
+    ]
+  }
+}
