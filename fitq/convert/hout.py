@@ -643,10 +643,10 @@ class _Capture:
                     return
             acc = self.dense.get(name)
             if self.fp64_gram:
-                from fitq.convert.syrk import _fp64_gram
+                from fitq.convert.syrk import _fp64_gram_add_
                 if acc is None:
                     acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], dtype=torch.float64, device=g2.device)
-                acc += _fp64_gram(g2)
+                _fp64_gram_add_(acc, g2)
                 return
             if acc is None:
                 acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], device=g2.device)
@@ -1391,8 +1391,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             if bad_by_l:
                 log(f"hout: layer-end is_gram_psd tripped on { {l: sorted(ns) for l, ns in bad_by_l.items()} }; "
                     f"recomputing tripped linear(s) in exact FP64")
-                for cap_l in caps.values():
+                for l_c, cap_l in caps.items():
                     cap_l._detach()
+                    for bn in bad_by_l.get(l_c, ()):
+                        cap_l.dense.pop(bn, None)
+                    for n_k, t_v in list(cap_l.dense.items()):
+                        if t_v.device.type != "cpu":
+                            cap_l.dense[n_k] = t_v.cpu()
+                free()
                 fb_caps = {
                     l: _Capture(
                         arch, lay[l], lay[l], prec, dev, f"layer {l} (fp64 fallback)",
@@ -1403,14 +1409,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     for l in seq_rev
                 }
                 _run_bwd_pass(fb_caps, write_gout=None, record_fins=False)
-                from fitq.convert.syrk import is_gram_psd
+                from fitq.convert.syrk import _symmetrize_inplace, is_gram_psd
                 for l, bad_names in bad_by_l.items():
                     fb_caps[l]._detach()
                     for bn in bad_names:
-                        H64 = fb_caps[l].dense[bn]
+                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
                         H32 = H64.float()
-                        caps[l].dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
+                        caps[l].dense[bn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
+                        del H32, H64
                 del fb_caps
+                free()
         w2 = time.time()
         for fh in (gout, gin, src):
             if fh is not None:

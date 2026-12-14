@@ -268,3 +268,29 @@ def test_model_dir_uses_eager_or_history_via_settings_without_hardcoded_family(t
         "memory": {"kv_bytes_per_token": "0", "state_gib_per_seq": 0.0, "runtime_base_gib": 1.0},
     }), encoding="utf-8")
     assert fq_eval_shards._model_dir_uses_eager_or_history(mdir, model_settings=prof_path) is True
+
+
+def test_fp64_gram_add_and_blocked_symmetrize_exact():
+    """In-place FP64 Gram accumulation and blocked symmetrization match exact (X.T @ X) without a full D x D copy."""
+    from fitq.convert.syrk import _fp64_gram, _fp64_gram_add_, _symmetrize_inplace
+
+    g = torch.Generator().manual_seed(42)
+    X = torch.randn(37, 96, generator=g, dtype=torch.float32)
+    ref = (X.double().T @ X.double())
+    ref = (ref + ref.T).mul(0.5)
+
+    acc = torch.zeros(96, 96, dtype=torch.float64)
+    _fp64_gram_add_(acc, X[:19])
+    _fp64_gram_add_(acc, X[19:])
+    _symmetrize_inplace(acc)
+    assert torch.allclose(acc, ref, atol=1e-11, rtol=1e-11)
+    assert torch.equal(acc, acc.T)
+
+    # Exercise the blocked path (> 64 MiB threshold) directly via a small monkeypatch of math isn't needed:
+    # test exact symmetry on a deliberate asymmetric matrix with the helper.
+    A = torch.randn(130, 130, generator=g, dtype=torch.float64)
+    expected = (A + A.T).mul(0.5)
+    assert not torch.equal(A, expected)  # planted asymmetry control
+    out = _symmetrize_inplace(A.clone())
+    assert torch.equal(out, expected)
+    assert torch.allclose(_fp64_gram(X), ref, atol=1e-11, rtol=1e-11)

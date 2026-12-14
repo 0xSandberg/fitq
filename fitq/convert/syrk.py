@@ -21,6 +21,7 @@ Dispatch is controlled by ``FITQ_SYRK`` (``auto`` [default] | ``triton`` | ``tor
 """
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -350,18 +351,46 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
     return False
 
 
-def _fp64_gram(X: torch.Tensor) -> torch.Tensor:
-    """Compute exact symmetric FP64 Gram matrix ``X^T @ X`` using bounded row-chunk staging (<= 128 MiB)."""
-    N, D = X.shape
-    H = torch.zeros((D, D), dtype=torch.float64, device=X.device)
-    if N == 0:
+def _symmetrize_inplace(H: torch.Tensor) -> torch.Tensor:
+    """Symmetrize square matrix ``H`` in place using bounded <= 64 MiB blocks (avoids full D x D temp copy)."""
+    D = H.shape[0]
+    if D <= 1:
         return H
+    elem_b = max(1, H.element_size())
+    if D * D * elem_b <= (64 << 20):
+        H.copy_((H + H.T).mul_(0.5))
+        return H
+    blk = max(64, int(math.sqrt((32 << 20) // elem_b)))
+    for i0 in range(0, D, blk):
+        i1 = min(D, i0 + blk)
+        diag = H[i0:i1, i0:i1]
+        diag.copy_((diag + diag.T).mul_(0.5))
+        for j0 in range(i1, D, blk):
+            j1 = min(D, j0 + blk)
+            avg = (H[i0:i1, j0:j1] + H[j0:j1, i0:i1].T).mul_(0.5)
+            H[i0:i1, j0:j1].copy_(avg)
+            H[j0:j1, i0:i1].copy_(avg.T)
+            del avg
+    return H
+
+
+def _fp64_gram_add_(H: torch.Tensor, X: torch.Tensor) -> None:
+    """Accumulate ``X^T @ X`` into FP64 ``H`` in place using bounded row-chunk staging (<= 128 MiB)."""
+    N, D = X.shape
+    if N == 0:
+        return
     chunk = max(64, (128 << 20) // max(1, D * 8))
     for i0 in range(0, N, chunk):
         xc = X[i0 : i0 + chunk].to(dtype=torch.float64)
         H.addmm_(xc.T, xc)
         del xc
-    return (H + H.T).mul_(0.5)
+
+
+def _fp64_gram(X: torch.Tensor) -> torch.Tensor:
+    """Compute exact symmetric FP64 Gram matrix ``X^T @ X`` using bounded row-chunk staging (<= 128 MiB)."""
+    H = torch.zeros((X.shape[1], X.shape[1]), dtype=torch.float64, device=X.device)
+    _fp64_gram_add_(H, X)
+    return _symmetrize_inplace(H)
 
 
 def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) -> bool:
